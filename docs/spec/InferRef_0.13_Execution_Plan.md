@@ -36,7 +36,7 @@ before the owning work package starts.
 | D3 | KV granularity and axis mapping | Map `per_head`, `per_token`, `per_group` to explicit axis/scale shapes in `InferRef_0.13_KV_Cache_Contract.md`; freeze dynamic scale/zero-point update and output-parameter rules there. Do not infer axes from prose | W1a |
 | D4 | `lut-q4/v1` scope | `lut-q2/v1` is required for Wave 1; `lut-q4/v1` is a stretch item in W1b and may be deferred without blocking M2 | W1b |
 | D5 | LUT block indexing and codebook identity | Flattened row-major blocks for `per_block`/`per_group` (same convention as NF4), codebook length fixed by scheme (4 for Q2, 16 for Q4), non-empty identity string; record exact shape formula in the freeze document | W1a, W1b, W1c |
-| D6 | MoE/GDN semantics | Freeze exact `moe/topk-route-combine/v1` roles, comparator ID/config and routing-flip margin rule; freeze the Gated DeltaNet recurrence equation, gate ordering, state shape and dtype in `InferRef_0.13_MoE_GDN_Contract.md` | W3a |
+| D6 | MoE/GDN semantics | **Confirmed 2026-12-17:** frozen in [InferRef_0.13_MoE_GDN_Contract.md](InferRef_0.13_MoE_GDN_Contract.md) | W3a |
 | D7 | 2D alignment and adapter v0.3 | **Confirmed 2026-12-17:** frozen in [InferRef_0.13_Alignment_2D_Adapter_v0.3.md](InferRef_0.13_Alignment_2D_Adapter_v0.3.md) | W2a–W2c |
 | D8 | Evaluation v0.3 and attestation 0.6 | Freeze `no_inferref` runner interface, repeat aggregation fields, randomized ordering and attestation digest in `InferRef_0.13_Evaluation_v0.3.md` | W5a |
 
@@ -74,8 +74,8 @@ Deliverables:
    - [InferRef_0.13_KV_Cache_Contract.md](InferRef_0.13_KV_Cache_Contract.md) (D3 and M1 arithmetic)
    - [InferRef_0.13_Subbyte_LUT_Contract.md](InferRef_0.13_Subbyte_LUT_Contract.md) (D4/D5 and M2 wire layout)
 3. Later wave freezes before their owning package starts:
-   - `docs/spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md`
-   - `docs/spec/InferRef_0.13_MoE_GDN_Contract.md`
+   - [InferRef_0.13_Alignment_2D_Adapter_v0.3.md](InferRef_0.13_Alignment_2D_Adapter_v0.3.md)
+   - [InferRef_0.13_MoE_GDN_Contract.md](InferRef_0.13_MoE_GDN_Contract.md)
    - `docs/spec/InferRef_0.13_Scaled_FP8_Importers.md`
    - `docs/spec/InferRef_0.13_Evaluation_v0.3.md`
 
@@ -401,6 +401,7 @@ Exclusive files:
 - `inferref/comparators/registry.py` (register built-in comparator)
 - `inferref/compare/compare.py` (per-output comparator hook only if required)
 - `tests/core/test_contracts.py` (M4 cases only)
+- `tests/core/test_contract_registry.py` (approved deviation: hard-coded built-in contract ID expectations only)
 - `tests/core/test_moe_gdn.py` (new)
 - `tests/core/test_comparator_registry.py`
 

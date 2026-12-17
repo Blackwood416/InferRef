@@ -28,8 +28,9 @@
 - [0.13 quantization and Agent loop spec](spec/InferRef_0.13_Quantization_and_Agent_Loop.md),
   [execution plan](spec/InferRef_0.13_Execution_Plan.md),
   [KV cache freeze](spec/InferRef_0.13_KV_Cache_Contract.md),
-  [sub-byte/LUT freeze](spec/InferRef_0.13_Subbyte_LUT_Contract.md), and
-  [2D alignment/adapter v0.3 freeze](spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md)
+  [sub-byte/LUT freeze](spec/InferRef_0.13_Subbyte_LUT_Contract.md),
+  [2D alignment/adapter v0.3 freeze](spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md), and
+  [MoE/GDN contract freeze](spec/InferRef_0.13_MoE_GDN_Contract.md)
 - [Changelog](../CHANGELOG.md) and [contribution guide](../CONTRIBUTING.md)
 - [Dated development status](dev/status/README.md)
 
