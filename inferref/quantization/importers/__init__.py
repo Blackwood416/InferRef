@@ -1,0 +1,179 @@
+"""Read-only, numpy-only offline quantization importers.
+
+Each importer parses one pinned checkpoint layout and returns a canonical
+``QuantizationSpec`` plus unpacked logical codes and owned parameter arrays.
+Unknown profiles, layouts, bit widths, shapes, non-representable blocks and
+out-of-range values fail closed with ``QuantizationError``. No Torch,
+checkpoint library or model download is used, and inputs are never mutated.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from importlib import import_module
+from typing import Any
+
+import numpy as np
+
+from inferref.quantization.spec import (
+    AFFINE_SCHEMES,
+    QuantizationError,
+    QuantizationSpec,
+)
+
+_PACKED_STATE_KEYS = frozenset(
+    {"qweight", "qzeros", "scales", "bits", "group_size", "desc_act"}
+)
+
+
+@dataclass(frozen=True)
+class ImportedQuantization:
+    """Canonical descriptor, unpacked logical codes, and unquantized parameters.
+
+    ``codes`` is a logical numpy array with ``spec.logical_shape`` and the
+    carrier dtype implied by ``spec.storage_dtype`` (int8 for ``int8``,
+    ``int4`` and ``int2``; uint8 for ``uint4`` and ``uint2``). ``parameters``
+    maps every descriptor dependency ID to an owned float32/integer array.
+    """
+
+    spec: QuantizationSpec
+    codes: np.ndarray
+    parameters: Mapping[int, np.ndarray]
+
+
+def _finalize(
+    spec: QuantizationSpec,
+    codes: np.ndarray,
+    parameters: Mapping[int, np.ndarray],
+) -> ImportedQuantization:
+    """Validate and copy one importer result without aliasing its inputs."""
+    if not isinstance(spec, QuantizationSpec):
+        raise QuantizationError("importer result requires a validated QuantizationSpec")
+    carrier = (
+        np.dtype("int8")
+        if spec.storage_dtype in ("int8", "int4", "int2")
+        else np.dtype("uint8")
+    )
+    if (
+        not isinstance(codes, np.ndarray)
+        or codes.dtype != carrier
+        or codes.shape != spec.logical_shape
+    ):
+        raise QuantizationError("logical codes must match the descriptor dtype and shape")
+    low, high = spec.code_range
+    if codes.size and (np.any(codes < low) or np.any(codes > high)):
+        raise QuantizationError("logical codes outside the storage code range")
+    if not isinstance(parameters, Mapping) or set(parameters) != set(spec.dependencies):
+        raise QuantizationError("parameter IDs must match the descriptor dependencies")
+    copied: dict[int, np.ndarray] = {}
+    for value_id in spec.dependencies:
+        array = parameters[value_id]
+        if not isinstance(array, np.ndarray):
+            raise QuantizationError("parameters must be numpy arrays")
+        if value_id == spec.scale_value_id:
+            label, dtype, shape = "scale", np.dtype("float32"), spec.parameter_shape
+        elif value_id == spec.zero_point_value_id:
+            label = "zero point"
+            dtype, shape = np.dtype(spec.zero_point_dtype), spec.parameter_shape
+        elif value_id == spec.codebook_value_id:
+            length = spec.codebook_length
+            if length is None:
+                raise QuantizationError("codebook scheme requires a fixed codebook length")
+            label, dtype, shape = "codebook", np.dtype("float32"), (length,)
+        else:  # pragma: no cover - dependencies only reference known roles
+            raise QuantizationError("unknown parameter dependency")
+        if array.dtype != dtype or array.shape != shape:
+            raise QuantizationError(
+                f"{label} must have dtype {dtype.name} and shape {shape}"
+            )
+        if not np.all(np.isfinite(array)):
+            raise QuantizationError(f"{label} must be finite")
+        if (
+            value_id == spec.scale_value_id
+            and spec.scheme in AFFINE_SCHEMES
+            and not np.all(array > 0)
+        ):
+            raise QuantizationError("affine scale must be strictly positive")
+        if value_id == spec.zero_point_value_id and (
+            np.any(array < low) or np.any(array > high)
+        ):
+            raise QuantizationError("zero point outside the storage code range")
+        copied[value_id] = np.array(array, copy=True, order="C")
+    return ImportedQuantization(
+        spec=spec,
+        codes=np.array(codes, copy=True, order="C"),
+        parameters=copied,
+    )
+
+
+def _packed_affine_state(
+    state: Mapping[str, Any], layout: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Validate exact AWQ/GPTQ keys, bits, desc_act and packed array dtypes."""
+    if not isinstance(state, Mapping):
+        raise QuantizationError(f"{layout} state must be a mapping")
+    if set(state) != _PACKED_STATE_KEYS:
+        raise QuantizationError(
+            f"{layout} state keys must be exactly {sorted(_PACKED_STATE_KEYS)}"
+        )
+    if type(state["bits"]) is not int or state["bits"] != 4:
+        raise QuantizationError(f"{layout} requires bits == 4")
+    if state["desc_act"] is not False:
+        raise QuantizationError(f"{layout} requires desc_act is False")
+    group_size = state["group_size"]
+    if type(group_size) is not int or group_size <= 0:
+        raise QuantizationError(f"{layout} group_size must be a positive integer")
+    qweight = state["qweight"]
+    qzeros = state["qzeros"]
+    scales = state["scales"]
+    for name, value in (("qweight", qweight), ("qzeros", qzeros)):
+        if not isinstance(value, np.ndarray) or value.dtype != np.dtype("int32"):
+            raise QuantizationError(f"{layout} {name} must be an int32 numpy array")
+    if not isinstance(scales, np.ndarray) or scales.dtype not in (
+        np.dtype("float16"),
+        np.dtype("float32"),
+    ):
+        raise QuantizationError(
+            f"{layout} scales must be a float16 or float32 numpy array"
+        )
+    return qweight, qzeros, scales, group_size
+
+
+def _unpack_int32_nibbles(words: np.ndarray) -> np.ndarray:
+    """Unpack each int32 word into eight low-to-high uint8 nibbles."""
+    bits = words.astype(np.uint32)
+    shifts = np.arange(8, dtype=np.uint32) * np.uint32(4)
+    return ((bits[..., None] >> shifts) & np.uint32(0x0F)).astype(np.uint8)
+
+
+_EXPORTS = {
+    "GGUFModel": "gguf",
+    "GGUFTensorInfo": "gguf",
+    "import_awq": "awq",
+    "import_gguf": "gguf",
+    "import_gptq": "gptq",
+    "import_torchao": "torchao",
+    "parse_gguf": "gguf",
+}
+
+
+def __getattr__(name: str):
+    module_name = _EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f"{__name__}.{module_name}"), name)
+    globals()[name] = value
+    return value
+
+
+__all__ = [
+    "GGUFModel",
+    "GGUFTensorInfo",
+    "ImportedQuantization",
+    "import_awq",
+    "import_gguf",
+    "import_gptq",
+    "import_torchao",
+    "parse_gguf",
+]
