@@ -412,6 +412,25 @@ def compare_testcase(
         if actual_path and actual_path.is_file():
             act_artifacts[name] = Artifact(name=name, path=actual_path)
 
+    # Comparators may need input-side evidence (for example router_logits for
+    # MoE routing-flip margins). Numeric comparison still iterates outputs only.
+    for input_entry in manifest.get("inputs", []):
+        input_name = input_entry.get("name")
+        input_payload = input_entry.get("payload")
+        if (
+            not isinstance(input_name, str)
+            or not isinstance(input_payload, str)
+            or input_name in ref_artifacts
+        ):
+            continue
+        input_path = resolve_contained_path(
+            testcase_dir,
+            input_payload,
+            kind=f"testcase input {input_name!r} payload path",
+        )
+        if input_path.is_file():
+            ref_artifacts[input_name] = Artifact(name=input_name, path=input_path)
+
     top_comparator = getattr(effective_comparison, "comparator", NUMERIC_COMPARATOR_ID) or NUMERIC_COMPARATOR_ID
     per_output_specs = getattr(effective_comparison, "per_output", {}) or {}
 
@@ -569,6 +588,7 @@ def compare_testcase(
                 status=role_status,
                 message=role_msg,
                 value_id=value_id,
+                diagnostics=list(role_res.diagnostics),
             )
         else:
             role_strict_layout = resolved_strict_layout

@@ -167,7 +167,18 @@ failures use the standard contract validation error path.
 - Negative role/shape/dtype cases for both contracts.
 - All tests run in the no-Torch core environment.
 
-## 4. Implementation boundaries for W3a
+## 4. Known v0.1 validation limitation
+
+Contract validators receive tensor metadata only (shape, dtype, quantization
+descriptor), not scalar payload values. W3a therefore enforces `top_k` scalar
+shape and `int32` dtype, `1 <= E`, and `expert_outputs.shape[1] <= E` in the
+contract validator; the exact `top_k` value range `[1, E]` and
+`expert_outputs.shape[1] == top_k` are enforced by the pure-numpy reference
+helpers at execution time. This limitation is accepted for v0.1 because
+metadata-only validation cannot read the scalar payload and still fails closed
+on malformed metadata and shapes.
+
+## 5. Implementation boundaries for W3a
 
 Allowed files are those listed in
 [InferRef_0.13_Execution_Plan.md](InferRef_0.13_Execution_Plan.md) W3a,

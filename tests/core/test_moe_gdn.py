@@ -482,6 +482,10 @@ def test_compare_per_output_dispatches_topk_index_set(tmp_path: Path) -> None:
     assert topk_comparison.status == "fail"
     assert "routing_flip" in topk_comparison.message
     assert "token 0" in topk_comparison.message
+    routing = topk_comparison.diagnostics[0]
+    assert routing["code"] == "routing_flip"
+    assert routing["classification"] == "gross"
+    assert routing["logit_margin"] == pytest.approx(2.0)
     output_comparison = next(
         comparison
         for comparison in report.comparisons
@@ -501,6 +505,39 @@ def test_compare_per_output_dispatches_topk_index_set(tmp_path: Path) -> None:
         if comparison.name == "topk_indices"
     )
     assert order_comparison.status == "pass"
+
+    # A near-tie flip carries the reference router-logit margin and classification.
+    near_logits = logits.copy()
+    near_logits[0] = np.array([1.0, 3.0, 2.995, 2.99], dtype=np.float32)
+    _write_tensor(case_root / "inputs" / "router_logits.irtensor", near_logits)
+    _write_tensor(engine_root / "topk_indices.irtensor", flipped)
+    near_report = compare_testcase(case_root, engine_root)
+    near_comparison = next(
+        comparison
+        for comparison in near_report.comparisons
+        if comparison.name == "topk_indices"
+    )
+    near_routing = near_comparison.diagnostics[0]
+    assert near_routing["classification"] == "near_tie"
+    assert near_routing["logit_margin"] == pytest.approx(0.005, abs=1e-6)
+
+    # Duplicate/subset candidate indices must not raise when logits are loaded.
+    _write_tensor(
+        engine_root / "topk_indices.irtensor",
+        np.array([[1, 1], [0, 1]], dtype=np.int32),
+    )
+    duplicate_report = compare_testcase(case_root, engine_root)
+    duplicate_comparison = next(
+        comparison
+        for comparison in duplicate_report.comparisons
+        if comparison.name == "topk_indices"
+    )
+    assert duplicate_comparison.status == "fail"
+    duplicate_routing = duplicate_comparison.diagnostics[0]
+    assert duplicate_routing["classification"] == "gross"
+    assert duplicate_routing["logit_margin"] is None
+    assert duplicate_routing["missing_indices"] == [2]
+    assert duplicate_routing["unexpected_indices"] == []
 
 
 # -- Gated DeltaNet reference and injected bugs -----------------------------

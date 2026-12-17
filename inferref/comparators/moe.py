@@ -31,7 +31,7 @@ _DEFAULT_LOGITS_ROLE = "router_logits"
 _DEFAULT_NEAR_TIE_MARGIN = 0.01
 _ALLOWED_CONFIG_KEYS = frozenset({"logits_role", "near_tie_margin"})
 
-_FLOAT_DTYPES = ("float32", "float16", "bfloat16", "float64")
+_FLOAT_DTYPES = ("float32", "float16", "bfloat16")
 
 
 # -- Reference helpers ------------------------------------------------------
@@ -41,7 +41,7 @@ def _resolve_dtype(arrays: tuple[np.ndarray, ...], dtype: str | None) -> str:
     if dtype is not None:
         if dtype not in _FLOAT_DTYPES:
             raise ValueError(
-                "dtype must be float32, float16, bfloat16, or float64, "
+                "dtype must be float32, float16, or bfloat16, "
                 f"got {dtype!r}"
             )
         return dtype
@@ -101,10 +101,6 @@ def _extract_norm_topk_prob(value: Any) -> bool:
         )
     if arr.dtype == np.dtype("bool"):
         return bool(arr.reshape(-1)[0])
-    if arr.dtype.kind in "iu":
-        scalar = int(arr.reshape(-1)[0])
-        if scalar in (0, 1):
-            return bool(scalar)
     raise ValueError("norm_topk_prob must be a boolean scalar")
 
 
@@ -502,6 +498,8 @@ class TopKIndexSetComparator:
             margin: float | None = None
             if (
                 logits is not None
+                and missing
+                and unexpected
                 and logits.shape[1] > 0
                 and all(
                     0 <= index < logits.shape[1]
