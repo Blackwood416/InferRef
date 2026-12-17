@@ -148,15 +148,20 @@ Exclusive files:
 
 - `inferref/ir/dtypes.py`
 - `inferref/tensor/packed.py`
+- `inferref/tensor/__init__.py` (export generalized sub-byte helpers)
 - `inferref/tensor/codec.py` (only if packed payload dispatch needs changes)
 - `inferref/quantization/spec.py`
 - `inferref/quantization/reference.py`
+- `inferref/quantization/lut.py` (new, optional codebook helper module)
 - `inferref/quantization/__init__.py`
 - `inferref/quantization/artifacts.py`
 - `inferref/contracts/builtin.py` (M2 contracts only)
 - `tests/core/test_packed_tensor.py`
 - `tests/core/test_quantization.py`
 - `tests/core/test_contracts.py` (M2 cases only)
+- `tests/core/test_contract_registry.py` (approved deviation: hard-coded
+  built-in contract ID expectations only)
+- `tests/core/test_quantization_artifacts.py`
 - `tests/core/test_quantization_lut.py` (new)
 
 Deliverables:
@@ -181,7 +186,8 @@ Acceptance gate:
 
 - Python goldens for INT2/UINT2 and LUT-Q2/Q4 are deterministic.
 - All existing INT4/UINT4/NF4 tests remain green.
-- C++ handoff fixtures are regenerated and checked in.
+- C++ handoff fixtures are generated and validated by W1c using the committed
+  Python reference cases.
 
 ### W1c — C++ Wave 1 wire, packing and quantization ABI (Wave 1, P0)
 
