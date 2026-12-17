@@ -492,3 +492,27 @@ def test_batch_requests_are_validated_before_launch(tmp_path: Path) -> None:
     with pytest.raises(AgentProtocolError, match="must be an identifier"):
         execute_adapter_batch([("../step-0", cases[0][1])], adapter, tmp_path / "runs")
     assert _launch_count(counter) == 0
+
+
+def test_batch_execution_does_not_run_optional_adapter_build(tmp_path: Path) -> None:
+    script = _fake_bridge(tmp_path)
+    counter, environment = _counting(tmp_path)
+    marker = tmp_path / "build-ran.txt"
+    document = _adapter_document(tmp_path, script, environment=environment)
+    document["build"] = {
+        "argv": [
+            "{python}",
+            "-c",
+            f"from pathlib import Path; Path({str(marker)!r}).write_text('x')",
+        ]
+    }
+    path = tmp_path / "adapter.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    adapter = EngineAdapter.load(path)
+    cases = _cases(tmp_path / "cases", ["step-0", "step-1"])
+
+    result = execute_adapter_batch(cases, adapter, tmp_path / "runs")
+
+    assert result["status"] == "pass"
+    assert _launch_count(counter) == 1
+    assert not marker.exists()

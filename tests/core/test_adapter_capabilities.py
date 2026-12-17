@@ -374,3 +374,29 @@ def test_legacy_adapter_without_contracts_remains_unchecked(
     result = execute_adapter(case, EngineAdapter.load(adapter), tmp_path / "runs")
     assert result["status"] not in {"unsupported"}
     assert result["run_id"] is not None or result["status"] == "execution_error"
+
+
+def test_v02_capability_validation_preserved(tmp_path: Path) -> None:
+    payload = {
+        "format": ENGINE_ADAPTER_FORMAT,
+        "format_version": "0.2",
+        "name": "legacy-probe",
+        "target_device": "cpu",
+        "capabilities": {
+            "device_types": ["cpu"],
+            "dtypes": ["float32"],
+            "max_rank": 4,
+            "features": [],
+        },
+        "command": ["{python}", "-c", "pass", "{testcase}", "{output}"],
+    }
+    path = tmp_path / "v02.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    adapter = EngineAdapter.load(path)
+    assert adapter.format_version == "0.2"
+    assert adapter.capabilities is not None
+
+    payload["target_device"] = "xpu"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(AgentProtocolError, match="included in capabilities.device_types"):
+        EngineAdapter.load(path)

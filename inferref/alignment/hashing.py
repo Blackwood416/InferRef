@@ -21,8 +21,12 @@ import hashlib
 import json
 import os
 from collections.abc import Mapping
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
+
+from inferref.ir.paths import PathBoundaryError, resolve_contained_path
+
+BINARY_FINGERPRINT_FORMAT = "inferref-binary-fingerprint/v1"
 
 
 class HashingError(ValueError):
@@ -323,6 +327,8 @@ def normalize_adapter(adapter: Any) -> dict[str, Any]:
         "max_artifact_files",
         "target_device",
         "capabilities",
+        "binary_paths",
+        "build",
     )
     normalized: dict[str, Any] = {
         key: raw[key]
@@ -356,6 +362,15 @@ def normalize_adapter(adapter: Any) -> dict[str, Any]:
         normalized["command"] = list(command)
     elif command is not None and not isinstance(command, list):
         raise HashingError("adapter command must be a string array")
+    binary_paths = normalized.get("binary_paths")
+    if isinstance(binary_paths, tuple):
+        normalized["binary_paths"] = list(binary_paths)
+    build = normalized.get("build")
+    if isinstance(build, Mapping):
+        build_copy = dict(build)
+        if isinstance(build_copy.get("argv"), tuple):
+            build_copy["argv"] = list(build_copy["argv"])
+        normalized["build"] = build_copy
     return normalized
 
 
@@ -377,6 +392,160 @@ def hash_adapter(adapter: Any) -> str:
     return normalized_adapter_sha256(adapter)
 
 
+def _adapter_binary_context(adapter_or_mapping: Any) -> tuple[tuple[str, ...], Path]:
+    """Return configured binary paths and the directory they resolve against."""
+
+    if isinstance(adapter_or_mapping, (str, Path)):
+        source = Path(adapter_or_mapping)
+        try:
+            from inferref.agent.protocol import EngineAdapter
+
+            adapter = EngineAdapter.load(source)
+        except Exception as exc:
+            raise HashingError(f"cannot load adapter {source}: {exc}") from exc
+        return adapter.binary_paths, adapter.working_directory()
+    if hasattr(adapter_or_mapping, "binary_paths") and hasattr(
+        adapter_or_mapping, "working_directory"
+    ):
+        raw_paths = adapter_or_mapping.binary_paths
+        if isinstance(raw_paths, str) or not isinstance(raw_paths, (list, tuple)):
+            raise HashingError("adapter binary_paths must be a string array")
+        return tuple(raw_paths), Path(adapter_or_mapping.working_directory())
+    raw = _adapter_public_record(adapter_or_mapping)
+    raw_paths = raw.get("binary_paths", ())
+    if isinstance(raw_paths, str) or not isinstance(raw_paths, (list, tuple)):
+        raise HashingError("adapter binary_paths must be a string array")
+    source = raw.get("source")
+    directory = (
+        Path(source).parent
+        if isinstance(source, str) and source
+        else Path.cwd()
+    )
+    configured_cwd = raw.get("cwd")
+    if isinstance(configured_cwd, str):
+        base = Path(configured_cwd)
+        if not base.is_absolute():
+            base = directory / base
+    else:
+        base = directory
+    return tuple(raw_paths), base.resolve()
+
+
+def _is_absolute_binary_path(configured: str) -> bool:
+    posix_path = PurePosixPath(configured)
+    windows_path = PureWindowsPath(configured)
+    return (
+        posix_path.is_absolute()
+        or windows_path.is_absolute()
+        or bool(windows_path.drive)
+        or bool(windows_path.root)
+    )
+
+
+def _regular_binary_file(candidate: Path, configured: str) -> Path:
+    try:
+        stat = candidate.lstat()
+    except FileNotFoundError as exc:
+        raise HashingError(f"binary path does not exist: {configured}") from exc
+    except OSError as exc:
+        raise HashingError(f"cannot stat binary path {configured}: {exc}") from exc
+    if _is_symlink_stat(stat):
+        raise HashingError(f"refusing to fingerprint symlink binary path: {configured}")
+    if not _is_regular_stat(stat):
+        raise HashingError(f"binary path is not a regular file: {configured}")
+    try:
+        return candidate.resolve(strict=True)
+    except OSError as exc:
+        raise HashingError(f"cannot resolve binary path {configured}: {exc}") from exc
+
+
+def _reject_symlink_parents(base: Path, configured: str) -> None:
+    current = base
+    for part in Path(configured).parts[:-1]:
+        current = current / part
+        try:
+            stat = current.lstat()
+        except FileNotFoundError as exc:
+            raise HashingError(f"binary path does not exist: {configured}") from exc
+        except OSError as exc:
+            raise HashingError(f"cannot stat binary path {configured}: {exc}") from exc
+        if _is_symlink_stat(stat):
+            raise HashingError(
+                f"refusing to fingerprint symlink in binary path: {configured}"
+            )
+
+
+def _hash_binary_path(base: Path, configured: str) -> tuple[str, str]:
+    if _is_absolute_binary_path(configured):
+        resolved = _regular_binary_file(Path(configured), configured)
+    else:
+        try:
+            resolve_contained_path(base, configured, kind="binary path")
+        except PathBoundaryError as exc:
+            raise HashingError(str(exc)) from exc
+        _reject_symlink_parents(base, configured)
+        resolved = _regular_binary_file(base / configured, configured)
+    try:
+        relative = resolved.relative_to(base)
+    except ValueError:
+        normalized = resolved.as_posix()
+    else:
+        normalized = relative.as_posix()
+    return normalized, sha256_file(resolved)
+
+
+def binary_paths_fingerprint(adapter_or_mapping: Any) -> dict[str, Any]:
+    """Return the deterministic composite fingerprint of adapter binary paths.
+
+    Relative paths resolve against ``adapter.working_directory()`` and must
+    remain inside it. Every entry must be an existing regular file; missing
+    paths, directories, symlinks and escaping relative paths fail closed before
+    any engine process can start. The returned mapping has ``fingerprint`` (the
+    composite SHA-256 hex digest) and ``files`` (normalized path -> file
+    SHA-256) keys.
+    """
+
+    paths, working_directory = _adapter_binary_context(adapter_or_mapping)
+    if (
+        not paths
+        or not all(isinstance(item, str) and item for item in paths)
+        or len(set(paths)) != len(paths)
+    ):
+        raise HashingError(
+            "adapter binary_paths must be a non-empty unique string array"
+        )
+    base = working_directory.resolve()
+    try:
+        base_stat = base.lstat()
+    except OSError as exc:
+        raise HashingError(
+            f"cannot stat adapter working directory {base}: {exc}"
+        ) from exc
+    if _is_symlink_stat(base_stat) or not base.is_dir():
+        raise HashingError(f"adapter working directory is not a directory: {base}")
+    files: dict[str, str] = {}
+    for configured in paths:
+        normalized, digest = _hash_binary_path(base, configured)
+        if normalized in files:
+            raise HashingError(
+                f"duplicate binary path after normalization: {normalized}"
+            )
+        files[normalized] = digest
+    ordered = sorted(files)
+    manifest = {
+        "format": BINARY_FINGERPRINT_FORMAT,
+        "files": [
+            {"path": path, "sha256": files[path]}
+            for path in ordered
+        ],
+    }
+    fingerprint = canonical_json_sha256(manifest)
+    return {
+        "fingerprint": fingerprint,
+        "files": {path: files[path] for path in ordered},
+    }
+
+
 def hash_path(path: str | Path) -> str:
     """Hash a regular file or a directory tree."""
 
@@ -395,8 +564,10 @@ def hash_path(path: str | Path) -> str:
 
 
 __all__ = [
+    "BINARY_FINGERPRINT_FORMAT",
     "HashingError",
     "adapter_normalized_sha256",
+    "binary_paths_fingerprint",
     "canonical_json",
     "canonical_json_sha256",
     "canonical_sha256",

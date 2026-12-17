@@ -10,6 +10,8 @@ import pytest
 
 from inferref.agent.protocol import EngineAdapter
 from inferref.alignment.hashing import (
+    HashingError,
+    binary_paths_fingerprint,
     normalized_adapter_sha256,
     sha256_file,
     trace_metadata_sha256,
@@ -209,6 +211,117 @@ def test_engine_identity_resolution_follows_trusted_python_symlink(
     assert identity["kind"] == "file"
     assert identity["revision"].startswith("sha256:")
     assert identity["dirty"] is False
+
+
+def test_engine_identity_binds_binary_paths_and_runner_never_builds(
+    tmp_path: Path,
+) -> None:
+    pkg = _make_trace(tmp_path / "trace")
+    binary = tmp_path / "engine.bin"
+    binary.write_bytes(b"engine-v1")
+    marker = tmp_path / "build-ran.txt"
+    script = (
+        "import sys, shutil; from pathlib import Path; "
+        "tc, out = Path(sys.argv[1]), Path(sys.argv[2]); "
+        "shutil.copytree(tc / 'reference', out, dirs_exist_ok=True)"
+    )
+    data = {
+        "format": "inferref-engine-adapter",
+        "format_version": "0.3",
+        "name": "binary-engine",
+        "target_device": "cpu",
+        "capabilities": {
+            "device_types": ["cpu"],
+            "dtypes": ["float32"],
+            "max_rank": 4,
+        },
+        "binary_paths": ["engine.bin"],
+        "build": {
+            "argv": [
+                "{python}",
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).write_text('x')",
+            ]
+        },
+        "command": ["{python}", "-c", script, "{testcase}", "{output}"],
+    }
+    adapter_path = tmp_path / "adapter_binary.json"
+    adapter_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    adapter = EngineAdapter.load(adapter_path)
+    fingerprint = binary_paths_fingerprint(adapter)
+    identity = resolve_engine_identity(adapter)
+    assert identity["kind"] == "binary"
+    assert identity["path_sha256"] == fingerprint["fingerprint"]
+    assert identity["files"] == fingerprint["files"]
+
+    store = AlignmentStore.initialize(
+        tmp_path / "alignment_binary",
+        trace_path=pkg.root,
+        adapter_path=adapter_path,
+        trace_metadata_digest=trace_metadata_sha256(pkg.root),
+        adapter_digest=normalized_adapter_sha256(adapter.to_dict()),
+    )
+    runner = AlignmentRunner(store, pkg, adapter)
+    results = runner.run(limit=1, boundary_ids=["region:1"])
+
+    assert [result.status for result in results] == ["pass"]
+    assert not marker.exists()
+    comparison_evidence = [
+        evidence
+        for evidence in store.evidence.values()
+        if evidence.type == "numerical_comparison"
+    ]
+    assert comparison_evidence
+    # Evidence normalization retains the comparison-relevant identity triple;
+    # resolve_engine_identity carries the full fingerprint payload.
+    stored_identity = comparison_evidence[0].provenance["engine_identity"]
+    assert stored_identity["kind"] == "binary"
+    assert stored_identity["revision"] == identity["revision"]
+
+    binary.write_bytes(b"engine-v2")
+    rebuilt_identity = resolve_engine_identity(adapter)
+    assert rebuilt_identity["revision"] != identity["revision"]
+    assert rebuilt_identity["path_sha256"] != identity["path_sha256"]
+
+
+def test_runner_missing_binary_path_fails_closed_before_launch(
+    tmp_path: Path,
+) -> None:
+    pkg = _make_trace(tmp_path / "trace")
+    launched = tmp_path / "launched.txt"
+    script = (
+        "from pathlib import Path; "
+        f"Path({str(launched)!r}).write_text('x'); "
+        "raise SystemExit(0)"
+    )
+    data = {
+        "format": "inferref-engine-adapter",
+        "format_version": "0.3",
+        "name": "missing-binary-engine",
+        "target_device": "cpu",
+        "capabilities": {
+            "device_types": ["cpu"],
+            "dtypes": ["float32"],
+            "max_rank": 4,
+        },
+        "binary_paths": ["missing.bin"],
+        "command": ["{python}", "-c", script, "{testcase}", "{output}"],
+    }
+    adapter_path = tmp_path / "adapter_missing_binary.json"
+    adapter_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    adapter = EngineAdapter.load(adapter_path)
+    store = AlignmentStore.initialize(
+        tmp_path / "alignment_missing_binary",
+        trace_path=pkg.root,
+        adapter_path=adapter_path,
+        trace_metadata_digest=trace_metadata_sha256(pkg.root),
+        adapter_digest=normalized_adapter_sha256(adapter.to_dict()),
+    )
+    runner = AlignmentRunner(store, pkg, adapter)
+
+    with pytest.raises(HashingError, match="does not exist"):
+        runner.run(limit=1, boundary_ids=["region:1"])
+    assert not launched.exists()
 
 
 def test_runner_initialization_digest_check(tmp_path: Path) -> None:

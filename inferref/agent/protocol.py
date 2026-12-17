@@ -7,7 +7,7 @@ import math
 import string
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from inferref.quantization.artifacts import QUANTIZATION_FEATURES
@@ -16,13 +16,18 @@ from inferref.testcase.requirements import is_contract_id
 AGENT_PROTOCOL_FORMAT = "inferref-agent-response"
 AGENT_PROTOCOL_VERSION = "0.1"
 ENGINE_ADAPTER_FORMAT = "inferref-engine-adapter"
-ENGINE_ADAPTER_VERSION = "0.2"
-ENGINE_ADAPTER_READ_VERSIONS = ("0.1", "0.2")
+ENGINE_ADAPTER_VERSION = "0.3"
+ENGINE_ADAPTER_READ_VERSIONS = ("0.1", "0.2", "0.3")
 
 _ADAPTER_PLACEHOLDERS = frozenset({"testcase", "output", "adapter_dir", "python"})
+_BUILD_PLACEHOLDERS = frozenset({"adapter_dir", "python"})
 # The placeholders that name one testcase, so a command containing them cannot
 # also receive a multi-item batch manifest.
 _PER_TESTCASE_PLACEHOLDERS = frozenset({"testcase", "output"})
+# Adapter v0.2 introduced mandatory target_device/capabilities declarations;
+# v0.3 keeps that requirement and adds optional binary_paths/build fields.
+_CAPABILITY_ADAPTER_VERSIONS = frozenset({"0.2", "0.3"})
+_BUILD_KEYS = frozenset({"argv", "cwd", "timeout_s"})
 
 
 class AgentProtocolError(ValueError):
@@ -43,12 +48,17 @@ ADAPTER_FEATURES = frozenset(
 )
 
 
-def _placeholder_fields(value: str, formatter: string.Formatter) -> set[str]:
+def _placeholder_fields(
+    value: str,
+    formatter: string.Formatter,
+    *,
+    allowed: frozenset[str] = _ADAPTER_PLACEHOLDERS,
+) -> set[str]:
     try:
         fields = {field for _, field, _, _ in formatter.parse(value) if field}
     except ValueError as exc:
         raise AgentProtocolError(f"invalid adapter placeholder syntax: {exc}") from exc
-    unknown = fields - _ADAPTER_PLACEHOLDERS
+    unknown = fields - allowed
     if unknown:
         raise AgentProtocolError(
             "unsupported adapter placeholder(s): " + ", ".join(sorted(unknown))
@@ -65,6 +75,55 @@ def _string_array(value: Any, where: str) -> tuple[str, ...]:
     ):
         raise AgentProtocolError(f"{where} must be a non-empty unique string array")
     return tuple(value)
+
+
+def _argv_array(value: Any, where: str) -> tuple[str, ...]:
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(item, str) and item for item in value)
+    ):
+        raise AgentProtocolError(f"{where} must be a non-empty string array")
+    return tuple(value)
+
+
+def _parse_build(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise AgentProtocolError("adapter build must be an object")
+    unknown = sorted(set(value) - _BUILD_KEYS)
+    if unknown:
+        raise AgentProtocolError(
+            "adapter build contains unknown field(s): " + ", ".join(unknown)
+        )
+    if "argv" not in value:
+        raise AgentProtocolError("adapter build.argv is required")
+    argv = _argv_array(value["argv"], "adapter build.argv")
+    cwd = value.get("cwd")
+    if cwd is not None:
+        if not isinstance(cwd, str) or not cwd:
+            raise AgentProtocolError("adapter build.cwd must be a string or null")
+        posix_path = PurePosixPath(cwd)
+        windows_path = PureWindowsPath(cwd)
+        if (
+            posix_path.is_absolute()
+            or windows_path.is_absolute()
+            or bool(windows_path.drive)
+            or bool(windows_path.root)
+        ):
+            raise AgentProtocolError(
+                "adapter build.cwd must be relative to the adapter directory"
+            )
+    raw_timeout = value.get("timeout_s", 300.0)
+    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+        raise AgentProtocolError(
+            "adapter build.timeout_s must be a positive finite number"
+        )
+    timeout_s = float(raw_timeout)
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise AgentProtocolError(
+            "adapter build.timeout_s must be a positive finite number"
+        )
+    return {"argv": list(argv), "cwd": cwd, "timeout_s": timeout_s}
 
 
 @dataclass(frozen=True)
@@ -385,6 +444,8 @@ class EngineAdapter:
     target_device: str | None = None
     capabilities: AdapterCapabilities | None = None
     format_version: str = ENGINE_ADAPTER_VERSION
+    binary_paths: tuple[str, ...] = ()
+    build: dict[str, Any] | None = None
     source: Path | None = field(default=None, compare=False)
 
     @classmethod
@@ -456,7 +517,9 @@ class EngineAdapter:
             )
         target_device = data.get("target_device")
         raw_capabilities = data.get("capabilities")
-        if format_version == ENGINE_ADAPTER_VERSION:
+        binary_paths: tuple[str, ...] = ()
+        build: dict[str, Any] | None = None
+        if format_version in _CAPABILITY_ADAPTER_VERSIONS:
             if not isinstance(target_device, str) or not target_device:
                 raise AgentProtocolError(
                     "adapter target_device must be a non-empty string"
@@ -466,6 +529,15 @@ class EngineAdapter:
                 raise AgentProtocolError(
                     "adapter target_device must be included in capabilities.device_types"
                 )
+            if format_version == "0.3":
+                raw_binary_paths = data.get("binary_paths")
+                if raw_binary_paths is not None:
+                    binary_paths = _string_array(
+                        raw_binary_paths, "adapter binary_paths"
+                    )
+                raw_build = data.get("build")
+                if raw_build is not None:
+                    build = _parse_build(raw_build)
         else:
             target_device = None
             capabilities = None
@@ -482,6 +554,8 @@ class EngineAdapter:
             target_device=target_device,
             capabilities=capabilities,
             format_version=format_version,
+            binary_paths=binary_paths,
+            build=build,
             source=source,
         )
         adapter._validate_placeholders()
@@ -522,7 +596,7 @@ class EngineAdapter:
         return command, environment
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "format": ENGINE_ADAPTER_FORMAT,
             "format_version": self.format_version,
             "name": self.name,
@@ -540,6 +614,15 @@ class EngineAdapter:
             "capabilities": self.capabilities.to_dict() if self.capabilities else None,
             "source": str(self.source) if self.source else None,
         }
+        if self.binary_paths:
+            result["binary_paths"] = list(self.binary_paths)
+        if self.build is not None:
+            result["build"] = {
+                "argv": list(self.build.get("argv", ())),
+                "cwd": self.build.get("cwd"),
+                "timeout_s": self.build.get("timeout_s", 300.0),
+            }
+        return result
 
     def _validate_placeholders(self) -> None:
         formatter = string.Formatter()
@@ -560,10 +643,21 @@ class EngineAdapter:
                     + ", ".join(sorted(per_testcase))
                     + "; a batch command receives --batch-manifest instead"
                 )
+        else:
+            missing = _PER_TESTCASE_PLACEHOLDERS - observed
+            if missing:
+                raise AgentProtocolError(
+                    "adapter command/environment must reference placeholder(s): "
+                    + ", ".join(sorted(missing))
+                )
+        self._validate_build_placeholders(formatter)
+
+    def _validate_build_placeholders(self, formatter: string.Formatter) -> None:
+        if self.build is None:
             return
-        missing = _PER_TESTCASE_PLACEHOLDERS - observed
-        if missing:
-            raise AgentProtocolError(
-                "adapter command/environment must reference placeholder(s): "
-                + ", ".join(sorted(missing))
-            )
+        values = list(self.build.get("argv", ()))
+        cwd = self.build.get("cwd")
+        if isinstance(cwd, str):
+            values.append(cwd)
+        for value in values:
+            _placeholder_fields(value, formatter, allowed=_BUILD_PLACEHOLDERS)

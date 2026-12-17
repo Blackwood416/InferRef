@@ -25,6 +25,7 @@ from inferref.alignment.evidence import (
     build_comparison_evidence,
 )
 from inferref.alignment.hashing import (
+    binary_paths_fingerprint,
     canonical_json_sha256,
     normalized_adapter_sha256,
     sha256_file,
@@ -151,6 +152,15 @@ def resolve_engine_identity(
     explicit_revision: str | None = None,
 ) -> dict[str, Any]:
     """Derive a stable engine identity dictionary or require explicit revision."""
+    if adapter.binary_paths:
+        fingerprint = binary_paths_fingerprint(adapter)
+        return {
+            "kind": "binary",
+            "revision": f"sha256:{fingerprint['fingerprint'][:16]}",
+            "dirty": False,
+            "path_sha256": fingerprint["fingerprint"],
+            "files": fingerprint["files"],
+        }
     if explicit_revision is not None:
         return {"kind": "manual", "revision": str(explicit_revision), "dirty": False}
 
