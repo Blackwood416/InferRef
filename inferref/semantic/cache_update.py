@@ -185,4 +185,13 @@ class CacheUpdateDetector:
         if not module_stack:
             return ""
         module = package.module(module_stack[-1])
-        return module.path if module else ""
+        if module is None:
+            return ""
+        path = module.path
+        # Transformers latest wraps some recurrent cache helpers in
+        # torch.func-style ``Func`` modules. They are implementation wrappers,
+        # not distinct logical scopes; normalize them so repeated prefill/decode
+        # updates share one base scope and receive stable ordinals.
+        while path.endswith(".Func"):
+            path = path[: -len(".Func")]
+        return path

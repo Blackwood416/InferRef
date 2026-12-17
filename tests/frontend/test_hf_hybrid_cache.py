@@ -139,7 +139,10 @@ def test_qwen35_state_cache_versions_are_truthful(
     assert len(state_mutations) >= 3
     transitions: dict[int, list[tuple[int, int]]] = defaultdict(list)
     for op in state_mutations:
-        assert op.canonical_name == "aten.copy_.default"
+        # Transformers 5.14 uses copy_ for the explicit conv/recurrent state
+        # update; latest releases can express the same in-place update as
+        # add_. Both are truthful storage mutations on the traced state.
+        assert op.canonical_name in {"aten.copy_.default", "aten.add_.Tensor"}
         assert len(op.effects.mutated_storages) == 1
         mutation = op.effects.mutated_storages[0]
         transitions[mutation.storage_id].append(
