@@ -15,7 +15,14 @@ SCHEME = "affine-int8/v1"
 AFFINE_SCHEMES = {"affine-int8/v1": "int8", "affine-int4/v1": "int4", "affine-uint4/v1": "uint4"}
 #: Wave 1 minimal scaled-FP8 descriptor; e5m2 and per_block belong to M3.
 FP8_SCHEMES = {"scaled-fp8-e4m3fn/v1": "float8_e4m3fn"}
+#: Generalized LUT codebook schemes and their fixed codebook lengths.
+LUT_SCHEMES = {"lut-q2/v1": "uint2", "lut-q4/v1": "uint4"}
+LUT_CODEBOOK_LENGTHS = {"lut-q2/v1": 4, "lut-q4/v1": 16}
 _MAX_I64 = (1 << 63) - 1
+
+
+def _is_codebook_scheme(scheme: Any) -> bool:
+    return isinstance(scheme, str) and (scheme == "nf4/v1" or scheme in LUT_SCHEMES)
 
 
 class QuantizationError(ValueError):
@@ -42,14 +49,15 @@ def _integer(value: Any, name: str, *, minimum: int = 0) -> None:
 
 @dataclass(frozen=True, kw_only=True)
 class QuantizationSpec:
-    """Affine INT8/INT4/UINT4, NF4, or scaled FP8 with explicit parameter references.
+    """Affine INT8/INT4/UINT4, NF4, LUT, or scaled FP8 with explicit parameter references.
 
     ``zero_point_value_id=None`` explicitly means a symmetric zero point of 0.
     IDs are immutable tensor value IDs, not filenames or runtime addresses.
     Per-group parameters have the logical shape with ``axis`` replaced by
     ceil(axis length / group_size); the final group may be shorter.
-    NF4 uses flattened blocks and a separately referenced codebook instead
-    of affine zero points. All schemes dequantize in float32.
+    NF4 and LUT schemes use flattened row-major blocks and a separately
+    referenced codebook instead of affine zero points. All schemes dequantize
+    in float32.
     """
 
     logical_shape: tuple[int, ...]
@@ -69,18 +77,20 @@ class QuantizationSpec:
     def __post_init__(self) -> None:
         nf4 = self.scheme == "nf4/v1"
         fp8 = isinstance(self.scheme, str) and self.scheme in FP8_SCHEMES
+        lut = isinstance(self.scheme, str) and self.scheme in LUT_SCHEMES
         if not isinstance(self.scheme, str) or (
-            self.scheme not in AFFINE_SCHEMES and not nf4 and not fp8
+            self.scheme not in AFFINE_SCHEMES and not nf4 and not fp8 and not lut
         ):
             raise QuantizationError(f"unsupported scheme: {self.scheme!r}")
         expected_storage = (
-            "uint4" if nf4 else FP8_SCHEMES[self.scheme] if fp8 else AFFINE_SCHEMES[self.scheme]
+            "uint4" if nf4 else LUT_SCHEMES[self.scheme] if lut else FP8_SCHEMES[self.scheme] if fp8 else AFFINE_SCHEMES[self.scheme]
         )
         if self.storage_dtype != expected_storage:
             raise QuantizationError(f"unsupported storage_dtype {self.storage_dtype!r} for {self.scheme}")
+        codebook_scheme = nf4 or lut
         for name, supported in (
-            ("compute_dtype", "float32"), ("rounding", "none" if nf4 else "nearest_even"),
-            ("saturation", "none" if nf4 else "clamp"),
+            ("compute_dtype", "float32"), ("rounding", "none" if codebook_scheme else "nearest_even"),
+            ("saturation", "none" if codebook_scheme else "clamp"),
         ):
             if getattr(self, name) != supported:
                 raise QuantizationError(f"unsupported {name}: {getattr(self, name)!r}")
@@ -95,6 +105,20 @@ class QuantizationSpec:
                 raise QuantizationError("NF4 requires a distinct codebook ID and bitsandbytes-nf4/v1 identity")
             if self.zero_point_value_id is not None or self.axis is not None or self.granularity != "per_block":
                 raise QuantizationError("NF4 requires per_block granularity, null axis and null zero point")
+            _integer(self.group_size, "group_size", minimum=1)
+            return
+        if lut:
+            _integer(self.codebook_value_id, "codebook_value_id")
+            if self.codebook_value_id == self.scale_value_id:
+                raise QuantizationError("LUT quantization requires distinct scale and codebook IDs")
+            if not isinstance(self.codebook, str) or not self.codebook.strip():
+                raise QuantizationError("LUT quantization requires a non-empty codebook identity")
+            if self.zero_point_value_id is not None:
+                raise QuantizationError("LUT quantization requires a null zero point")
+            if self.granularity not in ("per_block", "per_group"):
+                raise QuantizationError(f"unsupported granularity: {self.granularity!r}")
+            if self.axis is not None:
+                raise QuantizationError("LUT quantization requires axis=null")
             _integer(self.group_size, "group_size", minimum=1)
             return
         if fp8:
@@ -145,16 +169,23 @@ class QuantizationSpec:
     @property
     def code_range(self) -> tuple[int, int]:
         return {"int8": (-128, 127), "int4": (-8, 7), "uint4": (0, 15),
+                "int2": (-2, 1), "uint2": (0, 3),
                 "float8_e4m3fn": (0, 255)}[self.storage_dtype]
 
     @property
     def zero_point_dtype(self) -> str:
-        return "uint8" if self.storage_dtype == "uint4" else "int8"
+        return "uint8" if self.storage_dtype in ("uint4", "uint2") else "int8"
+
+    @property
+    def codebook_length(self) -> int | None:
+        if self.scheme == "nf4/v1":
+            return 16
+        return LUT_CODEBOOK_LENGTHS.get(self.scheme)
 
     @property
     def parameter_shape(self) -> tuple[int, ...]:
         """Exact required shape of both scale and (when present) zero point."""
-        if self.scheme == "nf4/v1":
+        if _is_codebook_scheme(self.scheme):
             numel = 1
             for dim in self.logical_shape:
                 numel *= dim
@@ -194,7 +225,7 @@ class QuantizationSpec:
             "compute_dtype": self.compute_dtype,
             "rounding": self.rounding,
             "saturation": self.saturation,
-            **({"codebook_value_id": self.codebook_value_id, "codebook": self.codebook} if self.scheme == "nf4/v1" else {}),
+            **({"codebook_value_id": self.codebook_value_id, "codebook": self.codebook} if _is_codebook_scheme(self.scheme) else {}),
         }
 
     @classmethod
@@ -207,7 +238,7 @@ class QuantizationSpec:
             "scale_value_id", "zero_point_value_id", "granularity", "axis",
             "group_size", "compute_dtype", "rounding", "saturation",
         }
-        if data.get("scheme") == "nf4/v1":
+        if _is_codebook_scheme(data.get("scheme")):
             expected.update(("codebook_value_id", "codebook"))
         if set(data) != expected:
             raise QuantizationError(

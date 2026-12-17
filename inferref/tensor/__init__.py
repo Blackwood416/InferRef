@@ -25,7 +25,12 @@ from inferref.tensor.dtype_numpy import (
     numpy_dtype_for,
     to_comparable_float,
 )
-from inferref.tensor.packed import pack_nibbles, unpack_nibbles
+from inferref.tensor.packed import (
+    pack_nibbles,
+    pack_subbyte,
+    unpack_nibbles,
+    unpack_subbyte,
+)
 
 __all__ = [
     "FLAG_CANONICAL_CONTIGUOUS",
@@ -42,10 +47,12 @@ __all__ = [
     "inferref_dtype_for_numpy",
     "numpy_dtype_for",
     "pack_nibbles",
+    "pack_subbyte",
     "read",
     "read_stream",
     "to_comparable_float",
     "unpack_nibbles",
+    "unpack_subbyte",
     "write",
     "write_array",
 ]

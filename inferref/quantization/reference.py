@@ -12,7 +12,12 @@ from collections.abc import Mapping
 
 import numpy as np
 
-from inferref.quantization.spec import FP8_SCHEMES, QuantizationError, QuantizationSpec
+from inferref.quantization.spec import (
+    FP8_SCHEMES,
+    LUT_SCHEMES,
+    QuantizationError,
+    QuantizationSpec,
+)
 from inferref.tensor.codec import TensorView, encode
 from inferref.tensor.dtype_numpy import (
     bfloat16_bytes_to_float32,
@@ -66,6 +71,8 @@ def _parameters(
         raise QuantizationError("spec must be a validated QuantizationSpec")
     if spec.scheme == "nf4/v1":
         raise QuantizationError("NF4 is a codebook scheme, not affine quantization")
+    if spec.scheme in LUT_SCHEMES:
+        raise QuantizationError("LUT quantization is a codebook scheme, not affine quantization")
     if spec.scheme in FP8_SCHEMES:
         raise QuantizationError("scaled FP8 is not affine quantization")
     scale = _parameter(values, spec.scale_value_id, "float32", spec.parameter_shape, "scale")
@@ -147,11 +154,22 @@ def dequantize_fp8(
     return result
 
 
+def dequantize_lut(codes, spec, *, values):
+    """Dispatch to the LUT-Q2/Q4 codebook dequantizer."""
+    from inferref.quantization.lut import dequantize_lut as _dequantize_lut
+
+    return _dequantize_lut(codes, spec, values=values)
+
+
 def validate_parameters(spec, values):
     if spec.scheme == "nf4/v1":
         from inferref.quantization.nf4 import nf4_parameters
 
         return nf4_parameters(spec, values)
+    if spec.scheme in LUT_SCHEMES:
+        from inferref.quantization.lut import lut_parameters
+
+        return lut_parameters(spec, values)
     if spec.scheme in FP8_SCHEMES:
         return _fp8_parameters(spec, values)
     return _parameters(spec, values)
@@ -163,6 +181,8 @@ def dequantize(codes, spec, *, values):
         from inferref.quantization.nf4 import dequantize_nf4
 
         return dequantize_nf4(codes, spec, values=values)
+    if spec.scheme in LUT_SCHEMES:
+        return dequantize_lut(codes, spec, values=values)
     if spec.scheme in FP8_SCHEMES:
         return dequantize_fp8(codes, spec, values=values)
     return dequantize_affine(codes, spec, values=values)
@@ -338,7 +358,7 @@ def linear_int4_reference(
     values: Mapping[int, TensorView],
 ) -> np.ndarray:
     """W4A16: float16 inputs, float32 dequant/matmul, final float16 rounding."""
-    if spec.storage_dtype not in {"int4", "uint4"} or spec.scheme == "nf4/v1":
+    if spec.storage_dtype not in {"int4", "uint4"} or spec.scheme == "nf4/v1" or spec.scheme in LUT_SCHEMES:
         raise QuantizationError("W4A16 requires explicit affine int4 or uint4 weights")
     return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="float16")
 
@@ -355,7 +375,7 @@ def linear_int4_bf16_reference(
     values: Mapping[int, TensorView],
 ) -> np.ndarray:
     """W4A16 bf16 I/O: float32 dequant/matmul, one nearest-even bf16 conversion."""
-    if spec.storage_dtype not in {"int4", "uint4"} or spec.scheme == "nf4/v1":
+    if spec.storage_dtype not in {"int4", "uint4"} or spec.scheme == "nf4/v1" or spec.scheme in LUT_SCHEMES:
         raise QuantizationError("W4A16 bf16 requires explicit affine int4 or uint4 weights")
     return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="bfloat16")
 
@@ -364,6 +384,20 @@ def linear_nf4_bf16_reference(inputs, weights, spec, *, values):
     """NF4 W4A16 bf16 I/O with float32 dequant/accum and one nearest-even bf16 output."""
     if spec.scheme != "nf4/v1":
         raise QuantizationError("NF4 Linear requires nf4/v1")
+    return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="bfloat16")
+
+
+def linear_lut_q2_reference(inputs, weights, spec, *, values):
+    """LUT-Q2 W2A16: float16 I/O, float32 dequant/matmul, single float16 cast."""
+    if spec.scheme != "lut-q2/v1":
+        raise QuantizationError("LUT-Q2 Linear requires lut-q2/v1")
+    return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="float16")
+
+
+def linear_lut_q2_bf16_reference(inputs, weights, spec, *, values):
+    """LUT-Q2 W2A16 bf16 I/O: float32 dequant/accum, single nearest-even bf16 cast."""
+    if spec.scheme != "lut-q2/v1":
+        raise QuantizationError("LUT-Q2 Linear requires lut-q2/v1")
     return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="bfloat16")
 
 

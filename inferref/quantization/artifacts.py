@@ -12,6 +12,7 @@ from inferref.quantization.dependencies import (
 from inferref.quantization.spec import (
     AFFINE_SCHEMES,
     FP8_SCHEMES,
+    LUT_SCHEMES,
     QuantizationError,
     QuantizationSpec,
 )
@@ -25,7 +26,13 @@ QUANTIZATION_FEATURES = frozenset(
     f"quantization/{scheme}/{granularity}"
     for scheme in (*AFFINE_SCHEMES, *FP8_SCHEMES)
     for granularity in ("per_tensor", "per_axis", "per_group")
+) | frozenset(
+    f"quantization/{scheme}/{granularity}"
+    for scheme in LUT_SCHEMES
+    for granularity in ("per_block", "per_group")
 ) | {
+    f"quantization/{scheme}" for scheme in LUT_SCHEMES
+} | {
     "quantization/nf4/v1/per_block",
     # Contract-level capability (freeze §1): an engine that declares it can run
     # ``linear/w8a8-int32-accum/v1`` with the granularities it also declares.
@@ -64,7 +71,10 @@ def validate_registry(records: list[dict[str, Any]], roots: Iterable[int] | None
             dtype = "float32" if parameter_id == spec.scale_value_id else spec.zero_point_dtype
             shape = spec.parameter_shape
             if parameter_id == spec.codebook_value_id:
-                dtype, shape = "float32", (16,)
+                length = spec.codebook_length
+                if length is None:
+                    raise QuantizationError(f"value {value_id}: codebook scheme has no codebook length")
+                dtype, shape = "float32", (length,)
             if parameter.get("dtype") != dtype or parameter.get("shape") != list(shape):
                 raise QuantizationError(f"parameter {parameter_id}: expected {dtype} {shape}")
     return closure

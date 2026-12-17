@@ -1,41 +1,85 @@
-"""Canonical low-nibble-first INT4/UINT4 packing, independent of quantization."""
+"""Canonical sub-byte packing, independent of quantization.
+
+Four-bit types use two logical elements per byte, low nibble first. Two-bit
+types use four logical elements per byte, LSB-first. Signed values are stored
+as two's-complement bit patterns; unused high bits in the final byte must be
+zero.
+"""
 
 from __future__ import annotations
 
 import numpy as np
 
-from inferref.ir.dtypes import PACKED_DTYPES, dtype_payload_nbytes
+from inferref.ir.dtypes import (
+    PACKED_DTYPE_BITS,
+    PACKED_DTYPES,
+    dtype_payload_nbytes,
+    packed_tail_mask,
+)
+
+_CARRIERS = {"int2": "int8", "int4": "int8", "uint2": "uint8", "uint4": "uint8"}
+_RANGES = {"int2": (-2, 1), "int4": (-8, 7), "uint2": (0, 3), "uint4": (0, 15)}
 
 
-def pack_nibbles(values: np.ndarray, dtype: str) -> bytes:
+def _tail_error(dtype: str) -> str:
+    return "unused high nibble must be zero" if PACKED_DTYPE_BITS[dtype] == 4 else "unused high tail bits must be zero"
+
+
+def pack_subbyte(values: np.ndarray, dtype: str) -> bytes:
+    """Pack logical codes into canonical little-endian bytes for ``dtype``."""
     if dtype not in PACKED_DTYPES:
         raise ValueError(f"not a packed dtype: {dtype}")
-    carrier = np.dtype("int8" if dtype == "int4" else "uint8")
+    carrier = np.dtype(_CARRIERS[dtype])
     if not isinstance(values, np.ndarray) or values.dtype != carrier:
         raise ValueError(f"{dtype} packing requires logical {carrier.name} codes (no implicit cast)")
-    low, high = (-8, 7) if dtype == "int4" else (0, 15)
+    low, high = _RANGES[dtype]
     if np.any(values < low) or np.any(values > high):
         raise ValueError(f"{dtype} codes must be in [{low}, {high}]")
-    nibbles = values.reshape(-1).astype(np.uint8) & 15
-    packed = np.zeros((values.size + 1) // 2, dtype=np.uint8)
-    packed[:] = nibbles[::2]
-    packed[:values.size // 2] |= nibbles[1::2] << 4
+    bits = PACKED_DTYPE_BITS[dtype]
+    per_byte = 8 // bits
+    mask = (1 << bits) - 1
+    flat = values.reshape(-1).astype(np.uint8) & mask
+    packed = np.zeros(dtype_payload_nbytes(dtype, flat.size), dtype=np.uint8)
+    for slot in range(per_byte):
+        chunk = flat[slot::per_byte]
+        if chunk.size:
+            packed[:chunk.size] |= chunk << (bits * slot)
     return packed.tobytes()
 
 
-def unpack_nibbles(payload: bytes, dtype: str, numel: int) -> np.ndarray:
+def unpack_subbyte(payload: bytes, dtype: str, numel: int) -> np.ndarray:
+    """Unpack canonical little-endian bytes into logical codes for ``dtype``."""
     if dtype not in PACKED_DTYPES:
         raise ValueError(f"not a packed dtype: {dtype}")
     if len(payload) != dtype_payload_nbytes(dtype, numel):
         raise ValueError("packed payload length does not match logical numel")
-    if numel % 2 and payload[-1] & 0xf0:
-        raise ValueError("unused high nibble must be zero")
+    mask = packed_tail_mask(dtype, numel)
+    if mask and payload[-1] & mask:
+        raise ValueError(_tail_error(dtype))
+    bits = PACKED_DTYPE_BITS[dtype]
+    per_byte = 8 // bits
+    code_mask = (1 << bits) - 1
     packed = np.frombuffer(payload, dtype=np.uint8)
-    values = np.empty(numel, dtype=np.uint8)
-    values[::2] = packed & 15
-    values[1::2] = packed[:numel // 2] >> 4
-    if dtype == "int4":
+    unpacked = np.empty((packed.size, per_byte), dtype=np.uint8)
+    for slot in range(per_byte):
+        unpacked[:, slot] = (packed >> (bits * slot)) & code_mask
+    values = unpacked.reshape(-1)[:numel].copy()
+    if dtype in ("int2", "int4"):
         signed = values.astype(np.int8)
-        signed[signed >= 8] -= 16
+        signed[signed >= (1 << (bits - 1))] -= 1 << bits
         return signed
     return values
+
+
+def pack_nibbles(values: np.ndarray, dtype: str) -> bytes:
+    """Pack INT4/UINT4 codes; 2-bit dtypes are intentionally rejected here."""
+    if dtype not in {"int4", "uint4"}:
+        raise ValueError(f"pack_nibbles supports only int4/uint4, got {dtype!r}")
+    return pack_subbyte(values, dtype)
+
+
+def unpack_nibbles(payload: bytes, dtype: str, numel: int) -> np.ndarray:
+    """Unpack INT4/UINT4 codes; 2-bit dtypes are intentionally rejected here."""
+    if dtype not in {"int4", "uint4"}:
+        raise ValueError(f"unpack_nibbles supports only int4/uint4, got {dtype!r}")
+    return unpack_subbyte(payload, dtype, numel)

@@ -58,6 +58,34 @@ def bf16(values):
     return float32_to_bfloat16_bytes(np.asarray(values, dtype=np.float32))
 
 
+def test_lut_descriptor_roundtrip_code_range_and_dependencies():
+    for scheme, storage, length, code_range in (
+        ("lut-q2/v1", "uint2", 4, (0, 3)),
+        ("lut-q4/v1", "uint4", 16, (0, 15)),
+    ):
+        spec = QuantizationSpec(
+            logical_shape=(2, 5),
+            scale_value_id=10,
+            codebook_value_id=11,
+            scheme=scheme,
+            storage_dtype=storage,
+            codebook="custom/v1",
+            granularity="per_group",
+            group_size=4,
+            rounding="none",
+            saturation="none",
+        )
+        assert spec.code_range == code_range
+        assert spec.zero_point_dtype == "uint8"
+        assert spec.codebook_length == length
+        assert spec.parameter_shape == (3,)
+        assert spec.dependencies == (10, 11)
+        document = json.loads(json.dumps(spec.to_dict()))
+        assert document["codebook_value_id"] == 11
+        assert document["codebook"] == "custom/v1"
+        assert QuantizationSpec.from_dict(document) == spec
+
+
 def test_descriptor_roundtrip_is_explicit_and_immutable():
     spec = QuantizationSpec(logical_shape=(2, 5), scale_value_id=10,
                             zero_point_value_id=11, granularity="per_group",

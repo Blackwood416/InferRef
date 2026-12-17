@@ -22,10 +22,12 @@ from pathlib import Path
 from typing import Any
 
 from inferref.ir.dtypes import (
+    PACKED_DTYPE_BITS,
     PACKED_DTYPES,
     dtype_name_from_code,
     dtype_payload_nbytes,
     is_known_dtype,
+    packed_tail_mask,
 )
 from inferref.ir.operator import ALIAS_RELATIONSHIPS
 from inferref.ir.package import TracePackage
@@ -584,12 +586,19 @@ def _check_payloads(pkg: TracePackage, issues: list[ValidationIssue]) -> None:
                     10, "error", "payload is not marked canonical contiguous", where
                 )
             )
-        if header_dtype in PACKED_DTYPES and header.logical_numel % 2 and header.payload_nbytes:
-            with path.open("rb") as stream:
-                stream.seek(header.header_size + header.payload_nbytes - 1)
-                last = stream.read(1)
-                if last and last[0] & 0xf0:
-                    issues.append(ValidationIssue(10, "error", "unused high nibble must be zero", where))
+        if header_dtype in PACKED_DTYPES and header.payload_nbytes:
+            tail_mask = packed_tail_mask(header_dtype, header.logical_numel)
+            if tail_mask:
+                with path.open("rb") as stream:
+                    stream.seek(header.header_size + header.payload_nbytes - 1)
+                    last = stream.read(1)
+                    if last and last[0] & tail_mask:
+                        message = (
+                            "unused high nibble must be zero"
+                            if PACKED_DTYPE_BITS[header_dtype] == 4
+                            else "unused high tail bits must be zero"
+                        )
+                        issues.append(ValidationIssue(10, "error", message, where))
         if header_dtype != value.dtype:
             issues.append(
                 ValidationIssue(

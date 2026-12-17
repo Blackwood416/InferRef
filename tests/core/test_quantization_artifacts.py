@@ -538,3 +538,76 @@ def test_quantized_sdpa_validate_testcase_checks_optional_mask(tmp_path: Path) -
         "attention_mask must have dtype bool" in issue.message
         for issue in validation.errors
     )
+
+
+def test_quantization_features_register_lut_tokens_and_codebook_lengths() -> None:
+    from inferref.contracts.schema import FEATURE_VOCABULARY
+    from inferref.quantization.artifacts import (
+        QUANTIZATION_FEATURES,
+        feature,
+        validate_registry,
+    )
+    from inferref.quantization.spec import QuantizationError, QuantizationSpec
+
+    for token in (
+        "quantization/lut-q2/v1",
+        "quantization/lut-q2/v1/per_block",
+        "quantization/lut-q2/v1/per_group",
+        "quantization/lut-q4/v1",
+        "quantization/lut-q4/v1/per_block",
+        "quantization/lut-q4/v1/per_group",
+    ):
+        assert token in QUANTIZATION_FEATURES
+        assert token in FEATURE_VOCABULARY
+
+    for scheme, storage, length in (
+        ("lut-q2/v1", "uint2", 4),
+        ("lut-q4/v1", "uint4", 16),
+    ):
+        spec = QuantizationSpec(
+            logical_shape=(2, 3),
+            scale_value_id=10,
+            codebook_value_id=11,
+            scheme=scheme,
+            storage_dtype=storage,
+            codebook="custom/v1",
+            granularity="per_group",
+            group_size=4,
+            rounding="none",
+            saturation="none",
+        )
+        assert spec.parameter_shape == (2,)
+        assert feature(spec) == f"quantization/{scheme}/per_group"
+        records = [
+            {"id": 1, "dtype": storage, "shape": [2, 3], "quantization": spec.to_dict()},
+            {"id": 10, "dtype": "float32", "shape": [2]},
+            {"id": 11, "dtype": "float32", "shape": [length]},
+        ]
+        closure = validate_registry(records)
+        assert closure.quantized_ids == (1,)
+        assert closure.parameter_ids == (10, 11)
+        with pytest.raises(QuantizationError, match="expected float32"):
+            validate_registry([*records[:2], {"id": 11, "dtype": "float32", "shape": [length * 2]}])
+        with pytest.raises(QuantizationError, match="expected float32"):
+            validate_registry([*records[:2], {"id": 11, "dtype": "float16", "shape": [length]}])
+
+    nf4 = QuantizationSpec(
+        logical_shape=(2, 2),
+        scale_value_id=10,
+        codebook_value_id=11,
+        scheme="nf4/v1",
+        storage_dtype="uint4",
+        codebook="bitsandbytes-nf4/v1",
+        granularity="per_block",
+        group_size=4,
+        rounding="none",
+        saturation="none",
+    )
+    nf4_records = [
+        {"id": 1, "dtype": "uint4", "shape": [2, 2], "quantization": nf4.to_dict()},
+        {"id": 10, "dtype": "float32", "shape": [1]},
+        {"id": 11, "dtype": "float32", "shape": [16]},
+    ]
+    assert validate_registry(nf4_records).parameter_ids == (10, 11)
+    with pytest.raises(QuantizationError, match="expected float32"):
+        validate_registry([*nf4_records[:2], {"id": 11, "dtype": "float32", "shape": [4]}])

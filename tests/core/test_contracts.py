@@ -66,6 +66,42 @@ def _nf4() -> QuantizationSpec:
     )
 
 
+def _lut_q2(
+    shape: tuple[int, ...] = (2, 4),
+    *,
+    granularity: str = "per_block",
+    group_size: int = 4,
+    codebook: str = "custom-q2/v1",
+) -> QuantizationSpec:
+    return QuantizationSpec(
+        logical_shape=shape,
+        scale_value_id=1,
+        codebook_value_id=2,
+        scheme="lut-q2/v1",
+        storage_dtype="uint2",
+        codebook=codebook,
+        granularity=granularity,
+        group_size=group_size,
+        rounding="none",
+        saturation="none",
+    )
+
+
+def _lut_q4() -> QuantizationSpec:
+    return QuantizationSpec(
+        logical_shape=(2, 4),
+        scale_value_id=1,
+        codebook_value_id=2,
+        scheme="lut-q4/v1",
+        storage_dtype="uint4",
+        codebook="custom-q4/v1",
+        granularity="per_block",
+        group_size=4,
+        rounding="none",
+        saturation="none",
+    )
+
+
 def test_registry_covers_builtin_engine_contracts() -> None:
     assert {contract.id for contract in EXECUTABLE_CONTRACTS} == {
         "attention/sdpa-gqa/v1",
@@ -79,6 +115,8 @@ def test_registry_covers_builtin_engine_contracts() -> None:
         "linear/affine-int8-bias/v1",
         "linear/affine-w4a16/v1",
         "linear/affine-w4a16-bf16/v1",
+        "linear/lut-q2-w2a16/v1",
+        "linear/lut-q2-w2a16-bf16/v1",
         "linear/nf4-w4a16/v1",
         "linear/nf4-w4a16-bf16/v1",
         "linear/w8a8-int32-accum/v1",
@@ -1023,3 +1061,142 @@ def test_quantized_kv_contract_requirements_include_kv_and_derived_tokens() -> N
         "quantization/kv-cache/v1",
         "quantization/scaled-fp8-e4m3fn/v1/per_group",
     ]
+
+
+def test_lut_q2_contracts_accept_valid_shapes_dtypes_and_declare_feature() -> None:
+    for contract_id, dtype in (
+        ("linear/lut-q2-w2a16/v1", "float16"),
+        ("linear/lut-q2-w2a16-bf16/v1", "bfloat16"),
+    ):
+        spec = _lut_q2()
+        for x_shape, y_shape in (([2, 4], [2, 2]), ([2, 3, 4], [2, 3, 2])):
+            inputs = {
+                "x": _tensor(x_shape, dtype),
+                "weight": _quantized(spec),
+            }
+            assert contract_input_issues(contract_id, inputs) == []
+            assert (
+                contract_boundary_issues(contract_id, inputs, {"y": _tensor(y_shape, dtype)})
+                == []
+            )
+        contract = get_contract(contract_id)
+        assert contract.inputs == ("x", "weight")
+        assert contract.outputs == ("y",)
+        assert contract.features == ("quantization/lut-q2/v1",)
+
+
+@pytest.mark.parametrize(
+    ("contract_id", "dtype", "wrong_dtype"),
+    [
+        ("linear/lut-q2-w2a16/v1", "float16", "float32"),
+        ("linear/lut-q2-w2a16-bf16/v1", "bfloat16", "float16"),
+    ],
+)
+def test_lut_q2_contracts_reject_bad_activation_and_weight_metadata(
+    contract_id: str, dtype: str, wrong_dtype: str
+) -> None:
+    spec = _lut_q2()
+    good = {"x": _tensor([2, 4], dtype), "weight": _quantized(spec)}
+    activation = QuantizationSpec(logical_shape=(2, 4), scale_value_id=9)
+    cases = [
+        ({"x": _tensor([2, 4], wrong_dtype)}, "x must be ordinary"),
+        ({"x": {**_tensor([2, 4], dtype), "quantization": activation.to_dict()}}, "x must be ordinary"),
+        ({"x": _tensor([2, 5], dtype)}, "x last dimension must equal weight in_features"),
+        ({"weight": _quantized(_nf4())}, "weight must be LUT-Q2"),
+        ({"weight": _quantized(_lut_q4())}, "weight must be LUT-Q2"),
+        ({"weight": _quantized(_affine_int4())}, "weight must be LUT-Q2"),
+        ({"weight": {**_quantized(spec), "dtype": "uint8"}}, "weight must be LUT-Q2"),
+        ({"weight": {**_quantized(spec), "shape": [4, 2]}}, "weight shape must equal its quantization logical_shape"),
+        ({"weight": {**_quantized(spec), "quantization": []}}, "quantization descriptor must be an object"),
+    ]
+    for overrides, message in cases:
+        issues = contract_input_issues(contract_id, {**good, **overrides})
+        assert any(message in issue for issue in issues), (overrides, issues)
+
+
+@pytest.mark.parametrize(
+    ("contract_id", "dtype", "wrong_dtype", "message"),
+    [
+        ("linear/lut-q2-w2a16/v1", "float16", "float32", "LUT-Q2 y must be ordinary float16"),
+        ("linear/lut-q2-w2a16-bf16/v1", "bfloat16", "float16", "LUT-Q2 bf16 y must be ordinary bfloat16"),
+    ],
+)
+def test_lut_q2_contracts_reject_bad_output_dtype_and_shape(
+    contract_id: str, dtype: str, wrong_dtype: str, message: str
+) -> None:
+    spec = _lut_q2()
+    inputs = {"x": _tensor([2, 4], dtype), "weight": _quantized(spec)}
+    assert any(
+        message in issue
+        for issue in contract_boundary_issues(
+            contract_id, inputs, {"y": _tensor([2, 2], wrong_dtype)}
+        )
+    )
+    assert any(
+        "y shape must equal" in issue
+        for issue in contract_boundary_issues(
+            contract_id, inputs, {"y": _tensor([2, 3], dtype)}
+        )
+    )
+    quantized_y = {**_tensor([2, 2], dtype), "quantization": spec.to_dict()}
+    assert any(
+        message in issue
+        for issue in contract_boundary_issues(contract_id, inputs, {"y": quantized_y})
+    )
+
+
+@pytest.mark.parametrize(
+    ("granularity", "group_size", "derived"),
+    [
+        ("per_block", 4, "quantization/lut-q2/v1/per_block"),
+        ("per_group", 3, "quantization/lut-q2/v1/per_group"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("contract_id", "dtype"),
+    [
+        ("linear/lut-q2-w2a16/v1", "float16"),
+        ("linear/lut-q2-w2a16-bf16/v1", "bfloat16"),
+    ],
+)
+def test_lut_q2_contract_requirements_include_scheme_and_derived_tokens(
+    granularity: str, group_size: int, derived: str, contract_id: str, dtype: str
+) -> None:
+    spec = _lut_q2(granularity=granularity, group_size=group_size)
+    manifest = {
+        "inputs": [
+            {"name": "x", **_tensor([2, 4], dtype), "stride": []},
+            {"name": "weight", **_quantized(spec), "stride": []},
+        ],
+        "outputs": [{"name": "y", **_tensor([2, 2], dtype), "stride": []}],
+        "quantization_parameters": [
+            {"value_id": 1, "dtype": "float32", "shape": list(spec.parameter_shape), "stride": []},
+            {"value_id": 2, "dtype": "float32", "shape": [4], "stride": []},
+        ],
+        "nodes": [],
+    }
+    requirements = contract_requirements(manifest, contract_id)
+    assert requirements["features"] == [
+        "quantization/lut-q2/v1",
+        derived,
+    ]
+    assert requirements["dtypes"] == ["float16" if dtype == "float16" else "bfloat16", "float32", "uint2"]
+
+
+@pytest.mark.parametrize(
+    ("contract_id", "dtype", "message"),
+    [
+        ("linear/affine-w4a16/v1", "float16", "weight must be affine INT4/UINT4"),
+        ("linear/affine-w4a16-bf16/v1", "bfloat16", "weight must be affine INT4/UINT4"),
+        ("linear/nf4-w4a16/v1", "float16", "weight must be NF4"),
+        ("linear/nf4-w4a16-bf16/v1", "bfloat16", "weight must be NF4"),
+    ],
+)
+def test_lut_q4_is_not_accepted_by_affine_or_nf4_contracts(
+    contract_id: str, dtype: str, message: str
+) -> None:
+    issues = contract_input_issues(
+        contract_id,
+        {"x": _tensor([1, 4], dtype), "weight": _quantized(_lut_q4())},
+    )
+    assert any(message in issue for issue in issues), issues

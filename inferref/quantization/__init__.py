@@ -1,4 +1,4 @@
-"""Explicit affine INT8/INT4, NF4, and scaled FP8 semantics with lazy imports."""
+"""Explicit affine INT8/INT4, NF4, LUT, and scaled FP8 semantics with lazy imports."""
 
 from typing import TYPE_CHECKING
 
@@ -24,9 +24,12 @@ if TYPE_CHECKING:
         dequantize,
         dequantize_affine,
         dequantize_fp8,
+        dequantize_lut,
         linear_int4_bf16_reference,
         linear_int4_reference,
         linear_int8_reference,
+        linear_lut_q2_bf16_reference,
+        linear_lut_q2_reference,
         linear_nf4_bf16_reference,
         linear_nf4_reference,
         linear_w8a8_int32_reference,
@@ -64,8 +67,9 @@ def __getattr__(name: str):
         value = getattr(kv_cache, name)
         globals()[name] = value
         return value
-    if name in {"dequantize", "dequantize_affine", "dequantize_fp8", "linear_nf4_reference", "linear_int8_reference", "linear_int4_reference",
+    if name in {"dequantize", "dequantize_affine", "dequantize_fp8", "dequantize_lut", "linear_nf4_reference", "linear_int8_reference", "linear_int4_reference",
                 "linear_nf4_bf16_reference", "linear_int4_bf16_reference",
+                "linear_lut_q2_reference", "linear_lut_q2_bf16_reference",
                 "linear_w8a8_int32_reference",
                 "quantization_fingerprint", "quantize_affine"}:
         from inferref.quantization import reference
@@ -83,6 +87,7 @@ __all__ = [
     "dequantize",
     "dequantize_affine",
     "dequantize_fp8",
+    "dequantize_lut",
     "dequantize_nf4",
     "drift_metrics",
     "encode_e4m3fn",
@@ -93,6 +98,8 @@ __all__ = [
     "linear_int4_bf16_reference",
     "linear_int4_reference",
     "linear_int8_reference",
+    "linear_lut_q2_bf16_reference",
+    "linear_lut_q2_reference",
     "linear_nf4_bf16_reference",
     "linear_nf4_reference",
     "linear_w8a8_int32_reference",

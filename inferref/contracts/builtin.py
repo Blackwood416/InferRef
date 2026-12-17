@@ -296,11 +296,15 @@ def _affine_w4_weight_issues(
 ) -> list[str]:
     """Affine INT4/UINT4 weight checks shared by the float16 and bf16 profiles."""
 
-    from inferref.quantization.spec import QuantizationError, QuantizationSpec
+    from inferref.quantization.spec import (
+        LUT_SCHEMES,
+        QuantizationError,
+        QuantizationSpec,
+    )
 
     try:
         spec = QuantizationSpec.from_dict(weight.get("quantization"))
-        if spec.scheme == "nf4/v1" or spec.storage_dtype not in {"int4", "uint4"} or len(spec.logical_shape) != 2 or weight.get("dtype") != spec.storage_dtype:
+        if spec.scheme == "nf4/v1" or spec.scheme in LUT_SCHEMES or spec.storage_dtype not in {"int4", "uint4"} or len(spec.logical_shape) != 2 or weight.get("dtype") != spec.storage_dtype:
             return ["weight must be affine INT4/UINT4 [out_features, in_features]"]
         if x_shape and x_shape[-1] != spec.logical_shape[1]:
             return ["x last dimension must equal weight in_features"]
@@ -320,6 +324,26 @@ def _nf4_weight_issues(
         spec = QuantizationSpec.from_dict(weight.get("quantization"))
         if spec.scheme != "nf4/v1" or len(spec.logical_shape) != 2 or weight.get("dtype") != "uint4":
             return ["weight must be NF4 [out_features, in_features]"]
+        if x_shape and x_shape[-1] != spec.logical_shape[1]:
+            return ["x last dimension must equal weight in_features"]
+    except QuantizationError as exc:
+        return [str(exc)]
+    return []
+
+
+def _lut_q2_weight_issues(
+    weight: Mapping[str, Any], x_shape: list[int] | None
+) -> list[str]:
+    """LUT-Q2 weight checks shared by the float16 and bf16 profiles."""
+
+    from inferref.quantization.spec import QuantizationError, QuantizationSpec
+
+    try:
+        spec = QuantizationSpec.from_dict(weight.get("quantization"))
+        if spec.scheme != "lut-q2/v1" or len(spec.logical_shape) != 2 or weight.get("dtype") != "uint2":
+            return ["weight must be LUT-Q2 [out_features, in_features]"]
+        if _shape(weight) != list(spec.logical_shape):
+            return ["weight shape must equal its quantization logical_shape"]
         if x_shape and x_shape[-1] != spec.logical_shape[1]:
             return ["x last dimension must equal weight in_features"]
     except QuantizationError as exc:
@@ -376,6 +400,34 @@ def _nf4_bf16_inputs(inputs) -> Sequence[str]:
         *_w4a16_activation_issues(inputs, dtype="bfloat16", label="NF4 bf16"),
         *_nf4_weight_issues(inputs.get("weight", {}), _shape(inputs.get("x"))),
     ]
+
+
+def _lut_q2_inputs(inputs) -> Sequence[str]:
+    return [
+        *_w4a16_activation_issues(inputs, dtype="float16", label="LUT-Q2"),
+        *_lut_q2_weight_issues(inputs.get("weight", {}), _shape(inputs.get("x"))),
+    ]
+
+
+def _lut_q2_bf16_inputs(inputs) -> Sequence[str]:
+    return [
+        *_w4a16_activation_issues(inputs, dtype="bfloat16", label="LUT-Q2 bf16"),
+        *_lut_q2_weight_issues(inputs.get("weight", {}), _shape(inputs.get("x"))),
+    ]
+
+
+def _lut_q2_relation(inputs, outputs) -> Sequence[str]:
+    y = outputs.get("y", {})
+    if y.get("dtype") != "float16" or "quantization" in y:
+        return ["LUT-Q2 y must be ordinary float16"]
+    return _linear_output_shape_issues(inputs, outputs)
+
+
+def _lut_q2_bf16_relation(inputs, outputs) -> Sequence[str]:
+    y = outputs.get("y", {})
+    if y.get("dtype") != "bfloat16" or "quantization" in y:
+        return ["LUT-Q2 bf16 y must be ordinary bfloat16"]
+    return _linear_output_shape_issues(inputs, outputs)
 
 
 def _w8a8_operand(
@@ -1073,6 +1125,18 @@ def _build_builtin_contracts() -> tuple[ExecutableContract, ...]:
                     id="linear/nf4-w4a16-bf16/v1", inputs=("x", "weight"), outputs=("y",),
                     validate_inputs=_nf4_bf16_inputs, validate_relation=_w4a16_bf16_relation,
                     description="Bfloat16 x, explicit NF4 codebook/block scales, float32 dequant/matmul, one nearest-even bfloat16 y",
+                ),
+                ExecutableContract(
+                    id="linear/lut-q2-w2a16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_lut_q2_inputs, validate_relation=_lut_q2_relation,
+                    features=("quantization/lut-q2/v1",),
+                    description="Float16 x, LUT-Q2 codebook/block scales, float32 dequant/matmul, float16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/lut-q2-w2a16-bf16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_lut_q2_bf16_inputs, validate_relation=_lut_q2_bf16_relation,
+                    features=("quantization/lut-q2/v1",),
+                    description="Bfloat16 x, LUT-Q2 codebook/block scales, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
                 ),
                 ExecutableContract(
                     id="linear/w8a8-int32-accum/v1", inputs=("x", "weight"), outputs=("y",),

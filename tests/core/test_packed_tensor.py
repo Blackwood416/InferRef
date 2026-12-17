@@ -6,13 +6,21 @@ import numpy as np
 import pytest
 
 from inferref.ir.dtypes import (
+    PACKED_DTYPES,
     dtype_bits,
     dtype_code,
     dtype_itemsize,
     dtype_payload_nbytes,
+    packed_tail_mask,
 )
 from inferref.ir.tensor_value import TensorValueRecord
-from inferref.tensor import codec, pack_nibbles, unpack_nibbles
+from inferref.tensor import (
+    codec,
+    pack_nibbles,
+    pack_subbyte,
+    unpack_nibbles,
+    unpack_subbyte,
+)
 
 
 @pytest.mark.parametrize("dtype,carrier", [("int4", "int8"), ("uint4", "uint8")])
@@ -101,3 +109,136 @@ def test_noncontiguous_codes_and_layout(tmp_path):
     assert np.array_equal(view.data, data)
     assert view.stride == (1, 4)
     assert view.storage_offset == 3
+
+
+def test_two_bit_wire_codes_bits_and_payload_lengths():
+    assert PACKED_DTYPES == frozenset({"int2", "uint2", "int4", "uint4"})
+    assert dtype_code("int2") == 20
+    assert dtype_code("uint2") == 21
+    assert dtype_bits("int2") == 2
+    assert dtype_bits("uint2") == 2
+    assert dtype_bits("int4") == 4
+    assert dtype_bits("uint4") == 4
+    for numel in range(10):
+        assert dtype_payload_nbytes("int2", numel) == (numel + 3) // 4
+        assert dtype_payload_nbytes("uint2", numel) == (numel + 3) // 4
+    for dtype in ("int2", "uint2"):
+        with pytest.raises(ValueError, match="sub-byte"):
+            dtype_itemsize(dtype)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "carrier", "codes"),
+    [
+        ("int2", "int8", [-2, -1, 0, 1]),
+        ("uint2", "uint8", [0, 1, 2, 3]),
+    ],
+)
+@pytest.mark.parametrize("tail", [0, 1, 2, 3])
+def test_two_bit_all_codes_and_tails(dtype, carrier, codes, tail, tmp_path):
+    values = np.array((codes * 3)[: 8 + tail], dtype=carrier)
+    payload = pack_subbyte(values, dtype)
+    assert len(payload) == (values.size + 3) // 4
+    assert unpack_subbyte(payload, dtype, values.size).tolist() == values.tolist()
+    remainder = values.size % 4
+    if remainder:
+        assert payload[-1] & packed_tail_mask(dtype, values.size) == 0
+    path = codec.write_array(tmp_path / f"{dtype}-{tail}.irtensor", values, dtype=dtype)
+    tensor = codec.read(path)
+    assert tensor.tensor_format_version == 2
+    assert tensor.nbytes == len(payload)
+    assert tensor.dtype == dtype
+    assert tensor.data.tolist() == values.tolist()
+    assert tensor.as_float32().tolist() == values.astype(np.float32).tolist()
+    assert tensor.payload_bytes() == payload
+    assert codec.read_header(path).payload_nbytes == len(payload)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values", "expected"),
+    [
+        ("uint2", [0, 1, 2, 3], b"\xe4"),
+        ("int2", [-2, -1, 0, 1], b"\x4e"),
+    ],
+)
+def test_two_bit_lsb_first_layout(dtype, values, expected):
+    carrier = "int8" if dtype == "int2" else "uint8"
+    assert pack_subbyte(np.array(values, dtype=carrier), dtype) == expected
+    assert unpack_subbyte(expected, dtype, 4).tolist() == values
+    assert pack_subbyte(np.array(values[:3], dtype=carrier), dtype)[0] == (expected[0] & 0x3F)
+
+
+@pytest.mark.parametrize("dtype", ["int2", "uint2"])
+@pytest.mark.parametrize("tail", [1, 2, 3])
+def test_two_bit_nonzero_tail_bits_rejected_everywhere(dtype, tail, tmp_path):
+    carrier = "int8" if dtype == "int2" else "uint8"
+    values = np.zeros(4 + tail, dtype=carrier)
+    payload = pack_subbyte(values, dtype)
+    mask = packed_tail_mask(dtype, values.size)
+    assert mask != 0
+    for bit in range(8):
+        if not mask & (1 << bit):
+            continue
+        bad = bytearray(payload)
+        bad[-1] |= 1 << bit
+        with pytest.raises(ValueError, match="tail bits"):
+            unpack_subbyte(bytes(bad), dtype, values.size)
+        with pytest.raises(ValueError, match="tail bits"):
+            codec.encode(dtype=dtype, shape=(values.size,), stride=(1,), payload=bytes(bad))
+        blob = bytearray(codec.encode(dtype=dtype, shape=(values.size,), stride=(1,), payload=payload))
+        blob[-1] |= 1 << bit
+        with pytest.raises(ValueError, match="tail bits"):
+            codec.decode(bytes(blob))
+        path = tmp_path / f"bad-{dtype}-{tail}-{bit}.irtensor"
+        path.write_bytes(blob)
+        with pytest.raises(ValueError, match="tail bits"):
+            codec.read_header(path)
+
+
+@pytest.mark.parametrize("dtype", ["int2", "uint2"])
+@pytest.mark.parametrize("shape", [(), (0,), (2, 0, 3), (1,), (3,)])
+def test_two_bit_scalar_and_empty_shapes(dtype, shape, tmp_path):
+    carrier = "int8" if dtype == "int2" else "uint8"
+    codes = np.zeros(shape, dtype=carrier)
+    path = codec.write_array(tmp_path / "p.irtensor", codes, dtype=dtype)
+    tensor = codec.read(path)
+    assert tensor.data.shape == shape
+    assert tensor.nbytes == (codes.size + 3) // 4
+    assert TensorValueRecord(dtype=dtype, shape=shape).logical_nbytes == tensor.nbytes
+    assert np.array_equal(tensor.data, codes)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values", "message"),
+    [
+        ("int2", np.array([2], dtype=np.int8), "codes must be in"),
+        ("int2", np.array([-3], dtype=np.int8), "codes must be in"),
+        ("uint2", np.array([4], dtype=np.uint8), "codes must be in"),
+        ("int2", np.array([0], dtype=np.uint8), "requires logical int8"),
+        ("uint2", np.array([0], dtype=np.int8), "requires logical uint8"),
+        ("int2", np.array([0.0], dtype=np.float32), "requires logical int8"),
+    ],
+)
+def test_two_bit_pack_rejects_range_and_wrong_carrier(dtype, values, message, tmp_path):
+    with pytest.raises(ValueError, match=message):
+        pack_subbyte(values, dtype)
+    with pytest.raises(ValueError):
+        codec.write_array(tmp_path / "bad.irtensor", values, dtype=dtype)
+    assert not (tmp_path / "bad.irtensor").exists()
+
+
+@pytest.mark.parametrize("dtype", ["int2", "uint2"])
+def test_nibble_helpers_reject_two_bit_dtypes(dtype):
+    values = np.zeros(4, dtype="int8" if dtype == "int2" else "uint8")
+    payload = pack_subbyte(values, dtype)
+    with pytest.raises(ValueError, match="int4/uint4"):
+        pack_nibbles(values, dtype)
+    with pytest.raises(ValueError, match="int4/uint4"):
+        unpack_nibbles(payload, dtype, 4)
+
+
+def test_two_bit_unpack_rejects_wrong_length():
+    with pytest.raises(ValueError, match="length"):
+        unpack_subbyte(b"\x00", "uint2", 5)
+    with pytest.raises(ValueError, match="length"):
+        unpack_subbyte(b"\x00\x00", "int2", 3)

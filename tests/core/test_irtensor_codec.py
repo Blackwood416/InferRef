@@ -33,6 +33,10 @@ def _sample(name: str, count: int = 6) -> np.ndarray:
     if name == "bfloat16":
         # Carried as raw uint16 bit patterns.
         return float32_to_bfloat16_bytes(np.arange(count, dtype=np.float32) * 1.5)
+    if name == "int2":
+        return np.array([(i % 4) - 2 for i in range(count)], dtype=np.int8)
+    if name == "uint2":
+        return np.array([i % 4 for i in range(count)], dtype=np.uint8)
     dtype = numpy_dtype_for(name)
     if dtype.kind == "c":
         return (np.arange(count) + 1j * np.arange(count)).astype(dtype)
@@ -52,7 +56,7 @@ def test_roundtrip_every_dtype(name: str) -> None:
         shape=shape,
         stride=stride,
         storage_offset=0,
-        payload=codec.pack_nibbles(array, name) if name in PACKED_DTYPES else array.tobytes(),
+        payload=codec.pack_subbyte(array, name) if name in PACKED_DTYPES else array.tobytes(),
     )
     view = codec.decode(blob)
 
@@ -101,6 +105,7 @@ def test_dtype_codes_are_stable() -> None:
         "complex64": 14, "complex128": 15,
         "float8_e4m3fn": 16, "float8_e5m2": 17,
         "int4": 18, "uint4": 19,
+        "int2": 20, "uint2": 21,
     }
     assert DTYPE_CODES == expected
     for name, code in expected.items():

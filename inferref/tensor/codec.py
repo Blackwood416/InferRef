@@ -43,10 +43,12 @@ import numpy as np
 
 from inferref.ir.dtypes import (
     FLOAT8_DTYPES,
+    PACKED_DTYPE_BITS,
     PACKED_DTYPES,
     dtype_code,
     dtype_name_from_code,
     dtype_payload_nbytes,
+    packed_tail_mask,
 )
 from inferref.ir.version import PACKED_TENSOR_FORMAT_VERSION, TENSOR_FORMAT_VERSION
 from inferref.tensor.dtype_numpy import (
@@ -55,7 +57,12 @@ from inferref.tensor.dtype_numpy import (
     numpy_dtype_for,
     to_comparable_float,
 )
-from inferref.tensor.packed import pack_nibbles, unpack_nibbles
+from inferref.tensor.packed import (
+    pack_nibbles,  # noqa: F401 - compatibility re-export for codec.pack_nibbles callers
+    pack_subbyte,
+    unpack_nibbles,  # noqa: F401 - compatibility re-export for codec.unpack_nibbles callers
+    unpack_subbyte,
+)
 
 MAGIC = b"IRTN"
 
@@ -110,8 +117,9 @@ class TensorView:
     ``bfloat16`` — which numpy has no native dtype for — ``data`` is ``uint16``
     holding the raw bit pattern. FP8 uses raw ``uint8`` bit patterns;
     use :meth:`as_float32` to decode either format.
-    INT4/UINT4 use unpacked logical int8/uint8 codes; :meth:`payload_bytes`
-    returns their canonical packed representation.
+    Packed types use unpacked logical carrier codes (int8 for int2/int4, uint8
+    for uint2/uint4); :meth:`payload_bytes` returns their canonical packed
+    representation.
     """
 
     dtype: str
@@ -142,7 +150,7 @@ class TensorView:
 
     def payload_bytes(self) -> bytes:
         """Canonical wire bytes (data contains unpacked codes for sub-byte types)."""
-        return pack_nibbles(self.data, self.dtype) if self.dtype in PACKED_DTYPES else self.data.tobytes()
+        return pack_subbyte(self.data, self.dtype) if self.dtype in PACKED_DTYPES else self.data.tobytes()
 
     @property
     def is_canonical_contiguous(self) -> bool:
@@ -204,8 +212,10 @@ def encode(
             f"({numel} elements x {dtype})"
         )
 
-    if dtype in PACKED_DTYPES and numel % 2 and payload[-1] & 0xf0:
-        raise IRTensorError("unused high nibble must be zero")
+    if dtype in PACKED_DTYPES:
+        tail_mask = packed_tail_mask(dtype, numel)
+        if tail_mask and payload[-1] & tail_mask:
+            raise IRTensorError(_packed_tail_message(dtype))
     version = PACKED_TENSOR_FORMAT_VERSION if dtype in PACKED_DTYPES else TENSOR_FORMAT_VERSION
     hsize = header_size_for_rank(rank)
     out = bytearray(hsize)
@@ -277,7 +287,7 @@ def decode(blob: bytes, *, path: Path | None = None) -> TensorView:
 
     raw = blob[hsize : hsize + payload_nbytes]
     try:
-        array = unpack_nibbles(raw, dtype, numel) if dtype in PACKED_DTYPES else np.frombuffer(raw, dtype=numpy_dtype_for(dtype))
+        array = unpack_subbyte(raw, dtype, numel) if dtype in PACKED_DTYPES else np.frombuffer(raw, dtype=numpy_dtype_for(dtype))
     except ValueError as exc:
         raise IRTensorError(str(exc)) from exc
     if numel:
@@ -368,11 +378,13 @@ def read_header(path: str | Path) -> TensorHeader:
         raise IRTensorError(
             f"truncated: need {hsize + nbytes} bytes, have {actual_size}"
         )
-    if dtype in PACKED_DTYPES and numel % 2:
-        with path.open("rb") as stream:
-            stream.seek(hsize + nbytes - 1)
-            if stream.read(1)[0] & 0xf0:
-                raise IRTensorError("unused high nibble must be zero")
+    if dtype in PACKED_DTYPES:
+        tail_mask = packed_tail_mask(dtype, numel)
+        if tail_mask and nbytes:
+            with path.open("rb") as stream:
+                stream.seek(hsize + nbytes - 1)
+                if stream.read(1)[0] & tail_mask:
+                    raise IRTensorError(_packed_tail_message(dtype))
     return TensorHeader(
         dtype=dtype,
         shape=tuple(shape),
@@ -397,6 +409,10 @@ def _check_dtype_version(dtype: str, version: int) -> None:
         raise IRTensorError(f"{dtype} requires tensor_format_version {expected}, got {version}")
 
 
+def _packed_tail_message(dtype: str) -> str:
+    return "unused high nibble must be zero" if PACKED_DTYPE_BITS[dtype] == 4 else "unused high tail bits must be zero"
+
+
 def write_array(
     path: str | Path,
     array: np.ndarray,
@@ -417,7 +433,7 @@ def write_array(
     resolved = dtype or inferref_dtype_for_numpy(array.dtype)
     if resolved in PACKED_DTYPES:
         try:
-            payload = pack_nibbles(array, resolved)
+            payload = pack_subbyte(array, resolved)
         except ValueError as exc:
             raise IRTensorError(str(exc)) from exc
         return write(path, dtype=resolved, shape=array.shape,
