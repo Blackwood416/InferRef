@@ -99,10 +99,14 @@ Exclusive files:
   only if needed)
 - `inferref/quantization/artifacts.py` (feature token registration)
 - `inferref/contracts/builtin.py` (M1 contracts only)
+- `inferref/testcase/validate.py` (optional input extras passed to contract
+  validators; approved review fix)
 - `inferref/scenario/run.py`
 - `inferref/scenario/schema.py` (optional drift-tracking manifest fields)
 - `tests/core/test_quantization_kv_cache.py` (new)
 - `tests/core/test_contracts.py` (M1 cases only)
+- `tests/core/test_contract_registry.py` (approved deviation: hard-coded
+  built-in contract ID expectations only)
 - `tests/core/test_scenario_run.py`
 - `tests/core/test_scenario_manifest.py`
 - `tests/core/test_quantization_artifacts.py`
@@ -129,7 +133,8 @@ Acceptance gate:
   (torch-based oracle may live in a frontend test only when torch is installed;
   the core test uses committed expected values).
 - C++ handoff fixtures for `kv-cache/quantized-append/v1` and
-  `attention/sdpa-gqa-quant-kv/v1` are generated and validated.
+  `attention/sdpa-gqa-quant-kv/v1` are generated and validated by W1c (the
+  C++ owner), using the frozen Python reference cases.
 - Missing `quantization/kv-cache/v1` capability returns `unsupported` without
   launching the adapter.
 - Full `tests/core` passes in a no-Torch environment.

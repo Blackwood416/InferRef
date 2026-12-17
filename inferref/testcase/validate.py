@@ -744,13 +744,12 @@ def _validate_executable_contracts(
                 "inputs",
             )
             continue
-        role_inputs = {name: by_name[name] for name in profile.inputs}
         role_outputs = {
             name: output_by_name[name]
             for name in profile.outputs
             if name in output_by_name
         }
-        for message in contract_boundary_issues(contract, role_inputs, role_outputs):
+        for message in contract_boundary_issues(contract, by_name, role_outputs):
             # Schema-derived relation failures carry their stable code on the
             # message object; every other issue (built-in validators, role or
             # dtype checks, Python escape-hatch validators) keeps

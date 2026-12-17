@@ -909,16 +909,26 @@ def _quantized_kv_append_relation(
             issues.append(f"{output_name}.dtype must equal {input_name}.dtype")
         input_spec = _kv_spec(input_record)
         output_spec = _kv_spec(output_record)
-        if (
-            input_spec is not None
-            and output_spec is not None
-            and _kv_descriptor_structure(output_spec)
-            != _kv_descriptor_structure(input_spec)
-        ):
-            issues.append(
-                f"{output_name} quantization descriptor must match {input_name} except parameter value IDs"
-            )
+        if input_spec is not None and output_spec is not None:
+            if _kv_descriptor_structure(output_spec) != _kv_descriptor_structure(input_spec):
+                issues.append(
+                    f"{output_name} quantization descriptor must match {input_name} except parameter value IDs"
+                )
+            elif not _kv_dynamic_parameters(input_spec) and (
+                input_spec.scale_value_id != output_spec.scale_value_id
+                or input_spec.zero_point_value_id != output_spec.zero_point_value_id
+                or input_spec.codebook_value_id != output_spec.codebook_value_id
+            ):
+                issues.append(
+                    f"{output_name} static quantization parameter IDs must match {input_name}"
+                )
     return issues
+
+
+def _kv_dynamic_parameters(spec: Any) -> bool:
+    return spec.granularity == "per_group" or (
+        spec.granularity == "per_axis" and spec.axis == 2
+    )
 
 
 def _sdpa_quant_kv_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:

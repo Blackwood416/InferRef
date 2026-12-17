@@ -559,6 +559,97 @@ def test_append_dynamic_per_group_fp8_with_odd_tail():
     np.testing.assert_array_equal(result.cache_k_out.data[:, :, 1:3, :], expected_codes)
 
 
+def test_append_dynamic_per_group_int8_asymmetric_with_odd_tail():
+    shape = (1, 2, 4, 5)
+    cache = tensor(np.zeros(shape, dtype=np.int8), "int8")
+    new_values = np.linspace(-3.0, 4.0, 1 * 2 * 2 * 5, dtype=np.float32).reshape(
+        1, 2, 2, 5
+    )
+    spec = int8_spec(
+        shape,
+        granularity="per_group",
+        axis=3,
+        group_size=3,
+        zero_point_value_id=2,
+    )
+    input_scale = np.ones((1, 2, 4, 2), dtype=np.float32)
+    input_zero = np.zeros((1, 2, 4, 2), dtype=np.int8)
+    result = quantized_append_reference(
+        cache,
+        cache,
+        new_values,
+        new_values,
+        pos(1),
+        spec,
+        spec,
+        values={1: tensor(input_scale), 2: tensor(input_zero, "int8")},
+        dynamic_parameters=True,
+        output_value_ids={
+            "scale_k": 50,
+            "scale_v": 51,
+            "zero_point_k": 52,
+            "zero_point_v": 53,
+        },
+    )
+    expected_scale = np.ones((1, 2, 2, 2), dtype=np.float32)
+    expected_zero = np.zeros((1, 2, 2, 2), dtype=np.int8)
+    for group, (start, stop) in enumerate(((0, 3), (3, 5))):
+        chunk = new_values[..., start:stop]
+        maximum = np.max(chunk, axis=3)
+        minimum = np.min(chunk, axis=3)
+        span = maximum - minimum
+        scale = np.where(span > 0, span / np.float32(255.0), np.float32(1.0))
+        expected_scale[..., group] = scale
+        expected_zero[..., group] = np.clip(
+            np.rint(np.float32(-128.0) - minimum / scale), -128, 127
+        ).astype(np.int8)
+    np.testing.assert_array_equal(result.scale_k_out.data[:, :, 1:3, :], expected_scale)
+    np.testing.assert_array_equal(result.scale_k_out.data[:, :, 0, :], 1.0)
+    np.testing.assert_array_equal(result.scale_k_out.data[:, :, 3, :], 1.0)
+    np.testing.assert_array_equal(result.zero_point_k_out.data[:, :, 1:3, :], expected_zero)
+    indices = np.arange(5) // 3
+    expanded_scale = np.take(expected_scale, indices, axis=3)
+    expanded_zero = np.take(expected_zero, indices, axis=3)
+    expected_codes = int8_codes_oracle(new_values, expanded_scale, expanded_zero)
+    np.testing.assert_array_equal(result.cache_k_out.data[:, :, 1:3, :], expected_codes)
+
+
+def test_append_dynamic_per_token_fp8():
+    shape = (1, 2, 4, 3)
+    cache = tensor(np.zeros(shape, dtype=np.uint8), "float8_e4m3fn")
+    new_values = np.linspace(-2.0, 3.0, 1 * 2 * 2 * 3, dtype=np.float32).reshape(
+        1, 2, 2, 3
+    )
+    spec = fp8_spec(shape, granularity="per_axis", axis=2)
+    input_scale = np.ones(shape[2], dtype=np.float32)
+    result = quantized_append_reference(
+        cache,
+        cache,
+        new_values,
+        new_values,
+        pos(1),
+        spec,
+        spec,
+        values={1: tensor(input_scale)},
+        dynamic_parameters=True,
+        output_value_ids={"scale_k": 60, "scale_v": 61},
+    )
+    maximum = np.max(np.abs(new_values), axis=(0, 1, 3))
+    expected_scale = np.where(
+        maximum > 0, maximum / np.float32(448.0), np.float32(1.0)
+    ).astype(np.float32)
+    np.testing.assert_array_equal(result.scale_k_out.data[0], input_scale[0])
+    np.testing.assert_array_equal(result.scale_k_out.data[1:3], expected_scale)
+    np.testing.assert_array_equal(result.scale_k_out.data[3], input_scale[3])
+    expanded = expected_scale.reshape(1, 1, 2, 1)
+    expected_codes = encode_e4m3fn(
+        np.clip(new_values / expanded, np.float32(-448.0), np.float32(448.0)).astype(
+            np.float32
+        )
+    )
+    np.testing.assert_array_equal(result.cache_k_out.data[:, :, 1:3, :], expected_codes)
+
+
 def test_append_static_parameters_reused_even_when_dynamic_requested():
     shape = (1, 2, 4, 4)
     cache = tensor(np.zeros(shape, dtype=np.int8), "int8")

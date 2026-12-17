@@ -506,3 +506,35 @@ def test_missing_kv_cache_feature_fails_preflight_without_launch(
     assert full.capabilities.contract_incompatibilities(
         "attention/sdpa-gqa-quant-kv/v1", requirements
     ) == []
+
+
+def test_quantized_sdpa_validate_testcase_checks_optional_mask(tmp_path: Path) -> None:
+    from inferref.testcase.requirements import derive_requirements
+
+    root = _quantized_sdpa_testcase(tmp_path / "case")
+    assert validate_testcase(root).valid
+    manifest_path = root / "testcase.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    payload = codec.write_array(
+        root / "inputs" / "attention_mask.irtensor",
+        np.zeros((1, 1, 1, 2), dtype=np.float32),
+    )
+    metadata = codec.read(payload).to_metadata()
+    manifest["inputs"].append(
+        {
+            "name": "attention_mask",
+            "value_id": 7,
+            "payload": "inputs/attention_mask.irtensor",
+            **metadata,
+        }
+    )
+    manifest["values"].append({"id": 7, **metadata})
+    manifest["requirements"] = derive_requirements(manifest)
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    validation = validate_testcase(root)
+    assert not validation.valid
+    assert any(
+        "attention_mask must have dtype bool" in issue.message
+        for issue in validation.errors
+    )

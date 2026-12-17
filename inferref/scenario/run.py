@@ -115,7 +115,7 @@ def run_scenario(
                 first_failure=first_failure,
             )
             if loaded.drift is not None:
-                record["drift"] = _compute_step_drift(loaded, step, state_slots)
+                record["drift"] = _compute_step_drift(loaded, step, state_slots, run_root)
         except ScenarioError as exc:
             if fail_fast:
                 raise
@@ -223,13 +223,91 @@ def _read_float32_state(path: Path, code: str, label: str) -> np.ndarray:
             {
                 "code": code,
                 "message": (
-                    f"{label} must be float32 (or a float tensor with a descriptor); "
+                    f"{label} must be an unquantized float32/float16/bfloat16 tensor; "
                     f"got {view.dtype}"
                 ),
                 "where": label,
             }
         ]
     )
+
+
+def _read_drift_state(
+    path: Path,
+    run_root: Path,
+    step: ScenarioStep,
+    state: str,
+    code: str,
+    label: str,
+) -> np.ndarray:
+    """Read a drift state, dequantizing a quantized step output when needed."""
+
+    try:
+        view = codec.read(path)
+    except (OSError, ValueError) as exc:
+        raise ScenarioError(
+            [{"code": code, "message": f"cannot read {label}: {exc}", "where": label}]
+        ) from exc
+    if view.dtype in ("float32", "float16", "bfloat16"):
+        return _read_float32_state(path, code, label)
+
+    from inferref.quantization.reference import dequantize
+    from inferref.quantization.spec import QuantizationError, QuantizationSpec
+
+    role = None
+    for output_role, reference in step.output_bindings.items():
+        if split_reference(reference) == ("state", state):
+            role = output_role
+            break
+    if role is None:
+        raise ScenarioError(
+            [{"code": code, "message": f"{label} has no bound output role", "where": label}]
+        )
+    testcase_root = run_root / "steps" / step.id / "testcase"
+    manifest_path = testcase_root / "testcase.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ScenarioError(
+            [{"code": code, "message": f"cannot read step testcase manifest: {exc}", "where": label}]
+        ) from exc
+    output = next(
+        (item for item in manifest.get("outputs", []) if isinstance(item, dict) and item.get("name") == role),
+        None,
+    )
+    if not isinstance(output, dict) or not isinstance(output.get("quantization"), dict):
+        raise ScenarioError(
+            [{"code": code, "message": f"{label} has no output quantization descriptor", "where": label}]
+        )
+    try:
+        spec = QuantizationSpec.from_dict(output["quantization"])
+        if spec.logical_shape != view.shape:
+            raise QuantizationError(
+                f"state shape {view.shape} does not match descriptor logical_shape {spec.logical_shape}"
+            )
+        records: dict[int, dict[str, Any]] = {}
+        for collection in ("quantization_parameters", "values"):
+            for item in manifest.get(collection, []):
+                if isinstance(item, dict) and isinstance(item.get("id"), int):
+                    records[item["id"]] = item
+                elif isinstance(item, dict) and isinstance(item.get("value_id"), int):
+                    records[item["value_id"]] = item
+        parameters = {}
+        for dependency in spec.dependencies:
+            record = records.get(dependency)
+            if record is None or not isinstance(record.get("payload"), str):
+                raise QuantizationError(f"missing payload for quantization parameter {dependency}")
+            parameter_path = resolve_contained_path(
+                testcase_root,
+                record["payload"],
+                kind=f"quantization parameter {dependency}",
+            )
+            parameters[dependency] = codec.read(parameter_path)
+        return dequantize(view, spec, values=parameters)
+    except (QuantizationError, OSError, ValueError, PathBoundaryError) as exc:
+        raise ScenarioError(
+            [{"code": code, "message": f"cannot dequantize {label}: {exc}", "where": label}]
+        ) from exc
 
 
 def _drift_failure_entry(code: str, message: str) -> dict[str, Any]:
@@ -242,7 +320,7 @@ def _drift_failure_entry(code: str, message: str) -> dict[str, Any]:
 
 
 def _compute_step_drift(
-    scenario: Scenario, step: ScenarioStep, state_slots: dict[str, Path]
+    scenario: Scenario, step: ScenarioStep, state_slots: dict[str, Path], run_root: Path
 ) -> dict[str, Any]:
     from inferref.quantization.kv_cache import drift_metrics
 
@@ -262,11 +340,19 @@ def _compute_step_drift(
                 f"state slot {state!r} has no tensor after step {step.id!r}",
             )
             continue
-        engine = _read_float32_state(
-            slot_path,
-            "scenario_drift_state_invalid",
-            f"state slot {state!r} at step {step.id!r}",
-        )
+        try:
+            engine = _read_drift_state(
+                slot_path,
+                run_root,
+                step,
+                state,
+                "scenario_drift_state_invalid",
+                f"state slot {state!r} at step {step.id!r}",
+            )
+        except ScenarioError as exc:
+            issue = exc.issues[0] if exc.issues else {"code": "scenario_drift_state_invalid", "message": str(exc)}
+            drift[state] = _drift_failure_entry(issue["code"], issue["message"])
+            continue
         if engine.shape != reference.shape:
             drift[state] = _drift_failure_entry(
                 "scenario_drift_shape_mismatch",

@@ -445,7 +445,7 @@ def test_scenario_drift_metrics_match_float64_oracle(tmp_path: Path) -> None:
             np.dot(left, right)
             / (np.linalg.norm(left) * np.linalg.norm(right))
         )
-        expected_max = float(np.max(np.abs(engine - reference)))
+        expected_max = float(np.max(np.abs(left - right)))
         expected_l2 = float(np.sqrt(np.sum((left - right) ** 2)))
         assert state["cosine_similarity"] == pytest.approx(expected_cos)
         assert state["max_abs_error"] == pytest.approx(expected_max)
@@ -498,3 +498,75 @@ def test_scenario_without_drift_has_no_drift_fields(tmp_path: Path) -> None:
     report = run_scenario(SCENARIO_FIXTURE, _adapter(tmp_path), tmp_path / "runs")
     assert report["status"] == "pass"
     assert all("drift" not in step for step in report["steps"])
+
+
+def test_scenario_drift_dequantizes_quantized_state(tmp_path: Path) -> None:
+    import numpy as np
+
+    from inferref.quantization import QuantizationSpec
+    from inferref.scenario.run import _compute_step_drift
+    from inferref.scenario.schema import Scenario, ScenarioDrift, ScenarioStep
+
+    root = tmp_path / "scenario"
+    (root / "drift_reference" / "steps" / "prefill").mkdir(parents=True)
+    run_root = root / "run"
+    testcase_root = run_root / "steps" / "prefill" / "testcase"
+    (testcase_root / "quantization_parameters").mkdir(parents=True)
+    (run_root / "state" / "kv").mkdir(parents=True)
+
+    shape = (1, 1, 2, 2)
+    spec = QuantizationSpec(logical_shape=shape, scale_value_id=1)
+    codes = np.array([[[[1, -2], [3, -4]]]], dtype=np.int8)
+    scale = np.array(0.5, dtype=np.float32)
+    state_path = run_root / "state" / "kv" / "kv.irtensor"
+    codec.write_array(state_path, codes, dtype="int8")
+    codec.write_array(
+        testcase_root / "quantization_parameters" / "v1.irtensor", scale
+    )
+    manifest = {
+        "format": "inferref-testcase",
+        "format_version": "0.4",
+        "outputs": [
+            {
+                "name": "cache_out",
+                "value_id": 2,
+                "dtype": "int8",
+                "shape": list(shape),
+                "quantization": spec.to_dict(),
+            }
+        ],
+        "quantization_parameters": [
+            {
+                "value_id": 1,
+                "payload": "quantization_parameters/v1.irtensor",
+                "dtype": "float32",
+                "shape": [],
+            }
+        ],
+    }
+    (testcase_root / "testcase.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    reference = codes.astype(np.float32) * scale
+    codec.write_array(
+        root / "drift_reference" / "steps" / "prefill" / "kv.irtensor",
+        reference,
+    )
+    scenario = Scenario(
+        id="quantized-drift",
+        source=root,
+        drift=ScenarioDrift(reference="drift_reference", states=("kv",)),
+    )
+    step = ScenarioStep(
+        id="prefill",
+        testcase_ref="case",
+        testcase=testcase_root,
+        output_bindings={"cache_out": "state.kv"},
+    )
+    metrics = _compute_step_drift(
+        scenario, step, {"kv": state_path}, run_root
+    )["kv"]
+    assert metrics["cosine_similarity"] == pytest.approx(1.0)
+    assert metrics["max_abs_error"] == 0.0
+    assert metrics["l2_drift"] == 0.0
+    assert "diagnostic" not in metrics

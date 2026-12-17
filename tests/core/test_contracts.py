@@ -885,6 +885,22 @@ def test_quantized_kv_append_relation_requires_identical_shapes_dtypes_and_descr
         contract_boundary_issues("kv-cache/quantized-append/v1", inputs, dynamic_outputs)
         == []
     )
+    static_spec = _kv_spec()
+    static_changed = QuantizationSpec(
+        logical_shape=static_spec.logical_shape,
+        scale_value_id=10,
+        scheme=static_spec.scheme,
+        storage_dtype=static_spec.storage_dtype,
+    )
+    static_issues = contract_boundary_issues(
+        "kv-cache/quantized-append/v1",
+        _kv_inputs(static_spec),
+        {
+            "cache_k_out": _quantized(static_changed),
+            "cache_v_out": _quantized(static_changed),
+        },
+    )
+    assert any("static quantization parameter IDs must match" in issue for issue in static_issues)
     for bad_outputs, message in (
         (
             {

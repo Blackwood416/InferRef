@@ -12,15 +12,16 @@
 | --- | --- | --- |
 | `cache_k_in`, `cache_v_in` | `[batch, kv_heads, capacity, head_dim]` | rank 4; sequence axis is 2; head axis is 1; head_dim is 3 |
 | `new_k`, `new_v` | `[batch, kv_heads, new_tokens, head_dim]` | rank 4; same batch/kv_heads/head_dim as cache |
-| `position` | scalar `int32` or `int64` | `0 <= position <= capacity - new_tokens` |
+| `position` | single-element `int32` or `int64` tensor (shape `[]` or `[1]`) | `0 <= position <= capacity - new_tokens` |
 | `cache_k_out`, `cache_v_out` | same shape as input cache | new tokens written at `position:position+new_tokens`; other positions unchanged |
 | `query` | `[batch, query_heads, query_seq, head_dim]` | rank 4; `query_heads % kv_heads == 0` |
 | `cache_k`, `cache_v` | `[batch, kv_heads, capacity, head_dim]` | quantized KV cache; same capacity for K and V |
 | `attn_output` | `[batch, query_heads, query_seq, head_dim]` | same dtype as `query` |
 
 `new_tokens` must be positive. Empty caches, zero head_dim, zero kv_heads and
-mismatched K/V shapes are rejected. `position` is a scalar tensor, not a Python
-int; non-scalar or non-integer tensors are rejected.
+mismatched K/V shapes are rejected. `position` is a single-element tensor (shape
+`[]` or `[1]`), not a Python int; multi-element or non-integer tensors are
+rejected.
 
 ## 2. Granularity mapping
 
@@ -147,17 +148,21 @@ object enables reference-vs-quantized trajectory tracking:
 
 `drift.reference` is a contained directory under the scenario root. For each
 step id and each listed state slot, the reference tensor is read from
-`<reference>/steps/<step_id>/<state_name>.irtensor` as float32 (or as a
-quantized tensor with its own descriptor). `drift.states` defaults to all
-declared state slots when omitted. Missing reference files fail closed with a
-structured `scenario_drift_reference_missing` error.
+`<reference>/steps/<step_id>/<state_name>.irtensor` as an unquantized
+float32/float16/bfloat16 tensor. `drift.states` defaults to all declared state
+slots when omitted. Missing reference files fail closed with a structured
+`scenario_drift_reference_missing` error. The engine state slot may be
+quantized; when it is, it is dequantized using the step testcase's bound output
+quantization descriptor and `quantization_parameters` before metrics are
+computed.
 
 Per step, the run record includes a `drift` object mapping state name to:
 
 - `cosine_similarity`: flattened float64 dot product divided by the product of
   float64 L2 norms; `1.0` when both vectors are zero, `0.0` when exactly one
   norm is zero;
-- `max_abs_error`: `max(abs(engine_float32 - reference_float32))`;
+- `max_abs_error`: `max(abs(engine_float32 - reference_float32))` computed in
+  float64;
 - `l2_drift`: `sqrt(sum((engine_float32 - reference_float32)^2))` in float64.
 
 Non-finite values produce `null` metrics and a structured diagnostic rather than
