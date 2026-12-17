@@ -591,6 +591,26 @@ def _is_path_error(exc: Exception) -> bool:
     return "outside configured allowed roots" in msg or "not under an allowed" in msg or "allowed root" in msg
 
 
+def _validate_scenario_access(store: Any, access_policy: Any) -> None:
+    """Apply the host read policy to a v0.2 session's scenario path."""
+
+    if access_policy is None or store is None:
+        return
+    scenario = getattr(store.snapshot, "scenario", None)
+    if not isinstance(scenario, Mapping):
+        return
+    path = scenario.get("path")
+    if isinstance(path, (str, Path)) and str(path).strip():
+        access_policy(path, "scenario input")
+
+
+def _validate_scenario_argument(scenario: Any) -> None:
+    if scenario is not None and (
+        not isinstance(scenario, (str, Path)) or not str(scenario).strip()
+    ):
+        raise ValueError("scenario path must be a non-empty path")
+
+
 def alignment_init(
     trace_path: str | Path,
     adapter_path: str | Path,
@@ -612,6 +632,7 @@ def alignment_init(
 
     operation = "alignment_init"
     try:
+        _validate_scenario_argument(scenario)
         t_path = Path(trace_path).resolve()
         a_path = Path(adapter_path).resolve()
         s_dir = Path(session_dir).resolve() if session_dir else Path.cwd() / "alignment"
@@ -683,6 +704,7 @@ def alignment_plan(
             s_dir = Path(access_policy(s_dir, "alignment session")).resolve()
 
         store = AlignmentStore.load(s_dir) if (s_dir / "alignment.json").is_file() else None
+        _validate_scenario_access(store, access_policy)
 
         t_path = (
             Path(trace_path).resolve()
@@ -795,6 +817,7 @@ def alignment_run(
             return AgentResponse.error(operation, f"no alignment session found at {s_dir}")
 
         store = AlignmentStore.load(s_dir)
+        _validate_scenario_access(store, access_policy)
 
         # Transitive policy check on trace
         t_path = Path(store.snapshot.source["trace"]["path"]).resolve()
@@ -914,6 +937,7 @@ def alignment_status(
 
         store = AlignmentStore.load(s_dir)
         snap = store.snapshot
+        _validate_scenario_access(store, access_policy)
 
         if access_policy is not None:
             access_policy(snap.source["trace"]["path"], "trace input")
@@ -1000,6 +1024,7 @@ def alignment_summary(
             return AgentResponse.error(operation, f"no alignment session found at {s_dir}")
 
         store = AlignmentStore.load(s_dir)
+        _validate_scenario_access(store, access_policy)
         if access_policy is not None:
             access_policy(store.snapshot.source["trace"]["path"], "trace input")
             access_policy(store.snapshot.target["adapter"]["path"], "adapter")
@@ -1125,6 +1150,7 @@ def alignment_narrow(
             return AgentResponse.error(operation, f"no alignment session found at {s_dir}")
 
         store = AlignmentStore.load(s_dir)
+        _validate_scenario_access(store, access_policy)
         if access_policy is not None:
             access_policy(store.snapshot.source["trace"]["path"], "trace input")
             access_policy(store.snapshot.target["adapter"]["path"], "adapter")
@@ -1213,6 +1239,7 @@ def alignment_note(
             return AgentResponse.error(operation, f"no alignment session found at {s_dir}")
 
         store = AlignmentStore.load(s_dir)
+        _validate_scenario_access(store, access_policy)
         if access_policy is not None:
             access_policy(store.snapshot.source["trace"]["path"], "trace input")
             access_policy(store.snapshot.target["adapter"]["path"], "adapter")
@@ -1285,6 +1312,7 @@ def alignment_report(
             return AgentResponse.error(operation, f"no alignment session found at {s_dir}")
 
         store = AlignmentStore.load(s_dir)
+        _validate_scenario_access(store, access_policy)
         if access_policy is not None:
             access_policy(store.snapshot.source["trace"]["path"], "trace input")
             access_policy(store.snapshot.target["adapter"]["path"], "adapter")

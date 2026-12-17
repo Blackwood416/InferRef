@@ -60,7 +60,9 @@ def step_operator_boundary_id(step_id: str, op_id: object) -> str:
 
 def _slug(value: object) -> str:
     text = _SLUG_UNSAFE.sub("-", str(value)).strip("-")
-    return text or "value"
+    if text in {"", ".", ".."}:
+        return "value"
+    return text
 
 
 def _region_scope(boundary: Boundary) -> str:
@@ -333,11 +335,8 @@ def _select_root_boundary(
         for boundary in inventory.canonical_boundaries
         if inventory.parents.get(boundary.id) is None
     ]
-    if not roots:
-        roots = list(inventory.canonical_boundaries)
-    if not roots:
+    if len(roots) != 1:
         return None
-    roots.sort(key=lambda boundary: (-boundary.node_count, boundary.id))
     return roots[0]
 
 
@@ -391,6 +390,11 @@ def spatial_search_at_step(
             graph=graph,
         )
         if probe is None:
+            if serial_chain_children(inventory, current_parent, graph=graph):
+                # Children exist but no probe remains: all children verified
+                # (interaction gap) or the chain is not serial. Do not claim
+                # a false region isolation.
+                return SpatialProbe(None, None, None, root.id)
             isolated_region, scope = _isolated_region_identity(inventory, current_parent)
             if scope.startswith("region:"):
                 isolated_boundary = step_region_boundary_id(
@@ -425,6 +429,8 @@ def spatial_search_at_step(
             return SpatialProbe(None, isolated_region, isolated_boundary, root.id)
         if probe_state == "verified":
             # Defensive: a verified child should not be returned as a probe.
+            return SpatialProbe(None, None, None, root.id)
+        if probe_state in {"blocked", "unsupported", "stale"}:
             return SpatialProbe(None, None, None, root.id)
         probe_boundary = inventory.resolve(probe_canonical)
         if probe_boundary is None:
@@ -612,14 +618,27 @@ def _patch_materialized_manifest(
             "code": "alignment_testcase_invalid",
             "message": f"cannot read materialized testcase manifest: {exc}",
         }
+    if not isinstance(manifest, dict):
+        return {
+            "code": "alignment_testcase_invalid",
+            "message": "materialized testcase manifest must be a JSON object",
+        }
     inputs = manifest.get("inputs", [])
+    if not isinstance(inputs, list):
+        return {
+            "code": "alignment_testcase_invalid",
+            "message": "materialized testcase inputs must be an array",
+        }
     by_name = {
-        item["name"]: item for item in inputs if isinstance(item, dict)
+        item["name"]: item
+        for item in inputs
+        if isinstance(item, dict) and isinstance(item.get("name"), str)
     }
+    values = manifest.get("values", [])
     values_by_id = {
         item["id"]: item
-        for item in manifest.get("values", [])
-        if isinstance(item, dict)
+        for item in values
+        if isinstance(item, dict) and isinstance(item.get("id"), int)
     }
     inputs_dir = staging / "inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
@@ -634,6 +653,17 @@ def _patch_materialized_manifest(
         destination = inputs_dir / f"{role}.irtensor"
         shutil.copyfile(source, destination)
         header = codec.read_header(destination).to_metadata()
+        for field_name in ("dtype", "shape", "stride", "storage_offset", "numel", "nbytes"):
+            if field_name in record and field_name in header and record[field_name] != header[field_name]:
+                return {
+                    "code": "alignment_state_invalid",
+                    "message": (
+                        f"carried input {role!r} {field_name} {header[field_name]!r} "
+                        f"does not match the step testcase expectation {record[field_name]!r}"
+                    ),
+                    "role": role,
+                    "field": field_name,
+                }
         record.update({"payload": f"inputs/{role}.irtensor", **header})
         value_id = record.get("value_id")
         if value_id in values_by_id:
@@ -651,6 +681,7 @@ def build_minimal_testcase_plan(
     *,
     session_root: str | Path | None = None,
     boundary: str | None = None,
+    materialize: bool = True,
 ) -> MinimalTestcasePlan:
     """Plan and optionally materialize the minimal testcase for one step/region.
 
@@ -695,7 +726,23 @@ def build_minimal_testcase_plan(
                 "step": step_id,
             },
         )
-    sources, state_inputs, diagnostics = _resolve_step_inputs(scenario, step_index)
+    try:
+        sources, state_inputs, diagnostics = _resolve_step_inputs(scenario, step_index)
+    except (HashingError, OSError, ValueError) as exc:
+        return MinimalTestcasePlan(
+            step=step_id,
+            region=region,
+            boundary=boundary,
+            testcase_path=None,
+            state_inputs={},
+            materialized=False,
+            diagnostic={
+                "code": "alignment_state_invalid",
+                "message": str(exc),
+                "step": step_id,
+                "region": region,
+            },
+        )
     if diagnostics:
         return MinimalTestcasePlan(
             step=step_id,
@@ -706,7 +753,7 @@ def build_minimal_testcase_plan(
             materialized=False,
             diagnostic=diagnostics[0],
         )
-    if session_root is None:
+    if not materialize or session_root is None:
         return MinimalTestcasePlan(
             step=step_id,
             region=region,
@@ -717,30 +764,12 @@ def build_minimal_testcase_plan(
         )
 
     root = Path(session_root).resolve()
-    rel_posix = (
-        f"testcases/two_d/{_slug(step_id)}/{_slug(region)}"
-    )
-    destination = root / rel_posix
+    step_slug = _slug(step_id)
+    region_slug = _slug(region)
+    parent = root / "testcases" / "two_d" / step_slug
+    staging = parent / f".tmp-{region_slug}-{uuid.uuid4().hex}"
     try:
-        destination.resolve().relative_to(root)
-    except ValueError:
-        return MinimalTestcasePlan(
-            step=step_id,
-            region=region,
-            boundary=boundary,
-            testcase_path=None,
-            state_inputs=state_inputs,
-            materialized=False,
-            diagnostic={
-                "code": "alignment_testcase_path_escape",
-                "message": f"materialized testcase path escapes session root: {rel_posix}",
-                "step": step_id,
-                "region": region,
-            },
-        )
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    staging = destination.parent / f".tmp-{destination.name}-{uuid.uuid4().hex}"
-    try:
+        parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(scenario.steps[step_index].testcase, staging)
         patch_error = _patch_materialized_manifest(staging, sources)
         if patch_error is not None:
@@ -778,9 +807,13 @@ def build_minimal_testcase_plan(
         digest = state_sha256(
             inputs=staging / "inputs", state_files=state_files
         )
-        if destination.exists():
-            shutil.rmtree(destination)
-        staging.rename(destination)
+        content_digest = tree_sha256(staging)[:16]
+        rel_posix = f"testcases/two_d/{step_slug}/{region_slug}-{content_digest}"
+        destination = root / rel_posix
+        destination.resolve().relative_to(root)
+        if not destination.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            staging.rename(destination)
         return MinimalTestcasePlan(
             step=step_id,
             region=region,
@@ -790,7 +823,7 @@ def build_minimal_testcase_plan(
             materialized=True,
             state_sha256=digest,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, HashingError) as exc:
         return MinimalTestcasePlan(
             step=step_id,
             region=region,
@@ -903,8 +936,11 @@ def _resolve_scenario(
     session: Any, scenario: Any
 ) -> tuple[Scenario | None, str | None]:
     candidate = scenario
+    expected_digest: str | None = None
+    session_scenario = _session_value(session, "scenario")
+    if isinstance(session_scenario, Mapping):
+        expected_digest = session_scenario.get("tree_sha256")
     if candidate is None:
-        session_scenario = _session_value(session, "scenario")
         if isinstance(session_scenario, Mapping):
             candidate = session_scenario.get("path")
         elif isinstance(session_scenario, str):
@@ -914,11 +950,25 @@ def _resolve_scenario(
     if isinstance(candidate, Scenario):
         return candidate, None
     if isinstance(candidate, Mapping):
+        expected_digest = candidate.get("tree_sha256", expected_digest)
         candidate = candidate.get("path")
-    if not isinstance(candidate, (str, Path)):
+    if not isinstance(candidate, (str, Path)) or not str(candidate).strip():
         return None, "scenario reference has no usable path"
+    path = Path(candidate).expanduser().resolve()
+    if not path.is_dir():
+        return None, f"scenario path is not a directory: {path}"
+    if expected_digest:
+        try:
+            actual_digest = tree_sha256(path)
+        except HashingError as exc:
+            return None, str(exc)
+        if actual_digest != expected_digest:
+            return None, (
+                f"scenario digest mismatch: session expects {expected_digest}, "
+                f"actual {actual_digest}"
+            )
     try:
-        return load_scenario(candidate), None
+        return load_scenario(path), None
     except Exception as exc:
         return None, str(exc)
 
@@ -930,6 +980,7 @@ def compute_two_d_plan(
     scenario: Any = None,
     session_root: str | Path | None = None,
     inventory: BoundaryInventory | None = None,
+    materialize: bool = False,
 ) -> TwoDPlan:
     """Compute the deterministic 2D narrowing projection for a v0.2 session."""
 
@@ -1012,8 +1063,9 @@ def compute_two_d_plan(
             scenario_obj,
             isolated_step,
             spatial.isolated_region,
-            session_root=session_root,
+            session_root=session_root if materialize else None,
             boundary=spatial.isolated_boundary,
+            materialize=materialize,
         ).to_dict()
     return TwoDPlan(
         phase="isolated",

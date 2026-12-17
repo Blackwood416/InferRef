@@ -267,10 +267,6 @@ class AlignmentRunner:
             and boundary_or_id.startswith("step:")
             and session_is_v0_2(self.store.snapshot)
         ):
-            if "|" in boundary_or_id:
-                raise ValueError(
-                    f"scenario-backed runner cannot execute spatial boundary {boundary_or_id!r} directly"
-                )
             return self.run_step_boundary(
                 boundary_or_id,
                 fixture_kind=fixture_kind,
@@ -599,13 +595,26 @@ class AlignmentRunner:
         engine_revision: str | None = None,
         comparator_overrides: Mapping[str, Any] | None = None,
     ) -> RunResult:
-        """Execute one scenario step as a 2D temporal boundary."""
+        """Execute one scenario step or step-scoped spatial boundary."""
 
-        boundary_id = step_id_or_boundary
-        step_id = boundary_id.removeprefix("step:")
-        boundary_id = step_boundary_id(step_id)
+        raw = step_id_or_boundary.removeprefix("step:")
+        if "|" in raw:
+            step_id, scope = raw.split("|", 1)
+            region = scope.split(":", 1)[1] if ":" in scope else scope
+            boundary_id = step_id_or_boundary
+        else:
+            step_id, region = raw, "step"
+            boundary_id = step_boundary_id(step_id)
         if not session_is_v0_2(self.store.snapshot):
             raise ValueError("step boundaries require an alignment session v0.2")
+        current_trace_sha = trace_metadata_sha256(self.package.root)
+        expected_trace_sha = self.store.snapshot.source.get("trace", {}).get(
+            "metadata_sha256"
+        )
+        if expected_trace_sha and current_trace_sha != expected_trace_sha:
+            raise ValueError(
+                "trace metadata digest mismatch: source changed during alignment session"
+            )
         try:
             scenario = self._scenario()
         except Exception as exc:
@@ -632,15 +641,17 @@ class AlignmentRunner:
                 error_message=str(exc),
                 execution={"diagnostic": diagnostic},
             )
-        if not any(step.id == step_id for step in scenario.steps):
+        step_obj = next((step for step in scenario.steps if step.id == step_id), None)
+        if step_obj is None:
             raise ValueError(f"unknown scenario step: {step_id}")
-        plan = build_minimal_testcase_plan(
-            scenario,
-            step_id,
-            "step",
-            session_root=self.store.root,
-            boundary=boundary_id,
-        )
+        with self.store.lock():
+            plan = build_minimal_testcase_plan(
+                scenario,
+                step_id,
+                region,
+                session_root=self.store.root,
+                boundary=boundary_id,
+            )
         if plan.diagnostic is not None or not plan.materialized or plan.testcase_path is None:
             diagnostic = plan.diagnostic or {
                 "code": "alignment_materialization_failed",
@@ -655,7 +666,7 @@ class AlignmentRunner:
                         "name": boundary_id,
                         "message": diagnostic.get("message", "materialization failed"),
                         "diagnostic": diagnostic,
-                        "boundary_metadata": {"step": step_id},
+                        "boundary_metadata": {"step": step_id, "region": region},
                     },
                 }
             )
@@ -690,14 +701,15 @@ class AlignmentRunner:
             id=boundary_id,
             kind="region",
             name=boundary_id,
-            metadata={"step": step_id, "source": "scenario"},
+            metadata={"step": step_id, "region": region, "source": "scenario"},
         )
-        boundary_metadata: dict[str, Any] = {"step": step_id}
+        boundary_metadata: dict[str, Any] = {"step": step_id, "region": region}
         if plan.state_sha256 is not None:
             boundary_metadata["state_sha256"] = plan.state_sha256
         extensions = {
             "two_d": {
                 "step": step_id,
+                "region": region,
                 "state_sha256": plan.state_sha256,
                 "state_inputs": plan.state_inputs,
             }
@@ -716,8 +728,11 @@ class AlignmentRunner:
             extensions=extensions,
             boundary_metadata=boundary_metadata,
         )
+        overrides = dict(comparator_overrides or {})
+        if step_obj.comparison is not None and "suite_spec" not in overrides:
+            overrides["suite_spec"] = step_obj.comparison
         return self._execute_prepared(
-            prepared, comparator_overrides=comparator_overrides
+            prepared, comparator_overrides=overrides
         )
 
     def _refresh_diagnostics(self, active_engine: dict[str, Any] | None = None) -> None:

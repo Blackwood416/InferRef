@@ -496,9 +496,19 @@ def test_two_d_search_isolates_step_11_layer_19_in_at_most_11_evaluations(
     assert minimal is not None
     assert minimal["step"] == "11"
     assert minimal["region"] == two_d["isolated_region"]
-    assert minimal["materialized"] is True
-    assert minimal["testcase_path"] is not None
-    materialized_dir = store.root / minimal["testcase_path"]
+    assert minimal["materialized"] is False
+    assert not (store.root / "testcases" / "two_d").exists()
+    materialized = build_minimal_testcase_plan(
+        load_scenario(scenario_dir),
+        "11",
+        two_d["isolated_region"],
+        session_root=store.root,
+        boundary=minimal.get("boundary"),
+    )
+    assert materialized.materialized is True
+    assert materialized.testcase_path is not None
+    assert materialized.state_sha256 is not None
+    materialized_dir = store.root / materialized.testcase_path
     assert (materialized_dir / "testcase.json").is_file()
     step_10_reference = (
         scenario_dir / "cases" / "step-10" / "reference" / "cache_out.irtensor"
@@ -506,17 +516,98 @@ def test_two_d_search_isolates_step_11_layer_19_in_at_most_11_evaluations(
     assert (
         materialized_dir / "inputs" / "cache.irtensor"
     ).read_bytes() == step_10_reference.read_bytes()
-    assert minimal["state_inputs"]["cache"]["state"] == "kv"
-    assert minimal["state_inputs"]["cache"]["from_step"] == "10"
-    assert minimal["state_sha256"]
+    assert materialized.state_inputs["cache"]["state"] == "kv"
+    assert materialized.state_inputs["cache"]["from_step"] == "10"
+    assert materialized.state_sha256
+
+    # Re-materializing with changed carried state keeps the old content-addressed
+    # testcase and creates a distinct directory instead of overwriting it.
+    write_array(
+        scenario_dir / "cases" / "step-10" / "reference" / "cache_out.irtensor",
+        np.array([7.0, 8.0], dtype=np.float32),
+    )
+    second = build_minimal_testcase_plan(
+        load_scenario(scenario_dir),
+        "11",
+        two_d["isolated_region"],
+        session_root=store.root,
+    )
+    assert second.materialized is True
+    assert second.testcase_path is not None
+    assert second.testcase_path != materialized.testcase_path
+    assert (store.root / materialized.testcase_path).is_dir()
+    assert (store.root / second.testcase_path).is_dir()
 
     # A changed carried state digest makes the old step evidence stale.
     assert (
         step_evidence_stale(
-            {"state_sha256": minimal["state_sha256"]}, "0" * 64
+            {"state_sha256": materialized.state_sha256}, "0" * 64
         )
         is True
     )
+
+
+def test_minimal_testcase_invalid_carried_state_fails_closed(tmp_path: Path) -> None:
+    scenario_dir = _write_scenario(tmp_path, num_steps=3, scenario_id="bad-state")
+    step_one = scenario_dir / "cases" / "step-1"
+    bad_payload = write_array(
+        step_one / "reference" / "cache_out.irtensor",
+        np.array([1.0, 2.0, 3.0], dtype=np.float32),
+    )
+    bad_meta = codec.read(bad_payload).to_metadata()
+    manifest_path = step_one / "testcase.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["outputs"][0].update(bad_meta)
+    for value in manifest["values"]:
+        if value["id"] == 2:
+            value.update(bad_meta)
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    plan = build_minimal_testcase_plan(
+        load_scenario(scenario_dir),
+        "2",
+        "region:1",
+        session_root=tmp_path / "session",
+    )
+    assert plan.materialized is False
+    assert plan.testcase_path is None
+    assert plan.diagnostic is not None
+    assert plan.diagnostic["code"] == "alignment_state_invalid"
+
+
+def test_alignment_plan_rejects_scenario_outside_access_policy(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    _write_trace(trace_dir, _build_layered_package(trace_dir, num_layers=2))
+    scenario_dir = _write_scenario(tmp_path, num_steps=3, scenario_id="policy-scenario")
+    adapter_path, _ = _write_adapter(tmp_path, copy_reference=True)
+    session_dir = tmp_path / "policy-session"
+    store = AlignmentStore.initialize(
+        session_dir,
+        trace_path=trace_dir,
+        adapter_path=adapter_path,
+        scenario_path=scenario_dir,
+        required_fixture_kinds=["synthetic"],
+    )
+
+    def deny(path, kind):
+        if str(path) == str(scenario_dir.resolve()):
+            raise ValueError("outside configured allowed roots")
+        return path
+
+    response = alignment_plan(session_dir=store.root, access_policy=deny)
+    assert response.status == "error"
+    assert response.diagnostics[0]["code"] == "path_not_allowed"
+
+
+def test_minimal_testcase_slug_cannot_escape_session_root(tmp_path: Path) -> None:
+    scenario_dir = _write_scenario(tmp_path, num_steps=3, scenario_id="slug-scenario")
+    root = tmp_path / "session"
+    plan = build_minimal_testcase_plan(
+        load_scenario(scenario_dir), "2", "..", session_root=root
+    )
+    assert plan.materialized is True
+    assert plan.testcase_path is not None
+    assert ".." not in plan.testcase_path.split("/")
+    assert (root / plan.testcase_path).is_dir()
 
 
 def test_v01_plan_and_narrow_do_not_emit_two_d(tmp_path: Path) -> None:
@@ -653,3 +744,26 @@ def test_runner_executes_scenario_step_boundary_and_records_state_evidence(
     assert error_results[0].execution is not None
     assert error_results[0].execution["diagnostic"]["code"] == "alignment_scenario_invalid"
     assert store.snapshot.boundaries["step:1"]["state"] == "blocked"
+
+
+def test_runner_executes_step_scoped_spatial_boundary(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "trace"
+    package = _write_trace(trace_dir, _build_layered_package(trace_dir, num_layers=2))
+    scenario_dir = _write_scenario(tmp_path, num_steps=3, scenario_id="spatial-runner")
+    adapter_path, _ = _write_adapter(tmp_path, copy_reference=True)
+    store = AlignmentStore.initialize(
+        tmp_path / "spatial-session",
+        trace_path=trace_dir,
+        adapter_path=adapter_path,
+        scenario_path=scenario_dir,
+        required_fixture_kinds=["synthetic"],
+    )
+    runner = AlignmentRunner(store, package, EngineAdapter.load(adapter_path))
+    results = runner.run(
+        boundary_ids=["step:1|region:0"], fixture_kind="synthetic"
+    )
+    assert len(results) == 1
+    assert results[0].status == "pass"
+    assert results[0].boundary == "step:1|region:0"
+    assert results[0].evidence is not None
+    assert results[0].evidence.extensions["two_d"]["region"] == "0"

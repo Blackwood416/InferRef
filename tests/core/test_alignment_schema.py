@@ -299,6 +299,25 @@ def test_store_initialize_rejects_invalid_scenario_inputs(tmp_path: Path) -> Non
             adapter_digest=DIGEST_B,
             scenario_digest=DIGEST_A,
         )
+    with pytest.raises(AlignmentStoreError):
+        AlignmentStore.initialize(
+            tmp_path / "null-path",
+            trace_path=tmp_path / "trace.irtrace",
+            adapter_path=tmp_path / "adapter.json",
+            trace_metadata_digest=DIGEST_A,
+            adapter_digest=DIGEST_B,
+            scenario={"path": None},
+        )
+    scenario = _scenario_dir(tmp_path)
+    with pytest.raises(AlignmentStoreError):
+        AlignmentStore.initialize(
+            tmp_path / "bad-digest",
+            trace_path=tmp_path / "trace.irtrace",
+            adapter_path=tmp_path / "adapter.json",
+            trace_metadata_digest=DIGEST_A,
+            adapter_digest=DIGEST_B,
+            scenario={"path": str(scenario), "tree_sha256": DIGEST_A},
+        )
 
 
 def test_refresh_external_drift_marks_v02_stale_when_scenario_changes(

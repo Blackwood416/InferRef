@@ -255,8 +255,8 @@ def _resolve_scenario_record(
                 raise AlignmentStoreError(
                     "scenario mapping and scenario_path cannot both be supplied"
                 )
-            if "path" not in raw:
-                raise AlignmentStoreError("scenario mapping requires a path")
+            if "path" not in raw or raw.get("path") is None:
+                raise AlignmentStoreError("scenario mapping requires a non-empty path")
             path_value = raw.get("path")
             if "tree_sha256" in raw:
                 digest = raw.get("tree_sha256")
@@ -275,15 +275,20 @@ def _resolve_scenario_record(
     if not isinstance(path_value, (str, Path)) or not str(path_value).strip():
         raise AlignmentStoreError("scenario path must be a non-empty path")
     resolved = Path(path_value).expanduser().resolve()
+    if not resolved.is_dir():
+        raise AlignmentStoreError(f"scenario path is not a directory: {resolved}")
+    try:
+        actual_digest = tree_sha256(resolved)
+    except HashingError as exc:
+        raise AlignmentStoreError(str(exc)) from exc
     if digest is None:
-        if not resolved.is_dir():
-            raise AlignmentStoreError(f"scenario path is not a directory: {resolved}")
-        try:
-            digest = tree_sha256(resolved)
-        except HashingError as exc:
-            raise AlignmentStoreError(str(exc)) from exc
-    if not isinstance(digest, str) or not digest.strip():
+        digest = actual_digest
+    elif not isinstance(digest, str) or not digest.strip():
         raise AlignmentStoreError("scenario tree_sha256 must be a non-empty digest")
+    elif digest != actual_digest:
+        raise AlignmentStoreError(
+            f"scenario tree_sha256 mismatch: expected {digest}, actual {actual_digest}"
+        )
     return {"path": str(resolved), "tree_sha256": digest}
 
 
