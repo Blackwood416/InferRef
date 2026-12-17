@@ -712,6 +712,46 @@ def test_m4_fake_agent_repairs_visible_and_holdouts(
         assert all(case["status"] == "pass" for case in agent["holdouts"])
 
 
+def test_m4_visible_bugs_map_to_expected_diagnostics(tmp_path: Path) -> None:
+    expected = {
+        "rope_sign": "sign_inversion",
+        "nf4_block_scale_offset": "group_boundary_periodic",
+        "kv_cache_index_stride": "single_slice_localized",
+    }
+    for name, pattern in expected.items():
+        benchmark = EvaluationBenchmark.load(
+            REPO_ROOT / "examples" / "agent_eval" / name / "benchmark.json"
+        )
+        workspace = prepare_workspace(benchmark, tmp_path / name / "workspace")
+        outcome = execute_case(
+            benchmark.visible_case,
+            engine=workspace / "engine.py",
+            runs_root=tmp_path / name / "runs",
+            kind=benchmark.kind,
+        )
+        assert outcome["status"] == "mismatch"
+        diagnostics = outcome["comparison"]["first_failure"]["diagnostics"]
+        assert pattern in [item["pattern_id"] for item in diagnostics], name
+
+
+def test_full_mode_run_engine_exposes_diagnostics(tmp_path: Path) -> None:
+    benchmark = _benchmark()
+    workspace = prepare_workspace(benchmark, tmp_path / "workspace")
+    session = EvaluationSession(
+        benchmark,
+        workspace,
+        tmp_path / "session",
+        tmp_path / "audit.jsonl",
+        diagnostic_mode="full",
+    )
+    session.audit("inferref_capabilities", session.capabilities())
+    session.audit("inferref_context", session.context(VISIBLE_URI))
+    response = session.run_visible(VISIBLE_URI, CANDIDATE_URI, RUNS_URI)
+    assert response.status == "fail"
+    diagnostics = response.data["comparison"]["first_failure"]["diagnostics"]
+    assert diagnostics[0]["pattern_id"] == "sign_inversion"
+
+
 def test_status_only_mcp_strips_element_level_diagnostics(tmp_path: Path) -> None:
     benchmark = _benchmark()
     workspace = prepare_workspace(benchmark, tmp_path / "workspace")

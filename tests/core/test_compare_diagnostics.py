@@ -169,6 +169,86 @@ def test_matching_arrays_and_no_pattern_return_empty() -> None:
     assert results == []
 
 
+def test_pattern_negative_fixtures() -> None:
+    positive = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    scaled = classify_failure(positive, positive * 1.5)
+    assert "sign_inversion" not in {item["pattern_id"] for item in scaled}
+
+    offset = classify_failure(positive, positive + 1.0)
+    assert "uniform_scale_drift" not in {item["pattern_id"] for item in offset}
+
+    reference = np.ones(16, dtype=np.float32)
+    interior = reference.copy()
+    interior[3] = 2.0
+    interior[7] = 2.0
+    assert "tail_padding_only" not in {
+        item["pattern_id"] for item in classify_failure(reference, interior)
+    }
+
+    infinite = np.array([np.inf, -np.inf], dtype=np.float32)
+    assert classify_failure(infinite, infinite.copy()) == []
+
+    broad_reference = np.ones((8, 8), dtype=np.float32)
+    broad_actual = broad_reference.copy()
+    broad_actual[:4, :] = 2.0
+    assert "single_slice_localized" not in {
+        item["pattern_id"]
+        for item in classify_failure(broad_reference, broad_actual)
+    }
+
+
+def test_group_size_two_residue_detection() -> None:
+    reference = np.ones(8, dtype=np.float32)
+    actual = reference.copy()
+    actual[::2] = 2.0
+    results = classify_failure(reference, actual, group_size=2)
+    assert "group_boundary_periodic" in {
+        item["pattern_id"] for item in results
+    }
+
+
+def test_edge_cases_and_input_validation() -> None:
+    assert classify_failure(np.array([]), np.array([])) == []
+    assert classify_failure(
+        np.zeros(4, dtype=np.float32), np.ones(4, dtype=np.float32)
+    ) == []
+    reference_nan = np.array([np.nan, 1.0], dtype=np.float32)
+    assert classify_failure(
+        reference_nan, np.array([1.0, 1.0], dtype=np.float32)
+    ) == []
+
+    reference = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    actual = -reference
+    for tolerance in ({"atol": 1e-6, "rtol": 1e-5}, (1e-6, 1e-5), 1e-6):
+        results = classify_failure(reference, actual, tolerance=tolerance)
+        assert results[0]["pattern_id"] == "sign_inversion"
+        assert 0.0 <= results[0]["confidence"] <= 1.0
+        assert results == classify_failure(reference, actual, tolerance=tolerance)
+        json.dumps(results)
+    for bad in (True, -1.0, float("nan"), (1e-6, -1.0), {"atol": True}):
+        with pytest.raises(ValueError):
+            classify_failure(reference, actual, tolerance=bad)
+    for bad_group in (0, -1, True, "4"):
+        with pytest.raises(ValueError):
+            classify_failure(reference, actual, group_size=bad_group)
+
+
+def test_compare_tensors_group_size_diagnostics() -> None:
+    reference = np.arange(1, 25, dtype=np.float32)
+    actual = reference * np.where(
+        (np.arange(24) // 4) % 2 == 0, 2.0, 0.5
+    ).astype(np.float32)
+    comparison = compare_tensors(
+        "out",
+        _view(reference),
+        _view(actual),
+        policy=TolerancePolicy(),
+        group_size=4,
+    )
+    assert comparison.diagnostics[0]["pattern_id"] == "group_boundary_periodic"
+
+
+
 def test_shape_mismatch_is_rejected() -> None:
     with pytest.raises(ValueError):
         classify_failure(np.ones(4), np.ones(5))

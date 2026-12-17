@@ -790,7 +790,15 @@ def execute_case(
     elif execution["exit_code"] != 0:
         result["status"] = "execution_error"
     else:
-        report = _compare_memory_references(output_root, references, kind=kind)
+        group_size = (
+            int(case.params["group_size"])
+            if kind == "nf4_block_scale_offset"
+            and "group_size" in case.params
+            else None
+        )
+        report = _compare_memory_references(
+            output_root, references, kind=kind, group_size=group_size
+        )
         result["comparison"] = report.to_dict()
         result["status"] = "pass" if report.status == "pass" else "mismatch"
     (run_root / "evaluation-run.json").write_text(
@@ -1117,6 +1125,7 @@ def _compare_memory_references(
     references: dict[str, np.ndarray],
     *,
     kind: str = DEFAULT_BENCHMARK_KIND,
+    group_size: int | None = None,
 ) -> ComparisonReport:
     provenance = case_provenance(kind)
     report = ComparisonReport(reference="host-memory", actual=str(output_root))
@@ -1167,7 +1176,12 @@ def _compare_memory_references(
                         data=np.ascontiguousarray(reference),
                     )
                     comparison = compare_tensors(
-                        name, expected, actual, policy=policy, strict_layout=False
+                        name,
+                        expected,
+                        actual,
+                        policy=policy,
+                        strict_layout=False,
+                        group_size=group_size,
                     )
                 except (OSError, ValueError) as exc:
                     comparison = TensorComparison(

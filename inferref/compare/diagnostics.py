@@ -32,6 +32,7 @@ ROOT_CAUSE_CLASSES = {
 }
 
 _MAX_EVIDENCE_INDICES = 8
+_MAX_EVIDENCE_SLICES = 32
 _DEFAULT_ATOL = 1e-6
 _DEFAULT_RTOL = 1e-5
 _CHANGE_RELATIVE_THRESHOLD = 1e-3
@@ -375,10 +376,13 @@ def _evaluate_group_changes(
         "signal": "boundary_change",
         "source": source,
         "basis": "flattened",
-        "change_indices": [int(index) for index in changes],
-        "aligned_indices": [int(index) for index in aligned],
-        "boundary_kinds": kinds,
-        "unaligned_indices": [int(index) for index in unaligned],
+        "change_count": len(changes),
+        "change_indices": [int(index) for index in changes[:_MAX_EVIDENCE_SLICES]],
+        "aligned_count": len(aligned),
+        "aligned_indices": [int(index) for index in aligned[:_MAX_EVIDENCE_SLICES]],
+        "boundary_kinds": kinds[:_MAX_EVIDENCE_SLICES],
+        "unaligned_count": len(unaligned),
+        "unaligned_indices": [int(index) for index in unaligned[:_MAX_EVIDENCE_SLICES]],
         "aligned_fraction": _round(fraction),
         "mismatch_count": int(mismatch_count),
         "element_count": int(element_count),
@@ -426,12 +430,18 @@ def _evaluate_group_residues(
     active_means = means[counts > 0]
     if active_means.size == 0:
         return None
-    median_mean = float(np.median(active_means))
+    outside = [
+        float(means[item])
+        for item in range(group_size)
+        if item not in set(order) and counts[item] > 0
+    ]
     max_mean = float(means[order[0]])
     if max_mean <= 0.0:
         return None
-    if median_mean > 0.0 and max_mean < _GROUP_RESIDUE_MEAN_RATIO * median_mean:
-        return None
+    if outside:
+        outside_median = float(np.median(outside))
+        if outside_median > 0.0 and max_mean < _GROUP_RESIDUE_MEAN_RATIO * outside_median:
+            return None
     return _entry(
         "group_boundary_periodic",
         0.5 + 0.5 * concentration,
@@ -569,6 +579,11 @@ def _detect_single_slice(
         affected = np.flatnonzero(counts > 0)
         if affected.size == 0 or affected.size >= dim:
             continue
+        # A localized failure must be a single slice or a strict minority of
+        # slices; a failure spanning half the axis is a broad mismatch, not a
+        # single-slice fingerprint.
+        if affected.size != 1 and affected.size * 2 >= dim:
+            continue
         total = int(counts.sum())
         dominant = int(np.argmax(counts))
         dominant_fraction = float(counts[dominant]) / max(1, total)
@@ -577,8 +592,11 @@ def _detect_single_slice(
         score = (float(affected.size) / float(dim), -dominant_fraction, axis)
         evidence = {
             "axis": int(axis),
-            "affected_slices": [int(index) for index in affected],
-            "slice_mismatch_counts": [int(counts[index]) for index in affected],
+            "affected_slice_count": int(affected.size),
+            "affected_slices": [int(index) for index in affected[:_MAX_EVIDENCE_SLICES]],
+            "slice_mismatch_counts": [
+                int(counts[index]) for index in affected[:_MAX_EVIDENCE_SLICES]
+            ],
             "slice_count": dim,
             "dominant_slice": dominant,
             "dominant_fraction": _round(dominant_fraction),
