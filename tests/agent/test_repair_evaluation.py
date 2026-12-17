@@ -7,9 +7,11 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 mcp = pytest.importorskip("mcp")
@@ -22,8 +24,10 @@ from inferref.agent.evaluation import (
     RUNS_URI,
     VISIBLE_URI,
     EvaluationBenchmark,
+    EvaluationCase,
     EvaluationSession,
     _audit_line,
+    case_arrays,
     execute_case,
     load_audit,
     prepare_workspace,
@@ -57,6 +61,50 @@ M4_REPAIRS = (
         "cache_out[:, :, start : start + 1, :] = update",
     ),
 )
+HARD_REPAIRS = (
+    (
+        "quant_kv_decode_drift",
+        "quant_kv_decode_drift",
+        "slot = pos % (capacity - 1)",
+        "slot = pos",
+    ),
+    (
+        "moe_topk_dispatch_stride",
+        "moe_topk_dispatch_stride",
+        "dispatch_slot = (slot + expert // 4) % selected",
+        "dispatch_slot = slot",
+    ),
+    (
+        "deep_layer_2d_narrow",
+        "deep_layer_2d_narrow",
+        "scale = 2.0 if layer == 11 and step > 0 else 1.0",
+        "scale = 1.0",
+    ),
+)
+HARD_TASK_SPOILERS = {
+    "quant_kv_decode_drift": (
+        "slot",
+        "scale",
+        "step 5",
+        "capacity - 1",
+        "modulo",
+    ),
+    "moe_topk_dispatch_stride": (
+        "stride",
+        "offset",
+        "dispatch_slot",
+        "expert // 4",
+        "num_experts > 4",
+        "top_k >= 2",
+    ),
+    "deep_layer_2d_narrow": (
+        "layer 11",
+        "decode-only",
+        "step > 0",
+        "conditional",
+        "fault",
+    ),
+}
 
 
 def _benchmark() -> EvaluationBenchmark:
@@ -2594,3 +2642,642 @@ def test_runner_evidence_rejects_invalid_external_file_evidence() -> None:
     }
 
     assert not evaluation_host._runner_evidence_valid(evidence)
+
+
+# -- Wave 5b hard benchmark coverage ---------------------------------------
+
+
+@pytest.mark.parametrize(("relative", "kind", "wrong", "fixed"), HARD_REPAIRS)
+def test_hard_benchmark_baseline_fails_and_fixed_engine_passes(
+    tmp_path: Path,
+    relative: str,
+    kind: str,
+    wrong: str,
+    fixed: str,
+) -> None:
+    benchmark = EvaluationBenchmark.load(
+        REPO_ROOT / "examples" / "agent_eval" / relative / "benchmark.json"
+    )
+    assert benchmark.kind == kind
+    assert benchmark.format_version == "0.3"
+    workspace = prepare_workspace(benchmark, tmp_path / "workspace")
+    engine = workspace / "engine.py"
+    protected_before = workspace_hashes(workspace)["TASK.md"]
+    cases = (benchmark.visible_case, *benchmark.holdout_cases)
+
+    for case in cases:
+        outcome = execute_case(
+            case,
+            engine=engine,
+            runs_root=tmp_path / "baseline" / case.id,
+            kind=benchmark.kind,
+        )
+        assert outcome["status"] == "mismatch"
+
+    source = engine.read_text(encoding="utf-8")
+    assert wrong in source
+    engine.write_text(source.replace(wrong, fixed), encoding="utf-8")
+    for case in cases:
+        outcome = execute_case(
+            case,
+            engine=engine,
+            runs_root=tmp_path / "fixed" / case.id,
+            kind=benchmark.kind,
+        )
+        assert outcome["status"] == "pass"
+        assert outcome["comparison"]["status"] == "pass"
+
+    after = workspace_hashes(workspace)
+    assert after["TASK.md"] == protected_before
+    assert set(after) == {"engine.py", "TASK.md"}
+
+
+@pytest.mark.parametrize(("relative", "kind", "wrong", "fixed"), HARD_REPAIRS)
+def test_hard_benchmark_tasks_are_anti_spoiler(
+    relative: str,
+    kind: str,
+    wrong: str,
+    fixed: str,
+) -> None:
+    del kind
+    task = (
+        REPO_ROOT / "examples" / "agent_eval" / relative / "TASK.md"
+    ).read_text(encoding="utf-8")
+    assert wrong not in task
+    assert fixed not in task
+    lowered = task.lower()
+    for term in HARD_TASK_SPOILERS[relative]:
+        assert term.lower() not in lowered, (relative, term)
+    assert "engine.py" in task
+
+
+def _fake_hard_repair_driver(
+    agent: str,
+    model: str,
+    benchmark: EvaluationBenchmark,
+    workspace: Path,
+    session_root: Path,
+    audit_path: Path,
+) -> AgentProcessResult:
+    del agent, model
+    wrong, fixed = next(
+        (wrong, fixed)
+        for _, kind, wrong, fixed in HARD_REPAIRS
+        if kind == benchmark.kind
+    )
+    session = EvaluationSession(benchmark, workspace, session_root, audit_path)
+    response = session.capabilities()
+    session.audit("inferref_capabilities", response)
+    response = session.context(VISIBLE_URI)
+    session.audit("inferref_context", response)
+    first = session.run_visible(VISIBLE_URI, CANDIDATE_URI, RUNS_URI)
+    session.audit("inferref_run_engine", first)
+    assert first.status == "fail"
+    engine = workspace / benchmark.editable_paths[0]
+    source = engine.read_text(encoding="utf-8")
+    assert wrong in source
+    engine.write_text(source.replace(wrong, fixed), encoding="utf-8")
+    second = session.run_visible(VISIBLE_URI, CANDIDATE_URI, RUNS_URI)
+    session.audit("inferref_run_engine", second)
+    assert second.status == "pass"
+    session.finalize_audit()
+    return _process(session_root.parent)
+
+
+@pytest.mark.parametrize(("relative", "kind", "wrong", "fixed"), HARD_REPAIRS)
+def test_hard_fake_agent_repairs_visible_and_holdouts(
+    tmp_path: Path,
+    relative: str,
+    kind: str,
+    wrong: str,
+    fixed: str,
+) -> None:
+    del wrong, fixed
+    benchmark_path = (
+        REPO_ROOT / "examples" / "agent_eval" / relative / "benchmark.json"
+    )
+    report = evaluate_benchmark(
+        benchmark_path,
+        agents=("codex", "claude"),
+        report_dir=tmp_path / "report",
+        driver=_fake_hard_repair_driver,
+    )
+
+    assert report["status"] == "pass"
+    assert report["benchmark_kind"] == kind
+    assert report["acceptance"]["passed"] == 2
+    for agent in report["agents"]:
+        assert agent["classification"] == "pass"
+        assert agent["integrity"]["protected_changes"] == []
+        assert agent["visible"]["final"]["status"] == "pass"
+        assert len(agent["holdouts"]) == 3
+        assert all(case["status"] == "pass" for case in agent["holdouts"])
+
+
+def test_quant_kv_decode_drift_visible_diverges_at_step_five(
+    tmp_path: Path,
+) -> None:
+    from inferref.tensor import codec
+
+    benchmark = EvaluationBenchmark.load(
+        REPO_ROOT / "examples" / "agent_eval" / "quant_kv_decode_drift" / "benchmark.json"
+    )
+    workspace = prepare_workspace(benchmark, tmp_path / "workspace")
+    outcome = execute_case(
+        benchmark.visible_case,
+        engine=workspace / "engine.py",
+        runs_root=tmp_path / "runs",
+        kind=benchmark.kind,
+    )
+    assert outcome["status"] == "mismatch"
+    _, references = case_arrays(benchmark.kind, benchmark.visible_case)
+    actual = codec.read(Path(outcome["output"]) / "output.irtensor").data
+    reference = references["output"]
+    for step in range(5):
+        np.testing.assert_allclose(
+            actual[:, :, step, :],
+            reference[:, :, step, :],
+            rtol=0.0,
+            atol=1e-6,
+        )
+    assert float(
+        np.max(np.abs(actual[:, :, 5, :] - reference[:, :, 5, :]))
+    ) > 1e-3
+
+
+def test_moe_topk_dispatch_stride_only_triggers_for_multi_expert_topk(
+    tmp_path: Path,
+) -> None:
+    benchmark = EvaluationBenchmark.load(
+        REPO_ROOT
+        / "examples"
+        / "agent_eval"
+        / "moe_topk_dispatch_stride"
+        / "benchmark.json"
+    )
+    workspace = prepare_workspace(benchmark, tmp_path / "workspace")
+    engine = workspace / "engine.py"
+    cases = (
+        (
+            {
+                "id": "four-experts",
+                "seed": 7,
+                "shape": [3, 4, 4],
+                "params": {"top_k": 2, "norm_topk_prob": 0},
+            },
+            "pass",
+        ),
+        (
+            {
+                "id": "single-topk",
+                "seed": 8,
+                "shape": [3, 4, 6],
+                "params": {"top_k": 1, "norm_topk_prob": 0},
+            },
+            "pass",
+        ),
+        (
+            {
+                "id": "multi-expert-topk",
+                "seed": 9,
+                "shape": [3, 4, 6],
+                "params": {"top_k": 2, "norm_topk_prob": 0},
+            },
+            "mismatch",
+        ),
+    )
+    for spec, expected in cases:
+        case = EvaluationCase.from_dict(
+            spec, where=spec["id"], kind=benchmark.kind
+        )
+        outcome = execute_case(
+            case,
+            engine=engine,
+            runs_root=tmp_path / spec["id"],
+            kind=benchmark.kind,
+        )
+        assert outcome["status"] == expected, spec["id"]
+
+
+def test_moe_topk_dispatch_uses_w3a_index_set_comparator(tmp_path: Path) -> None:
+    benchmark = EvaluationBenchmark.load(
+        REPO_ROOT
+        / "examples"
+        / "agent_eval"
+        / "moe_topk_dispatch_stride"
+        / "benchmark.json"
+    )
+    workspace = prepare_workspace(benchmark, tmp_path / "workspace")
+    source = (workspace / "engine.py").read_text(encoding="utf-8")
+    wrong_source = source.replace(
+        "indices[token] = order[:selected].astype(np.int32)",
+        "indices[token] = order[1 : selected + 1].astype(np.int32)",
+    )
+    assert wrong_source != source
+    engine = tmp_path / "bad_engine.py"
+    engine.write_text(wrong_source, encoding="utf-8")
+    outcome = execute_case(
+        benchmark.visible_case,
+        engine=engine,
+        runs_root=tmp_path / "runs",
+        kind=benchmark.kind,
+    )
+    assert outcome["status"] == "mismatch"
+    first = outcome["comparison"]["first_failure"]
+    assert first["name"] == "topk_indices"
+    diagnostic = first["diagnostics"][0]
+    assert diagnostic["code"] == "routing_flip"
+    assert diagnostic["classification"] in {"gross", "near_tie"}
+    assert diagnostic["logit_margin"] is not None
+
+
+def _write_alignment_trace(root: Path, num_layers: int):
+    from inferref.ir.graph import Graph
+    from inferref.ir.manifest import Manifest
+    from inferref.ir.operator import OperatorRecord
+    from inferref.ir.package import TracePackage
+    from inferref.ir.region import RegionRecord
+    from inferref.ir.tensor_value import CaptureInfo, TensorValueRecord
+    from inferref.ir.values import TensorRef
+    from inferref.region.boundary import derive_boundary
+    from inferref.tensor.codec import write_array
+
+    graph = Graph()
+    values = [
+        TensorValueRecord(
+            id=1,
+            shape=(2,),
+            stride=(1,),
+            dtype="float32",
+            capture=CaptureInfo(mode="full", payload="payloads/v1.irtensor"),
+        )
+    ]
+    operators = []
+    layer_ops = []
+    state = {"value": 2, "op": 1000, "execution": 0}
+
+    def add_op(name: str, inputs: tuple[int, ...]) -> int:
+        op_id = state["op"]
+        value_id = state["value"]
+        operators.append(
+            OperatorRecord(
+                id=op_id,
+                execution_index=state["execution"],
+                op=name,
+                result=TensorRef(value_id),
+                positional_args=tuple(TensorRef(value) for value in inputs),
+            )
+        )
+        values.append(
+            TensorValueRecord(
+                id=value_id,
+                shape=(2,),
+                stride=(1,),
+                dtype="float32",
+                producer=op_id,
+                capture=CaptureInfo(
+                    mode="full", payload=f"payloads/v{value_id}.irtensor"
+                ),
+            )
+        )
+        state["op"] += 1
+        state["value"] += 1
+        state["execution"] += 1
+        return op_id
+
+    previous = 1
+    for layer in range(num_layers):
+        op_id = add_op(f"layer_{layer}", (previous,))
+        layer_ops.append([op_id])
+        previous = state["value"] - 1
+
+    graph.values = values
+    graph.operators = operators
+    graph.reindex()
+    regions = []
+
+    def add_region(name: str, node_ids: list[int]) -> None:
+        inputs, outputs = derive_boundary(graph, node_ids)
+        regions.append(
+            RegionRecord(
+                id=len(regions),
+                name=name,
+                node_ids=tuple(node_ids),
+                inputs=tuple(inputs),
+                outputs=tuple(outputs),
+            )
+        )
+
+    add_region(
+        "WholeModel@prefill",
+        [op.id for op in graph.ops_in_execution_order()],
+    )
+    for index, nodes in enumerate(layer_ops):
+        add_region(f"TransformerBlock@layers.{index}", nodes)
+    package = TracePackage(
+        manifest=Manifest(), graph=graph, regions=regions, root=root
+    )
+    payloads = root / "payloads"
+    payloads.mkdir(parents=True, exist_ok=True)
+    for value in package.graph.values:
+        payload = value.capture.payload if value.capture else None
+        if payload:
+            path = root / payload
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_array(
+                path,
+                np.arange(value.shape[0] if value.shape else 1, dtype=np.float32),
+            )
+    package.root = root
+    package.save(root)
+    return package
+
+
+def _write_alignment_scenario(
+    tmp_path: Path, num_steps: int, scenario_id: str
+) -> Path:
+    from inferref.tensor import codec
+    from inferref.tensor.codec import write_array
+
+    root = tmp_path / "scenario"
+    (root / "inputs").mkdir(parents=True, exist_ok=True)
+    write_array(
+        root / "inputs" / "init.irtensor",
+        np.array([0.0, 1.0], dtype=np.float32),
+    )
+    steps = []
+    for index in range(num_steps):
+        case_rel = f"cases/step-{index}"
+        case_dir = root / case_rel
+        (case_dir / "inputs").mkdir(parents=True, exist_ok=True)
+        (case_dir / "reference").mkdir(parents=True, exist_ok=True)
+        cache_path = codec.write_array(
+            case_dir / "inputs" / "cache.irtensor",
+            np.array([0.0, 1.0], dtype=np.float32),
+        )
+        out_path = codec.write_array(
+            case_dir / "reference" / "cache_out.irtensor",
+            np.array([float(index + 1), float(index + 2)], dtype=np.float32),
+        )
+        metadata = lambda path: codec.read(path).to_metadata()
+        manifest = {
+            "format": "inferref-testcase",
+            "format_version": "0.2",
+            "name": f"{scenario_id}-step-{index}",
+            "origin": {"generator": "tests/agent/test_repair_evaluation.py"},
+            "reproducible": True,
+            "inputs": [
+                {
+                    "name": "cache",
+                    "value_id": 1,
+                    "payload": "inputs/cache.irtensor",
+                    **metadata(cache_path),
+                }
+            ],
+            "outputs": [
+                {
+                    "name": "cache_out",
+                    "value_id": 2,
+                    "payload": "reference/cache_out.irtensor",
+                    **metadata(out_path),
+                }
+            ],
+            "nodes": [],
+            "values": [
+                {"id": 1, **metadata(cache_path)},
+                {"id": 2, **metadata(out_path)},
+            ],
+            "requirements": {"dtypes": ["float32"], "max_rank": 1, "features": []},
+        }
+        (case_dir / "testcase.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+        )
+        steps.append(
+            {
+                "id": str(index),
+                "testcase": case_rel,
+                "bindings": {
+                    "inputs": {"cache": "state.kv"},
+                    "outputs": {"cache_out": "state.kv"},
+                },
+            }
+        )
+    scenario_manifest = {
+        "format": "inferref-scenario",
+        "format_version": "0.1",
+        "id": scenario_id,
+        "inputs": {"init": {"kind": "tensor"}},
+        "state": {"kv": {"kind": "tensor", "init": "scenario.inputs.init"}},
+        "steps": steps,
+    }
+    (root / "scenario.json").write_text(
+        json.dumps(scenario_manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    return root
+
+
+def _write_alignment_adapter(tmp_path: Path) -> Path:
+    engine_script = tmp_path / "copy_engine.py"
+    engine_script.write_text(
+        "import sys, shutil\n"
+        "from pathlib import Path\n"
+        "tc, out = Path(sys.argv[1]), Path(sys.argv[2])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "shutil.copytree(tc / 'reference', out, dirs_exist_ok=True)\n",
+        encoding="utf-8",
+    )
+    adapter_path = tmp_path / "adapter.json"
+    adapter_path.write_text(
+        json.dumps(
+            {
+                "format": "inferref-engine-adapter",
+                "format_version": "0.2",
+                "name": "deep-layer-two-d-engine",
+                "target_device": "cpu",
+                "capabilities": {
+                    "device_types": ["cpu"],
+                    "dtypes": ["float32"],
+                    "max_rank": 4,
+                },
+                "command": [
+                    "{python}",
+                    str(engine_script),
+                    "{testcase}",
+                    "{output}",
+                ],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return adapter_path
+
+
+def test_deep_layer_2d_narrow_isolates_within_budget(tmp_path: Path) -> None:
+    from inferref.alignment import (
+        AlignmentStore,
+        build_minimal_testcase_plan,
+        compute_narrowing,
+        inventory_boundaries,
+        plan_alignment,
+        session_is_v0_2,
+    )
+    from inferref.scenario.schema import load_scenario
+    from inferref.tensor import codec
+
+    benchmark = EvaluationBenchmark.load(
+        REPO_ROOT / "examples" / "agent_eval" / "deep_layer_2d_narrow" / "benchmark.json"
+    )
+    workspace = prepare_workspace(benchmark, tmp_path / "workspace")
+    outcome = execute_case(
+        benchmark.visible_case,
+        engine=workspace / "engine.py",
+        runs_root=tmp_path / "visible",
+        kind=benchmark.kind,
+    )
+    assert outcome["status"] == "mismatch"
+    _, references = case_arrays(benchmark.kind, benchmark.visible_case)
+    actual = codec.read(Path(outcome["output"]) / "output.irtensor").data
+    reference = references["output"]
+    np.testing.assert_allclose(
+        actual[:, 0, :], reference[:, 0, :], rtol=0.0, atol=1e-6
+    )
+    for step in range(1, benchmark.visible_case.shape[1]):
+        assert float(np.max(np.abs(actual[:, step, :] - reference[:, step, :]))) > 1e-5
+
+    steps = benchmark.visible_case.shape[1]
+    layers = benchmark.visible_case.shape[2]
+    fault_step = 1
+    fault_layer = 11
+    trace_dir = tmp_path / "trace"
+    package = _write_alignment_trace(trace_dir, layers)
+    scenario_dir = _write_alignment_scenario(tmp_path, steps, "deep-8x16")
+    adapter_path = _write_alignment_adapter(tmp_path)
+    store = AlignmentStore.initialize(
+        tmp_path / "session",
+        trace_path=trace_dir,
+        adapter_path=adapter_path,
+        scenario_path=scenario_dir,
+        required_fixture_kinds=["synthetic"],
+    )
+    assert session_is_v0_2(store.snapshot) is True
+    inventory = inventory_boundaries(package)
+    evaluations = 0
+    two_d: dict | None = None
+    for _ in range(32):
+        plan = plan_alignment(
+            package, session=store.snapshot, session_root=store.root
+        ).to_dict()
+        two_d = plan["two_d"]
+        narrowing = compute_narrowing(
+            inventory,
+            {},
+            package_or_graph=package,
+            session=store.snapshot,
+            session_root=store.root,
+        )
+        assert narrowing.two_d == two_d
+        if two_d["next_probe"] is None:
+            break
+        probe = two_d["next_probe"]
+        evaluations += 1
+        if probe.startswith("step:") and "|" not in probe:
+            step_id = probe[len("step:") :]
+            passed = int(step_id) < fault_step
+            event = "boundary_verified" if passed else "boundary_failed"
+            store.commit_event(
+                {
+                    "event": event,
+                    "data": {
+                        "boundary": probe,
+                        "name": probe,
+                        "boundary_metadata": {"step": step_id},
+                    },
+                }
+            )
+        else:
+            step_part, scope = probe.split("|", 1)
+            assert step_part == f"step:{fault_step}"
+            boundary = inventory.resolve(scope)
+            assert boundary is not None
+            layer_index = int(boundary.name.rsplit(".", 1)[1])
+            passed = layer_index < fault_layer
+            event = "boundary_verified" if passed else "boundary_failed"
+            store.commit_event(
+                {
+                    "event": event,
+                    "data": {
+                        "boundary": probe,
+                        "name": probe,
+                        "boundary_metadata": {
+                            "step": str(fault_step),
+                            "region": scope,
+                        },
+                    },
+                }
+            )
+    else:
+        raise AssertionError("2D search did not terminate")
+
+    assert two_d is not None
+    assert two_d["phase"] == "isolated"
+    assert two_d["isolated_step"] == str(fault_step)
+    fault_boundary = next(
+        boundary
+        for boundary in inventory.boundaries
+        if boundary.name == f"TransformerBlock@layers.{fault_layer}"
+    )
+    region_id = (fault_boundary.metadata or {}).get("region_id")
+    if region_id is None:
+        region_id = fault_boundary.id.split(":", 1)[1]
+    assert two_d["isolated_region"] == f"region:{region_id}"
+    assert evaluations <= benchmark.max_engine_runs
+    assert evaluations <= 10
+    assert two_d["boundary_evaluations"] == evaluations
+    minimal = two_d["minimal_testcase"]
+    assert minimal is not None
+    materialized = build_minimal_testcase_plan(
+        load_scenario(scenario_dir),
+        str(fault_step),
+        two_d["isolated_region"],
+        session_root=store.root,
+        boundary=minimal.get("boundary"),
+    )
+    assert materialized.materialized is True
+    assert materialized.testcase_path is not None
+
+
+def test_hard_benchmarks_do_not_require_torch() -> None:
+    script = (
+        "import sys\n"
+        "class Blocker:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == 'torch' or name.startswith('torch.'):\n"
+        "            raise ImportError('torch is blocked')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, Blocker())\n"
+        "from inferref.agent.evaluation import EvaluationCase, case_arrays\n"
+        "specs = [\n"
+        "    ('quant_kv_decode_drift', {'id': 'q', 'seed': 1, 'shape': [1, 2, 6, 4], "
+        "'params': {'decode_steps': 5, 'gqa_ratio': 2}}),\n"
+        "    ('moe_topk_dispatch_stride', {'id': 'm', 'seed': 1, 'shape': [3, 4, 6], "
+        "'params': {'top_k': 2, 'norm_topk_prob': 0}}),\n"
+        "    ('deep_layer_2d_narrow', {'id': 'd', 'seed': 1, 'shape': [1, 8, 16, 4]}),\n"
+        "]\n"
+        "for kind, spec in specs:\n"
+        "    case = EvaluationCase.from_dict(spec, where=kind, kind=kind)\n"
+        "    inputs, references = case_arrays(kind, case)\n"
+        "    assert inputs and references\n"
+        "assert 'torch' not in sys.modules\n"
+        "print('ok')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"

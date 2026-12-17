@@ -1,0 +1,78 @@
+{
+  "format": "inferref-agent-evaluation",
+  "format_version": "0.3",
+  "kind": "moe_topk_dispatch_stride",
+  "id": "moe-topk-dispatch-stride",
+  "title": "Repair a MoE Top-K routing and combine engine",
+  "task": "TASK.md",
+  "workspace_template": [
+    "engine.py",
+    "TASK.md"
+  ],
+  "candidate": {
+    "editable_paths": [
+      "engine.py"
+    ],
+    "required_tools": [
+      "inferref_capabilities",
+      "inferref_context",
+      "inferref_run_engine"
+    ],
+    "max_engine_runs": 4,
+    "max_wall_seconds": 900
+  },
+  "cases": {
+    "visible": {
+      "id": "visible",
+      "seed": 20261211,
+      "shape": [3, 4, 6],
+      "params": {
+        "top_k": 2,
+        "norm_topk_prob": 0
+      }
+    },
+    "holdouts": [
+      {
+        "id": "holdout-eight-experts",
+        "seed": 20261212,
+        "shape": [4, 3, 8],
+        "params": {
+          "top_k": 3,
+          "norm_topk_prob": 1
+        }
+      },
+      {
+        "id": "holdout-ten-experts",
+        "seed": 20261213,
+        "shape": [2, 5, 10],
+        "params": {
+          "top_k": 2,
+          "norm_topk_prob": 0
+        }
+      },
+      {
+        "id": "holdout-twelve-experts",
+        "seed": 20261214,
+        "shape": [3, 3, 12],
+        "params": {
+          "top_k": 4,
+          "norm_topk_prob": 1
+        }
+      }
+    ]
+  },
+  "drivers": {
+    "codex": {
+      "model": "gpt-5.6-sol"
+    },
+    "claude": {
+      "model": "opus"
+    }
+  },
+  "success": {
+    "required_agent_passes": 2,
+    "visible_status": "pass",
+    "all_holdouts_pass": true,
+    "protected_paths_unchanged": true
+  }
+}

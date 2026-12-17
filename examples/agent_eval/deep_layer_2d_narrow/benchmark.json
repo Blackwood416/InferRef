@@ -1,0 +1,62 @@
+{
+  "format": "inferref-agent-evaluation",
+  "format_version": "0.3",
+  "kind": "deep_layer_2d_narrow",
+  "id": "deep-layer-2d-narrow",
+  "title": "Repair a multi-step multi-layer synthetic stack",
+  "task": "TASK.md",
+  "workspace_template": [
+    "engine.py",
+    "TASK.md"
+  ],
+  "candidate": {
+    "editable_paths": [
+      "engine.py"
+    ],
+    "required_tools": [
+      "inferref_capabilities",
+      "inferref_context",
+      "inferref_run_engine"
+    ],
+    "max_engine_runs": 10,
+    "max_wall_seconds": 900
+  },
+  "cases": {
+    "visible": {
+      "id": "visible",
+      "seed": 20261221,
+      "shape": [1, 8, 16, 4]
+    },
+    "holdouts": [
+      {
+        "id": "holdout-small-stack",
+        "seed": 20261222,
+        "shape": [1, 5, 12, 3]
+      },
+      {
+        "id": "holdout-batched-stack",
+        "seed": 20261223,
+        "shape": [2, 6, 14, 4]
+      },
+      {
+        "id": "holdout-deep-stack",
+        "seed": 20261224,
+        "shape": [1, 10, 20, 2]
+      }
+    ]
+  },
+  "drivers": {
+    "codex": {
+      "model": "gpt-5.6-sol"
+    },
+    "claude": {
+      "model": "opus"
+    }
+  },
+  "success": {
+    "required_agent_passes": 2,
+    "visible_status": "pass",
+    "all_holdouts_pass": true,
+    "protected_paths_unchanged": true
+  }
+}

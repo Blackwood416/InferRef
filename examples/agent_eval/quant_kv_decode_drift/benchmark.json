@@ -1,0 +1,78 @@
+{
+  "format": "inferref-agent-evaluation",
+  "format_version": "0.3",
+  "kind": "quant_kv_decode_drift",
+  "id": "quant-kv-decode-drift",
+  "title": "Repair a multi-step INT8 KV-cache decode engine",
+  "task": "TASK.md",
+  "workspace_template": [
+    "engine.py",
+    "TASK.md"
+  ],
+  "candidate": {
+    "editable_paths": [
+      "engine.py"
+    ],
+    "required_tools": [
+      "inferref_capabilities",
+      "inferref_context",
+      "inferref_run_engine"
+    ],
+    "max_engine_runs": 4,
+    "max_wall_seconds": 900
+  },
+  "cases": {
+    "visible": {
+      "id": "visible",
+      "seed": 20261201,
+      "shape": [1, 2, 6, 4],
+      "params": {
+        "decode_steps": 5,
+        "gqa_ratio": 2
+      }
+    },
+    "holdouts": [
+      {
+        "id": "holdout-short-cache",
+        "seed": 20261202,
+        "shape": [2, 2, 5, 3],
+        "params": {
+          "decode_steps": 4,
+          "gqa_ratio": 4
+        }
+      },
+      {
+        "id": "holdout-wide-head",
+        "seed": 20261203,
+        "shape": [1, 3, 8, 4],
+        "params": {
+          "decode_steps": 7,
+          "gqa_ratio": 2
+        }
+      },
+      {
+        "id": "holdout-mqa",
+        "seed": 20261204,
+        "shape": [1, 1, 7, 2],
+        "params": {
+          "decode_steps": 6,
+          "gqa_ratio": 4
+        }
+      }
+    ]
+  },
+  "drivers": {
+    "codex": {
+      "model": "gpt-5.6-sol"
+    },
+    "claude": {
+      "model": "opus"
+    }
+  },
+  "success": {
+    "required_agent_passes": 2,
+    "visible_status": "pass",
+    "all_holdouts_pass": true,
+    "protected_paths_unchanged": true
+  }
+}

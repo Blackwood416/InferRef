@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import math
 import os
 import shutil
 import stat
@@ -63,7 +64,14 @@ REQUIRED_TOOLS = (
     "inferref_run_engine",
 )
 BENCHMARK_KINDS = frozenset(
-    {"rope", "nf4_block_scale_offset", "kv_cache_index_stride"}
+    {
+        "rope",
+        "nf4_block_scale_offset",
+        "kv_cache_index_stride",
+        "quant_kv_decode_drift",
+        "moe_topk_dispatch_stride",
+        "deep_layer_2d_narrow",
+    }
 )
 DEFAULT_BENCHMARK_KIND = "rope"
 
@@ -640,6 +648,158 @@ def kv_cache_index_stride_arrays(
     return inputs, {"cache_out": cache_out}
 
 
+def _quant_kv_decode_reference(
+    scales: np.ndarray,
+    new_k: np.ndarray,
+    new_v: np.ndarray,
+    query: np.ndarray,
+) -> np.ndarray:
+    """Reference INT8 KV-cache append plus GQA attention over all steps."""
+
+    batch, kv_heads, capacity = scales.shape
+    head_dim = new_k.shape[-1]
+    steps = new_k.shape[2]
+    query_heads = query.shape[1]
+    ratio = query_heads // kv_heads
+    cache_k = np.zeros((batch, kv_heads, capacity, head_dim), dtype=np.float32)
+    cache_v = np.zeros((batch, kv_heads, capacity, head_dim), dtype=np.float32)
+    output = np.empty((batch, query_heads, steps, head_dim), dtype=np.float32)
+    scale_value = np.float32(1.0 / math.sqrt(head_dim))
+    for step in range(steps):
+        slot_scale = scales[:, :, step][:, :, None]
+        k_codes = np.clip(
+            np.rint(new_k[:, :, step, :] / slot_scale), -127.0, 127.0
+        ).astype(np.int8)
+        v_codes = np.clip(
+            np.rint(new_v[:, :, step, :] / slot_scale), -127.0, 127.0
+        ).astype(np.int8)
+        cache_k[:, :, step, :] = k_codes.astype(np.float32) * slot_scale
+        cache_v[:, :, step, :] = v_codes.astype(np.float32) * slot_scale
+        expanded_k = np.repeat(cache_k[:, :, : step + 1, :], ratio, axis=1)
+        expanded_v = np.repeat(cache_v[:, :, : step + 1, :], ratio, axis=1)
+        query_step = query[:, :, step : step + 1, :]
+        scores = (
+            np.matmul(query_step, np.swapaxes(expanded_k, -1, -2)) * scale_value
+        ).astype(np.float32)
+        row_max = np.max(scores, axis=-1, keepdims=True)
+        shifted = (scores - row_max).astype(np.float32)
+        exp_values = np.exp(shifted).astype(np.float32)
+        denominator = np.sum(exp_values, axis=-1, keepdims=True, dtype=np.float32)
+        weights = (exp_values / denominator).astype(np.float32)
+        attended = np.matmul(weights, expanded_v).astype(np.float32)
+        output[:, :, step, :] = attended[:, :, 0, :]
+    return output
+
+
+def quant_kv_decode_drift_arrays(
+    case: EvaluationCase,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Build a multi-step INT8 KV-cache append and GQA decode case."""
+
+    rng = np.random.default_rng(case.seed)
+    batch, kv_heads, capacity, head_dim = case.shape
+    decode_steps = case.params["decode_steps"]
+    gqa_ratio = case.params["gqa_ratio"]
+    steps = 1 + decode_steps
+    query_heads = kv_heads * gqa_ratio
+    scales = rng.uniform(
+        0.02, 0.08, size=(batch, kv_heads, capacity)
+    ).astype(np.float32)
+    new_k = rng.normal(size=(batch, kv_heads, steps, head_dim)).astype(np.float32)
+    new_v = rng.normal(size=(batch, kv_heads, steps, head_dim)).astype(np.float32)
+    query = rng.normal(size=(batch, query_heads, steps, head_dim)).astype(
+        np.float32
+    )
+    output = _quant_kv_decode_reference(scales, new_k, new_v, query)
+    inputs = {
+        "scales": scales,
+        "new_k": new_k,
+        "new_v": new_v,
+        "query": query,
+    }
+    return inputs, {"output": output}
+
+
+def moe_topk_dispatch_stride_arrays(
+    case: EvaluationCase,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Build MoE Top-K routing and combine inputs with W3a reference semantics."""
+
+    from inferref.comparators.moe import moe_topk_route_combine_reference
+
+    rng = np.random.default_rng(case.seed)
+    tokens, hidden, num_experts = case.shape
+    top_k = case.params["top_k"]
+    norm_topk_prob = bool(case.params["norm_topk_prob"])
+    hidden_states = rng.normal(size=(tokens, hidden)).astype(np.float32)
+    router_logits = rng.normal(size=(tokens, num_experts)).astype(np.float32)
+    if num_experts > 4:
+        router_logits[:, 4] += np.float32(3.0)
+        if num_experts > 5:
+            router_logits[:, 5] += np.float32(2.0)
+        for token in range(tokens):
+            high = 4 + (token % (num_experts - 4))
+            router_logits[token, high] += np.float32(0.75)
+    expert_outputs = rng.normal(size=(tokens, top_k, hidden)).astype(np.float32)
+    top_k_array = np.asarray([top_k], dtype=np.int32)
+    norm_array = np.asarray([norm_topk_prob], dtype=np.bool_)
+    reference = moe_topk_route_combine_reference(
+        hidden_states,
+        router_logits,
+        top_k_array,
+        norm_array,
+        expert_outputs,
+    )
+    inputs = {
+        "hidden_states": hidden_states,
+        "router_logits": router_logits,
+        "top_k": top_k_array,
+        "norm_topk_prob": norm_array,
+        "expert_outputs": expert_outputs,
+    }
+    references = {
+        "topk_indices": np.asarray(reference["topk_indices"], dtype=np.int32),
+        "output": np.asarray(reference["output"], dtype=np.float32),
+        "topk_weights": np.asarray(reference["topk_weights"], dtype=np.float32),
+    }
+    return inputs, references
+
+
+def _deep_layer_reference(
+    x: np.ndarray,
+    weights: np.ndarray,
+    bias: np.ndarray,
+) -> np.ndarray:
+    """Reference multi-step, multi-layer tanh stack."""
+
+    batch, steps, hidden = x.shape
+    layers = weights.shape[0]
+    output = np.empty((batch, steps, hidden), dtype=np.float32)
+    for step in range(steps):
+        state = x[:, step, :].astype(np.float32)
+        for layer in range(layers):
+            state = (
+                state + np.tanh(state @ weights[layer] + bias[layer])
+            ).astype(np.float32)
+        output[:, step, :] = state
+    return output
+
+
+def deep_layer_2d_narrow_arrays(
+    case: EvaluationCase,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Build an 8-step x 16-layer style synthetic stack case."""
+
+    rng = np.random.default_rng(case.seed)
+    batch, steps, layers, hidden = case.shape
+    x = rng.normal(0.0, 0.5, size=(batch, steps, hidden)).astype(np.float32)
+    weights = rng.normal(0.0, 0.25, size=(layers, hidden, hidden)).astype(np.float32)
+    bias = rng.normal(0.0, 0.1, size=(layers, hidden)).astype(np.float32)
+    output = _deep_layer_reference(x, weights, bias)
+    inputs = {"x": x, "weights": weights, "bias": bias}
+    return inputs, {"output": output}
+
+
 def case_arrays(
     kind: str, case: EvaluationCase
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
@@ -651,6 +811,12 @@ def case_arrays(
         return nf4_block_scale_offset_arrays(case)
     if kind == "kv_cache_index_stride":
         return kv_cache_index_stride_arrays(case)
+    if kind == "quant_kv_decode_drift":
+        return quant_kv_decode_drift_arrays(case)
+    if kind == "moe_topk_dispatch_stride":
+        return moe_topk_dispatch_stride_arrays(case)
+    if kind == "deep_layer_2d_narrow":
+        return deep_layer_2d_narrow_arrays(case)
     raise ValueError(f"unsupported benchmark kind {kind!r}")
 
 
@@ -675,6 +841,24 @@ def case_provenance(kind: str) -> dict[str, str]:
             "module_path": "layers.0.self_attn",
             "source": "kv_cache.py:63 in update_kv_cache",
             "region": "KVCacheUpdate@agent-eval",
+        },
+        "quant_kv_decode_drift": {
+            "operator": "aten.mul.Tensor",
+            "module_path": "layers.0.self_attn.kv_cache",
+            "source": "kv_cache.py:118 in decode_attention",
+            "region": "QuantKVCacheDecode@agent-eval",
+        },
+        "moe_topk_dispatch_stride": {
+            "operator": "aten.index_select.default",
+            "module_path": "layers.0.mlp.experts",
+            "source": "moe.py:74 in route_combine",
+            "region": "MoETopKDispatch@agent-eval",
+        },
+        "deep_layer_2d_narrow": {
+            "operator": "aten.tanh.default",
+            "module_path": "stack.layers",
+            "source": "stack.py:37 in run_stack",
+            "region": "DeepStack@agent-eval",
         },
     }
     try:
@@ -809,7 +993,11 @@ def execute_case(
             else None
         )
         report = _compare_memory_references(
-            output_root, references, kind=kind, group_size=group_size
+            output_root,
+            references,
+            kind=kind,
+            group_size=group_size,
+            inputs=inputs,
         )
         result["comparison"] = report.to_dict()
         result["status"] = "pass" if report.status == "pass" else "mismatch"
@@ -1188,6 +1376,7 @@ def _compare_memory_references(
     *,
     kind: str = DEFAULT_BENCHMARK_KIND,
     group_size: int | None = None,
+    inputs: Mapping[str, np.ndarray] | None = None,
 ) -> ComparisonReport:
     provenance = case_provenance(kind)
     report = ComparisonReport(reference="host-memory", actual=str(output_root))
@@ -1210,6 +1399,7 @@ def _compare_memory_references(
         except (OSError, json.JSONDecodeError):
             pass
     policy = TolerancePolicy()
+    reference_root = output_root.parent / "reference-comparison"
     for name, reference in references.items():
         relative = output_map.get(name, f"{name}.irtensor")
         try:
@@ -1227,11 +1417,25 @@ def _compare_memory_references(
                     status=STATUS_MISSING,
                     message=f"engine output is missing {name!r}",
                 )
+            elif kind == "moe_topk_dispatch_stride" and name == "topk_indices":
+                try:
+                    comparison = _compare_topk_indices(
+                        name,
+                        reference,
+                        actual_path,
+                        reference_root,
+                        inputs=inputs,
+                    )
+                except (OSError, ValueError) as exc:
+                    comparison = TensorComparison(
+                        name=name, status=STATUS_ERROR, message=str(exc)
+                    )
             else:
                 try:
                     actual = codec.read(actual_path)
+                    expected_dtype = inferref_dtype_for_numpy(reference.dtype)
                     expected = TensorView(
-                        dtype="float32",
+                        dtype=expected_dtype,
                         shape=tuple(reference.shape),
                         stride=tuple(codec.contiguous_stride(reference.shape)),
                         storage_offset=0,
@@ -1258,6 +1462,42 @@ def _compare_memory_references(
             report.stopped_early = True
             break
     return report
+
+
+def _compare_topk_indices(
+    name: str,
+    reference: np.ndarray,
+    actual_path: Path,
+    reference_root: Path,
+    *,
+    inputs: Mapping[str, np.ndarray] | None,
+) -> TensorComparison:
+    """Compare Top-K indices through the W3a ``topk/index-set/v1`` comparator."""
+
+    from inferref.comparators.moe import TopKIndexSetComparator
+    from inferref.comparators.protocol import Artifact
+
+    reference_root.mkdir(parents=True, exist_ok=True)
+    reference_path = reference_root / f"{name}.irtensor"
+    codec.write_array(reference_path, np.ascontiguousarray(reference))
+    reference_set: dict[str, Artifact] = {
+        name: Artifact(name, reference_path),
+    }
+    if inputs is not None and "router_logits" in inputs:
+        logits_path = reference_root / "router_logits.irtensor"
+        codec.write_array(logits_path, np.ascontiguousarray(inputs["router_logits"]))
+        reference_set["router_logits"] = Artifact("router_logits", logits_path)
+    actual_set: dict[str, Artifact] = {name: Artifact(name, actual_path)}
+    result = TopKIndexSetComparator().compare(reference_set, actual_set, config={})
+    message = ""
+    if result.first_failure is not None:
+        message = str(result.first_failure.get("message", ""))
+    return TensorComparison(
+        name=name,
+        status=result.status,
+        message=message,
+        diagnostics=list(result.diagnostics),
+    )
 
 
 def _rotate_half(value: np.ndarray) -> np.ndarray:
@@ -1327,6 +1567,63 @@ def _validate_case(
         index = params["index"]
         if index < 0 or index >= shape[2]:
             raise AgentProtocolError(f"{where}.params.index must be inside the cache")
+        return
+    if kind == "quant_kv_decode_drift":
+        if len(shape) != 4:
+            raise AgentProtocolError(
+                f"{where}.shape must be [batch, kv_heads, capacity, head_dim]"
+            )
+        if set(params) != {"decode_steps", "gqa_ratio"}:
+            raise AgentProtocolError(
+                f"{where}.params must contain exactly decode_steps and gqa_ratio"
+            )
+        decode_steps = params["decode_steps"]
+        gqa_ratio = params["gqa_ratio"]
+        capacity = shape[2]
+        if decode_steps < 1 or gqa_ratio < 1:
+            raise AgentProtocolError(
+                f"{where}.params.decode_steps and gqa_ratio must be positive"
+            )
+        if capacity < 2 or 1 + decode_steps > capacity:
+            raise AgentProtocolError(
+                f"{where}.shape requires capacity >= 2 and prefill plus "
+                "decode steps to fit in the cache"
+            )
+        return
+    if kind == "moe_topk_dispatch_stride":
+        if len(shape) != 3:
+            raise AgentProtocolError(
+                f"{where}.shape must be [tokens, hidden, num_experts]"
+            )
+        if set(params) != {"top_k", "norm_topk_prob"}:
+            raise AgentProtocolError(
+                f"{where}.params must contain exactly top_k and norm_topk_prob"
+            )
+        top_k = params["top_k"]
+        norm = params["norm_topk_prob"]
+        num_experts = shape[2]
+        if top_k < 1 or top_k > num_experts:
+            raise AgentProtocolError(
+                f"{where}.params.top_k must be in [1, num_experts]"
+            )
+        if norm not in (0, 1):
+            raise AgentProtocolError(
+                f"{where}.params.norm_topk_prob must be 0 or 1"
+            )
+        return
+    if kind == "deep_layer_2d_narrow":
+        if len(shape) != 4:
+            raise AgentProtocolError(
+                f"{where}.shape must be [batch, steps, layers, hidden]"
+            )
+        if params:
+            raise AgentProtocolError(
+                f"{where}.params are not supported for deep_layer_2d_narrow"
+            )
+        if shape[1] < 2 or shape[2] < 12:
+            raise AgentProtocolError(
+                f"{where}.shape requires at least two steps and twelve layers"
+            )
         return
     raise AgentProtocolError(f"unsupported benchmark kind {kind!r}")
 
