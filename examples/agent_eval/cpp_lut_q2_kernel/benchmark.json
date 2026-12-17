@@ -1,0 +1,79 @@
+{
+  "format": "inferref-agent-evaluation",
+  "format_version": "0.3",
+  "kind": "nf4_block_scale_offset",
+  "id": "cpp-lut-q2-kernel",
+  "title": "Repair a native C++ LUT-Q2 dequantization kernel",
+  "task": "TASK.md",
+  "workspace_template": [
+    "engine.cpp",
+    "TASK.md",
+    "adapter.json",
+    "prepare.py"
+  ],
+  "driver": "adapter-v0.3",
+  "evaluation_host": "not_applicable",
+  "driver_note": "Driven by adapter.json v0.3 plus prepare.py and alignment/verify_patch; not by inferref agent evaluate.",
+  "candidate": {
+    "editable_paths": [
+      "engine.cpp"
+    ],
+    "required_tools": [
+      "inferref_capabilities",
+      "inferref_context",
+      "inferref_run_engine"
+    ],
+    "max_engine_runs": 4,
+    "max_wall_seconds": 900
+  },
+  "cases": {
+    "visible": {
+      "id": "visible",
+      "seed": 20261217,
+      "shape": [3, 80],
+      "params": {
+        "group_size": 64
+      }
+    },
+    "holdouts": [
+      {
+        "id": "holdout-two-rows",
+        "seed": 20261218,
+        "shape": [2, 80],
+        "params": {
+          "group_size": 64
+        }
+      },
+      {
+        "id": "holdout-wide-tail",
+        "seed": 20261219,
+        "shape": [4, 144],
+        "params": {
+          "group_size": 64
+        }
+      },
+      {
+        "id": "holdout-half-tail",
+        "seed": 20261220,
+        "shape": [3, 96],
+        "params": {
+          "group_size": 64
+        }
+      }
+    ]
+  },
+  "drivers": {
+    "codex": {
+      "model": "gpt-5.6-sol"
+    },
+    "claude": {
+      "model": "opus"
+    }
+  },
+  "success": {
+    "required_agent_passes": 2,
+    "visible_status": "pass",
+    "all_holdouts_pass": true,
+    "protected_paths_unchanged": true
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "format": "inferref-engine-adapter",
+  "format_version": "0.3",
+  "name": "cpp-lut-q2-kernel",
+  "target_device": "cpu",
+  "capabilities": {
+    "device_types": ["cpu"],
+    "dtypes": ["float32", "uint2"],
+    "max_rank": 2,
+    "features": [
+      "quantization/lut-q2/v1",
+      "quantization/lut-q2/v1/per_block"
+    ]
+  },
+  "command": [
+    "{adapter_dir}/build/lut_q2_engine",
+    "--testcase",
+    "{testcase}",
+    "--output",
+    "{output}"
+  ],
+  "binary_paths": ["build/lut_q2_engine"],
+  "build": {
+    "argv": [
+      "{python}",
+      "{adapter_dir}/prepare.py",
+      "--build",
+      "--source",
+      "{adapter_dir}/engine.cpp",
+      "--output",
+      "{adapter_dir}/build/lut_q2_engine"
+    ],
+    "cwd": ".",
+    "timeout_s": 120
+  },
+  "timeout_seconds": 30,
+  "max_output_chars": 65536
+}
