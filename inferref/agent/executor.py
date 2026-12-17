@@ -19,8 +19,10 @@ from inferref.agent.process_policy import (
     StreamCapture,
     assign_windows_kill_job,
     close_windows_job,
+    resume_windows_process,
     terminate_process_tree,
     wait_with_limits,
+    windows_process_creationflags,
 )
 from inferref.agent.protocol import AgentProtocolError, EngineAdapter
 from inferref.agent.run_record import write_run_record
@@ -66,7 +68,7 @@ def _run_command(
     windows_job: int | None = None
     try:
         options: dict[str, Any] = (
-            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+            {"creationflags": windows_process_creationflags()}
             if os.name == "nt"
             else {"start_new_session": True}
         )
@@ -81,6 +83,7 @@ def _run_command(
         )
         if os.name == "nt":
             windows_job = assign_windows_kill_job(process)
+            resume_windows_process(process)
         stdout.start(process.stdout)
         stderr.start(process.stderr)
         process_status, artifact = wait_with_limits(

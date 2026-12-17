@@ -29,9 +29,11 @@ from inferref.agent.ablation.arms import (
 from inferref.agent.adapter import (
     _assign_windows_kill_job,
     _close_windows_job,
+    _resume_windows_process,
     _StreamCapture,
     _terminate_process_tree,
     _wait_with_limits,
+    _windows_process_creationflags,
 )
 from inferref.agent.protocol import AgentProtocolError, AgentResponse
 from inferref.compare.compare import (
@@ -909,7 +911,7 @@ def execute_case(
     try:
         options: dict[str, Any] = {}
         if os.name == "nt":
-            options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            options["creationflags"] = _windows_process_creationflags()
         else:
             options["start_new_session"] = True
         process = subprocess.Popen(
@@ -922,6 +924,7 @@ def execute_case(
         )
         if os.name == "nt":
             windows_job = _assign_windows_kill_job(process)
+            _resume_windows_process(process)
         stdout_capture.start(process.stdout)
         stderr_capture.start(process.stderr)
         process_status, scan = _wait_with_limits(

@@ -47,7 +47,9 @@ from inferref.agent.ablation.statistics import aggregate_trials
 from inferref.agent.adapter import (
     _assign_windows_kill_job,
     _close_windows_job,
+    _resume_windows_process,
     _terminate_process_tree,
+    _windows_process_creationflags,
 )
 from inferref.agent.evaluation import (
     ATTESTATION_FORMAT,
@@ -2083,7 +2085,7 @@ def _run_process(
             child_env.pop(name, None)
         options: dict[str, Any] = {}
         if os.name == "nt":
-            options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            options["creationflags"] = _windows_process_creationflags()
         else:
             options["start_new_session"] = True
         with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
@@ -2099,6 +2101,7 @@ def _run_process(
             )
             if os.name == "nt":
                 windows_job = _assign_windows_kill_job(process)
+                _resume_windows_process(process)
             try:
                 exit_code = process.wait(timeout=timeout_seconds)
             except subprocess.TimeoutExpired:

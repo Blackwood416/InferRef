@@ -75,6 +75,17 @@ quantization and the matching C++ reader ABI.
   coverage; it is driven through adapter v0.3/alignment rather than
   `inferref agent evaluate`.
 
+### Fixed
+
+- Windows engine, build, evaluation, and Agent child processes are created
+  suspended, attached to the kill-on-close job object, and only then resumed,
+  closing the race where a fast child could spawn an untracked descendant
+  before job assignment.
+- Qwen3.5 hybrid-cache regression coverage accepts newer `transformers`
+  releases that mutate an additional conv-state storage or record more than one
+  storage mutation per state-cache update, while still enforcing truthful
+  version transitions.
+
 ## 0.12.2 — 2026-11-13
 
 Patch release that refreshes the PyPI project page and install metadata. There

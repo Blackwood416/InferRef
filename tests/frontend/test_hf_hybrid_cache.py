@@ -8,6 +8,7 @@ weights in normal CI.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -149,9 +150,11 @@ def test_qwen35_state_cache_versions_are_truthful(
             (mutation.version_before, mutation.version_after)
         )
 
-    # Both state storages are traced, each starting at version 0, and every
-    # transition is a consecutive version advance.
-    assert len(transitions) == 2
+    # Both state kinds (conv and recurrent) are traced, each starting at
+    # version 0 with consecutive version advances. Newer Transformers releases
+    # can allocate an additional conv-state storage, so do not pin the exact
+    # number of storages beyond requiring at least the conv and recurrent ones.
+    assert len(transitions) >= 2
     for versions in transitions.values():
         assert versions[0][0] == 0
         for current, following in zip(versions, versions[1:]):
@@ -181,7 +184,14 @@ def test_qwen35_hybrid_cache_semantics_cover_both_cache_kinds(
         f"model.layers.0.linear_attn#{index}" for index in range(4)
     }
     assert all("2 tensor concatenation(s)" in item.evidence for item in kv_updates)
-    assert all("1 storage mutation(s)" in item.evidence for item in state_updates)
+    for item in state_updates:
+        match = re.search(r"(\d+) storage mutation\(s\)", item.evidence)
+        assert match is not None, item.evidence
+        assert int(match.group(1)) >= 1
+    assert sum(
+        int(re.search(r"(\d+) storage mutation\(s\)", item.evidence).group(1))
+        for item in state_updates
+    ) >= 3
 
     result = apply_detections(package, detections)
     assert len(result.regions) == 6

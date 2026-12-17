@@ -142,6 +142,31 @@ def assign_windows_kill_job(process: subprocess.Popen[bytes]) -> int:
     return int(handle)
 
 
+_CREATE_SUSPENDED = 0x00000004
+
+
+def windows_process_creationflags() -> int:
+    """Return Windows creation flags that keep the child suspended for job assignment."""
+
+    return subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED
+
+
+def resume_windows_process(process: subprocess.Popen[Any]) -> None:
+    """Resume a Windows process created with ``CREATE_SUSPENDED``."""
+
+    import ctypes
+    from ctypes import wintypes
+
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+    ntdll.NtResumeProcess.restype = ctypes.c_long
+    status = ntdll.NtResumeProcess(wintypes.HANDLE(process._handle))
+    if status != 0:
+        raise OSError(
+            f"NtResumeProcess failed with NTSTATUS 0x{status & 0xffffffff:08x}"
+        )
+
+
 def close_windows_job(handle: int) -> None:
     import ctypes
     from ctypes import wintypes

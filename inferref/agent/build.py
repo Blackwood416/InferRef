@@ -18,7 +18,9 @@ from typing import Any
 from inferref.agent.process_policy import (
     assign_windows_kill_job,
     close_windows_job,
+    resume_windows_process,
     terminate_process_tree,
+    windows_process_creationflags,
 )
 from inferref.agent.protocol import EngineAdapter
 
@@ -225,7 +227,7 @@ def run_adapter_build(
     stderr_result: list[tuple[str, bool]] = []
     try:
         options: dict[str, Any] = (
-            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+            {"creationflags": windows_process_creationflags()}
             if os.name == "nt"
             else {"start_new_session": True}
         )
@@ -243,6 +245,7 @@ def run_adapter_build(
         )
         if os.name == "nt":
             windows_job = assign_windows_kill_job(process)
+            resume_windows_process(process)
         stdout_thread = threading.Thread(
             target=_consume_bounded,
             args=(process.stdout, limit, stdout_result),
