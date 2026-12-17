@@ -76,7 +76,7 @@ Deliverables:
 3. Later wave freezes before their owning package starts:
    - [InferRef_0.13_Alignment_2D_Adapter_v0.3.md](InferRef_0.13_Alignment_2D_Adapter_v0.3.md)
    - [InferRef_0.13_MoE_GDN_Contract.md](InferRef_0.13_MoE_GDN_Contract.md)
-   - `docs/spec/InferRef_0.13_Scaled_FP8_Importers.md`
+   - [InferRef_0.13_Scaled_FP8_Importers.md](InferRef_0.13_Scaled_FP8_Importers.md)
    - `docs/spec/InferRef_0.13_Evaluation_v0.3.md`
 
 Acceptance gate:
@@ -470,6 +470,8 @@ Exclusive files:
 - `inferref/quantization/__init__.py`
 - `inferref/contracts/builtin.py` (M3 contracts only)
 - `tests/core/test_quantization.py`
+- `tests/core/test_quantization_kv_cache.py` (approved deviation: W1a scaled-FP8 descriptor negative expectations for newly supported e5m2/per_block/per_axis axes only)
+- `tests/core/test_quantization_artifacts.py` (approved deviation: W1a negative expectation for e5m2 feature token only)
 - `tests/core/test_contracts.py` (M3 cases only)
 - `tests/core/test_quantization_scaled_fp8.py` (new)
 - `tests/core/test_w8a8_contract.py`
