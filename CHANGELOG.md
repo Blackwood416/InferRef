@@ -35,6 +35,15 @@ quantization and the matching C++ reader ABI.
 - High-level MCP `inferref_verify_patch` tool with opt-in rebuild, unchanged-
   binary warning, neighbor boundary verification and structured delta/
   regression reporting.
+- Deterministic numpy-only diagnostic fingerprints attached to full-mode
+  compare/MCP outputs (`nan_inf_propagation`, `sign_inversion`,
+  `group_boundary_periodic`, `single_slice_localized`, `tail_padding_only`,
+  `uniform_scale_drift`), with confidence and slice evidence and strict
+  omission from `status_only` responses.
+- MoE `moe/topk-route-combine/v1` and Gated DeltaNet
+  `recurrence/gated-deltanet/v1` contracts, pure-numpy reference helpers, and
+  the built-in `topk/index-set/v1` comparator with routing-flip coordinates
+  and near-tie logit margins.
 
 ## 0.12.2 — 2026-11-13
 
