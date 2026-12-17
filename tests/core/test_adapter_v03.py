@@ -855,3 +855,45 @@ def test_build_is_opt_in_for_execute_adapter_and_run_engine(tmp_path: Path) -> N
     response = run_engine(testcase, adapter.source, tmp_path / "service-runs")
     assert response.status == "pass"
     assert not marker.exists()
+
+
+def test_execute_adapter_rejects_invalid_binary_paths_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    testcase = _simple_testcase(tmp_path / "testcase")
+    adapter = _write_adapter(
+        tmp_path / "adapter-root",
+        command=["{python}", "-c", COPY_ENGINE, "{testcase}", "{output}"],
+        binary_paths=["build/missing.dll"],
+    )
+    monkeypatch.setattr(
+        "inferref.agent.executor._run_command",
+        lambda *a, **k: pytest.fail("invalid binary_paths must not launch"),
+    )
+    with pytest.raises(AgentProtocolError, match="invalid adapter binary_paths"):
+        execute_adapter(testcase, adapter, tmp_path / "runs")
+    response = run_engine(testcase, adapter.source, tmp_path / "service-runs")
+    assert response.status == "error"
+
+
+def test_build_cwd_parent_escape_is_rejected_at_load(tmp_path: Path) -> None:
+    path = tmp_path / "adapter.json"
+    path.write_text(
+        json.dumps(_document(build={"argv": ["{python}"], "cwd": "../outside"})),
+        encoding="utf-8",
+    )
+    with pytest.raises(AgentProtocolError, match="relative to the adapter directory"):
+        EngineAdapter.load(path)
+
+
+def test_normalize_adapter_raw_build_matches_loaded_adapter(tmp_path: Path) -> None:
+    path = tmp_path / "adapter.json"
+    raw = _document(build={"argv": ["{python}", "-c", "pass"]})
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    loaded = EngineAdapter.load(path)
+    assert normalize_adapter(raw)["build"] == normalize_adapter(loaded)["build"]
+    assert normalize_adapter(raw)["build"] == {
+        "argv": ["{python}", "-c", "pass"],
+        "cwd": None,
+        "timeout_s": 300.0,
+    }

@@ -128,6 +128,21 @@ def _run_command(
     return execution
 
 
+def _validate_adapter_binary_paths(adapter: EngineAdapter) -> None:
+    """Fail closed before any engine launch when v0.3 binary paths are invalid."""
+
+    if not adapter.binary_paths:
+        return
+    from inferref.alignment.hashing import binary_paths_fingerprint
+
+    try:
+        binary_paths_fingerprint(adapter)
+    except Exception as exc:
+        raise AgentProtocolError(
+            f"invalid adapter binary_paths: {exc}"
+        ) from exc
+
+
 def execute_adapter(
     testcase: str | Path,
     adapter: EngineAdapter,
@@ -151,6 +166,7 @@ def execute_adapter(
         raise AgentProtocolError(
             f"testcase is not independently reproducible after validation (blockers: {blockers})"
         )
+    _validate_adapter_binary_paths(adapter)
 
     tc_spec = validation.manifest.get("comparison")
     cli_atol = policy.override_atol if policy and policy.override_atol is not None else atol
@@ -428,6 +444,7 @@ def execute_adapter_batch(
     """
 
     requests = _batch_requests(items)
+    _validate_adapter_binary_paths(adapter)
     per_testcase = _per_testcase_command_placeholders(adapter.command)
     if per_testcase:
         diagnostic = (

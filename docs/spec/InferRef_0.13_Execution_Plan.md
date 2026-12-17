@@ -290,6 +290,7 @@ Exclusive files:
 
 - `inferref/agent/protocol.py`
 - `inferref/agent/executor.py`
+- `inferref/agent/build.py` (new build helper)
 - `inferref/agent/path_policy.py` (only if build path policy needs extension)
 - `inferref/alignment/hashing.py`
 - `inferref/alignment/runner.py` (`resolve_engine_identity` and fingerprint

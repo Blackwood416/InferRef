@@ -370,6 +370,8 @@ def normalize_adapter(adapter: Any) -> dict[str, Any]:
         build_copy = dict(build)
         if isinstance(build_copy.get("argv"), tuple):
             build_copy["argv"] = list(build_copy["argv"])
+        build_copy.setdefault("cwd", None)
+        build_copy.setdefault("timeout_s", 300.0)
         normalized["build"] = build_copy
     return normalized
 

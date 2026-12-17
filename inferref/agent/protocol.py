@@ -109,6 +109,8 @@ def _parse_build(value: Any) -> dict[str, Any]:
             or windows_path.is_absolute()
             or bool(windows_path.drive)
             or bool(windows_path.root)
+            or ".." in posix_path.parts
+            or ".." in windows_path.parts
         ):
             raise AgentProtocolError(
                 "adapter build.cwd must be relative to the adapter directory"

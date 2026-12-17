@@ -26,6 +26,12 @@ quantization and the matching C++ reader ABI.
 - C++ `Testcase::Load`/`DequantizeInputToFloat32` support and deterministic
   Python/C++ float32 bit-pattern goldens for LUT, scaled FP8 and KV-shaped
   quantized inputs.
+- Alignment Session v0.2 with scenario-backed Step x Layer narrowing, temporal
+  and spatial midpoint probes, carried-state hashing, and content-addressed
+  minimal testcase materialization; v0.1 sessions remain readable.
+- Engine Adapter v0.3 with optional `binary_paths` composite SHA-256
+  fingerprinting, automatic binary engine-identity binding, and an opt-in
+  shell-free `build` hook; v0.1/v0.2 adapters remain readable.
 
 ## 0.12.2 — 2026-11-13
 

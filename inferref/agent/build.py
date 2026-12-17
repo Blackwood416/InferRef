@@ -164,7 +164,8 @@ def run_adapter_build(
         )
 
     cwd_candidate = Path(cwd_text)
-    if not cwd_candidate.is_absolute():
+    relative_cwd = not cwd_candidate.is_absolute()
+    if relative_cwd:
         cwd_candidate = adapter.directory / cwd_candidate
     try:
         cwd = cwd_candidate.resolve()
@@ -176,6 +177,15 @@ def run_adapter_build(
             cwd=str(cwd_candidate),
             timeout_s=effective_timeout,
             error=f"cannot resolve build cwd: {exc}",
+        )
+    if relative_cwd and not cwd.is_relative_to(adapter.directory.resolve()):
+        return _build_result(
+            status="error",
+            exit_code=None,
+            argv=argv,
+            cwd=str(cwd),
+            timeout_s=effective_timeout,
+            error=f"build cwd escapes the adapter directory: {cwd}",
         )
     if policy is not None:
         try:
