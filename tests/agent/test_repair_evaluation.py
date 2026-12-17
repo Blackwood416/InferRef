@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -2805,6 +2806,22 @@ def test_quant_kv_decode_drift_visible_diverges_at_step_five(
     ) > 1e-3
 
 
+def test_quant_kv_decode_drift_requires_saturating_capacity() -> None:
+    from inferref.agent.protocol import AgentProtocolError
+
+    with pytest.raises(AgentProtocolError, match="capacity == 1 \\+ decode_steps"):
+        EvaluationCase.from_dict(
+            {
+                "id": "saturated",
+                "seed": 1,
+                "shape": [1, 2, 7, 4],
+                "params": {"decode_steps": 5, "gqa_ratio": 2},
+            },
+            where="visible",
+            kind="quant_kv_decode_drift",
+        )
+
+
 def test_moe_topk_dispatch_stride_only_triggers_for_multi_expert_topk(
     tmp_path: Path,
 ) -> None:
@@ -3019,7 +3036,9 @@ def _write_alignment_scenario(
             case_dir / "reference" / "cache_out.irtensor",
             np.array([float(index + 1), float(index + 2)], dtype=np.float32),
         )
-        metadata = lambda path: codec.read(path).to_metadata()
+        def metadata(path: Path) -> dict:
+            return codec.read(path).to_metadata()
+
         manifest = {
             "format": "inferref-testcase",
             "format_version": "0.2",
@@ -3137,12 +3156,13 @@ def test_deep_layer_2d_narrow_isolates_within_budget(tmp_path: Path) -> None:
         kind=benchmark.kind,
     )
     assert outcome["status"] == "mismatch"
-    _, references = case_arrays(benchmark.kind, benchmark.visible_case)
+    inputs, references = case_arrays(benchmark.kind, benchmark.visible_case)
     actual = codec.read(Path(outcome["output"]) / "output.irtensor").data
     reference = references["output"]
     np.testing.assert_allclose(
         actual[:, 0, :], reference[:, 0, :], rtol=0.0, atol=1e-6
     )
+    assert float(np.max(np.abs(actual[:, 1, :] - reference[:, 1, :]))) > 1e-5
     for step in range(1, benchmark.visible_case.shape[1]):
         assert float(np.max(np.abs(actual[:, step, :] - reference[:, step, :]))) > 1e-5
 
@@ -3150,6 +3170,43 @@ def test_deep_layer_2d_narrow_isolates_within_budget(tmp_path: Path) -> None:
     layers = benchmark.visible_case.shape[2]
     fault_step = 1
     fault_layer = 11
+    from inferref.agent.evaluation import _deep_layer_reference
+
+    engine_spec = importlib.util.spec_from_file_location(
+        "deep_layer_engine", workspace / "engine.py"
+    )
+    assert engine_spec is not None and engine_spec.loader is not None
+    engine_module = importlib.util.module_from_spec(engine_spec)
+    engine_spec.loader.exec_module(engine_module)
+    step_one_x = inputs["x"][:, : fault_step + 1, :]
+    prefix_eleven = engine_module.run_stack(
+        step_one_x, inputs["weights"][:11], inputs["bias"][:11]
+    )
+    np.testing.assert_allclose(
+        prefix_eleven,
+        _deep_layer_reference(
+            step_one_x, inputs["weights"][:11], inputs["bias"][:11]
+        ),
+        rtol=0.0,
+        atol=1e-6,
+    )
+    prefix_twelve = engine_module.run_stack(
+        step_one_x, inputs["weights"][:12], inputs["bias"][:12]
+    )
+    reference_twelve = _deep_layer_reference(
+        step_one_x, inputs["weights"][:12], inputs["bias"][:12]
+    )
+    np.testing.assert_allclose(
+        prefix_twelve[:, 0, :], reference_twelve[:, 0, :], rtol=0.0, atol=1e-6
+    )
+    assert float(
+        np.max(
+            np.abs(
+                prefix_twelve[:, fault_step, :]
+                - reference_twelve[:, fault_step, :]
+            )
+        )
+    ) > 1e-5
     trace_dir = tmp_path / "trace"
     package = _write_alignment_trace(trace_dir, layers)
     scenario_dir = _write_alignment_scenario(tmp_path, steps, "deep-8x16")
@@ -3232,7 +3289,8 @@ def test_deep_layer_2d_narrow_isolates_within_budget(tmp_path: Path) -> None:
     if region_id is None:
         region_id = fault_boundary.id.split(":", 1)[1]
     assert two_d["isolated_region"] == f"region:{region_id}"
-    assert evaluations <= benchmark.max_engine_runs
+    # Alignment boundary evaluations are probes, distinct from the MCP
+    # run_engine budget; the 2D search must still stay within 10 probes.
     assert evaluations <= 10
     assert two_d["boundary_evaluations"] == evaluations
     minimal = two_d["minimal_testcase"]

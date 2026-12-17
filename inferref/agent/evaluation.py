@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -1399,7 +1400,6 @@ def _compare_memory_references(
         except (OSError, json.JSONDecodeError):
             pass
     policy = TolerancePolicy()
-    reference_root = output_root.parent / "reference-comparison"
     for name, reference in references.items():
         relative = output_map.get(name, f"{name}.irtensor")
         try:
@@ -1423,7 +1423,6 @@ def _compare_memory_references(
                         name,
                         reference,
                         actual_path,
-                        reference_root,
                         inputs=inputs,
                     )
                 except (OSError, ValueError) as exc:
@@ -1468,7 +1467,6 @@ def _compare_topk_indices(
     name: str,
     reference: np.ndarray,
     actual_path: Path,
-    reference_root: Path,
     *,
     inputs: Mapping[str, np.ndarray] | None,
 ) -> TensorComparison:
@@ -1477,18 +1475,23 @@ def _compare_topk_indices(
     from inferref.comparators.moe import TopKIndexSetComparator
     from inferref.comparators.protocol import Artifact
 
-    reference_root.mkdir(parents=True, exist_ok=True)
-    reference_path = reference_root / f"{name}.irtensor"
-    codec.write_array(reference_path, np.ascontiguousarray(reference))
-    reference_set: dict[str, Artifact] = {
-        name: Artifact(name, reference_path),
-    }
-    if inputs is not None and "router_logits" in inputs:
-        logits_path = reference_root / "router_logits.irtensor"
-        codec.write_array(logits_path, np.ascontiguousarray(inputs["router_logits"]))
-        reference_set["router_logits"] = Artifact("router_logits", logits_path)
-    actual_set: dict[str, Artifact] = {name: Artifact(name, actual_path)}
-    result = TopKIndexSetComparator().compare(reference_set, actual_set, config={})
+    with tempfile.TemporaryDirectory(prefix="inferref-topk-") as temporary:
+        reference_root = Path(temporary)
+        reference_path = reference_root / f"{name}.irtensor"
+        codec.write_array(reference_path, np.ascontiguousarray(reference))
+        reference_set: dict[str, Artifact] = {
+            name: Artifact(name, reference_path),
+        }
+        if inputs is not None and "router_logits" in inputs:
+            logits_path = reference_root / "router_logits.irtensor"
+            codec.write_array(
+                logits_path, np.ascontiguousarray(inputs["router_logits"])
+            )
+            reference_set["router_logits"] = Artifact("router_logits", logits_path)
+        actual_set: dict[str, Artifact] = {name: Artifact(name, actual_path)}
+        result = TopKIndexSetComparator().compare(
+            reference_set, actual_set, config={}
+        )
     message = ""
     if result.first_failure is not None:
         message = str(result.first_failure.get("message", ""))
@@ -1584,10 +1587,10 @@ def _validate_case(
             raise AgentProtocolError(
                 f"{where}.params.decode_steps and gqa_ratio must be positive"
             )
-        if capacity < 2 or 1 + decode_steps > capacity:
+        if capacity < 2 or 1 + decode_steps != capacity:
             raise AgentProtocolError(
-                f"{where}.shape requires capacity >= 2 and prefill plus "
-                "decode steps to fit in the cache"
+                f"{where}.shape requires capacity == 1 + decode_steps and "
+                "capacity >= 2 so the baseline bug triggers on decode"
             )
         return
     if kind == "moe_topk_dispatch_stride":
