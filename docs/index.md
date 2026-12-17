@@ -25,8 +25,11 @@
 - [0.12 core infrastructure plan](spec/InferRef_0.12_Core_Infrastructure.md),
   [execution plan](spec/InferRef_0.12_Execution_Plan.md), and
   [W8A8 contract freeze](spec/InferRef_0.12_W8A8_Contract.md)
-- [0.13 quantization and Agent loop spec](spec/InferRef_0.13_Quantization_and_Agent_Loop.md)
-  and [execution plan](spec/InferRef_0.13_Execution_Plan.md)
+- [0.13 quantization and Agent loop spec](spec/InferRef_0.13_Quantization_and_Agent_Loop.md),
+  [execution plan](spec/InferRef_0.13_Execution_Plan.md),
+  [KV cache freeze](spec/InferRef_0.13_KV_Cache_Contract.md),
+  [sub-byte/LUT freeze](spec/InferRef_0.13_Subbyte_LUT_Contract.md), and
+  [2D alignment/adapter v0.3 freeze](spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md)
 - [Changelog](../CHANGELOG.md) and [contribution guide](../CONTRIBUTING.md)
 - [Dated development status](dev/status/README.md)
 

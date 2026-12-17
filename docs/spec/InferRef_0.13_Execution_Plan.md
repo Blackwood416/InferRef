@@ -37,7 +37,7 @@ before the owning work package starts.
 | D4 | `lut-q4/v1` scope | `lut-q2/v1` is required for Wave 1; `lut-q4/v1` is a stretch item in W1b and may be deferred without blocking M2 | W1b |
 | D5 | LUT block indexing and codebook identity | Flattened row-major blocks for `per_block`/`per_group` (same convention as NF4), codebook length fixed by scheme (4 for Q2, 16 for Q4), non-empty identity string; record exact shape formula in the freeze document | W1a, W1b, W1c |
 | D6 | MoE/GDN semantics | Freeze exact `moe/topk-route-combine/v1` roles, comparator ID/config and routing-flip margin rule; freeze the Gated DeltaNet recurrence equation, gate ordering, state shape and dtype in `InferRef_0.13_MoE_GDN_Contract.md` | W3a |
-| D7 | 2D alignment and adapter v0.3 | Freeze session v0.2 step/region boundary IDs, carried-state hashing, testcase materialization, `binary_paths` composite fingerprint order, `build` host-policy behavior and `verify_patch` delta schema in `InferRef_0.13_Alignment_2D_Adapter_v0.3.md` | W2a–W2c |
+| D7 | 2D alignment and adapter v0.3 | **Confirmed 2026-12-17:** frozen in [InferRef_0.13_Alignment_2D_Adapter_v0.3.md](InferRef_0.13_Alignment_2D_Adapter_v0.3.md) | W2a–W2c |
 | D8 | Evaluation v0.3 and attestation 0.6 | Freeze `no_inferref` runner interface, repeat aggregation fields, randomized ordering and attestation digest in `InferRef_0.13_Evaluation_v0.3.md` | W5a |
 
 ### 1.2 Compatibility constraints
