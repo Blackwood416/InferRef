@@ -507,6 +507,7 @@ Exclusive files:
 
 - `cpp/include/inferref/quantization.hpp`
 - `cpp/include/inferref/testcase.hpp` (only scaled FP8 rules)
+- `cpp/examples/quantization_selftest/main.cpp` (approved deviation: W1a scaled-FP8 negative expectations and Descriptor block_shape support only; keep affine/NF4/LUT/2-bit self-tests unchanged)
 - `scripts/generate_cpp_golden.py`
 - `tests/fixtures/cpp_quantization_goldens/`
 - `tests/core/test_cpp_quantization_goldens.py`
