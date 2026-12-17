@@ -1,15 +1,17 @@
-"""Host orchestration and external-Agent drivers for evaluation v0.2."""
+"""Host orchestration and external-Agent drivers for evaluation v0.3."""
 
 from __future__ import annotations
 
 import hashlib
 import importlib.metadata
+import inspect
 import json
 import os
 import platform
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,15 +24,37 @@ from typing import Any
 
 import numpy as np
 
+from inferref.agent.ablation.arms import (
+    ARMS,
+    DEFAULT_DIAGNOSTIC_MODE,
+    DIAGNOSTIC_MODES,
+    NO_INFERREF_ARM,
+    arm_diagnostic_mode,
+    no_inferref_prompt,
+    resolve_arms,
+    validate_repeat_options,
+)
+from inferref.agent.ablation.checker import (
+    CHECKER_TOOL,
+    load_checker_audit,
+    render_checker_script,
+)
+from inferref.agent.ablation.ordering import (
+    TrialDescriptor,
+    build_trial_order,
+)
+from inferref.agent.ablation.statistics import aggregate_trials
 from inferref.agent.adapter import (
     _assign_windows_kill_job,
     _close_windows_job,
     _terminate_process_tree,
 )
 from inferref.agent.evaluation import (
+    ATTESTATION_FORMAT,
+    ATTESTATION_VERSION,
     CANDIDATE_URI,
-    DEFAULT_DIAGNOSTIC_MODE,
-    DIAGNOSTIC_MODES,
+    EVALUATION_REPORT_FORMAT,
+    EVALUATION_REPORT_VERSION,
     RUNS_URI,
     VISIBLE_URI,
     AuditLog,
@@ -44,6 +68,9 @@ from inferref.agent.evaluation import (
     load_audit,
     prepare_workspace,
     workspace_hashes,
+)
+from inferref.agent.evaluation import (
+    verify_attestation_digest as _verify_attestation_digest,
 )
 from inferref.ir.version import INFERREF_VERSION
 
@@ -84,16 +111,22 @@ def _run_formal_worker(
     claude_settings: str | Path | None,
     claude_model: str | None,
     public_attestation: str | Path,
-    diagnostic_mode: str = DEFAULT_DIAGNOSTIC_MODE,
+    diagnostic_mode: str | None = None,
+    arms: Sequence[str] | str | None = None,
+    repeats: int = 1,
+    randomize_order: bool = False,
     codex_config: Mapping[str, Any] | None = None,
     codex_model: str | None = None,
 ) -> dict[str, Any]:
     """Execute formal evaluation in a fresh isolated Python interpreter."""
 
-    if diagnostic_mode not in DIAGNOSTIC_MODES:
+    if diagnostic_mode is not None and diagnostic_mode not in DIAGNOSTIC_MODES:
         raise ValueError(
-            "diagnostic_mode must be one of: " + ", ".join(sorted(DIAGNOSTIC_MODES))
+            "diagnostic_mode must be one of: "
+            + ", ".join(sorted(DIAGNOSTIC_MODES))
         )
+    validate_repeat_options(repeats, randomize_order)
+    resolved_arms, report_diagnostic_mode = resolve_arms(arms, diagnostic_mode)
     _codex_config_arguments(codex_config)
     benchmark = EvaluationBenchmark.load(benchmark_path)
     request = {
@@ -110,8 +143,12 @@ def _run_formal_worker(
         "codex_model": codex_model,
         "codex_config": dict(codex_config) if codex_config is not None else None,
         "diagnostic_mode": diagnostic_mode,
+        "arms": list(resolved_arms),
+        "repeats": repeats,
+        "randomize_order": randomize_order,
     }
-    timeout = benchmark.max_wall_seconds * max(1, len(set(agents))) + 180
+    trial_count = max(1, len(set(agents)) * len(resolved_arms) * repeats)
+    timeout = benchmark.max_wall_seconds * trial_count + 180
     with tempfile.TemporaryDirectory(prefix="inferref-formal-worker-") as temporary:
         request_path = Path(temporary) / "request.json"
         request_bytes = json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n"
@@ -159,7 +196,7 @@ def _run_formal_worker(
         raise RuntimeError(
             "formal worker evidence does not match the parent request bytes"
         )
-    if report.get("diagnostic_mode") != diagnostic_mode:
+    if report.get("diagnostic_mode") != report_diagnostic_mode:
         raise RuntimeError(
             "formal worker report diagnostic_mode does not match the parent request"
         )
@@ -175,16 +212,22 @@ def evaluate_benchmark(
     claude_settings: str | Path | None = None,
     claude_model: str | None = None,
     public_attestation: str | Path | None = None,
-    diagnostic_mode: str = DEFAULT_DIAGNOSTIC_MODE,
+    diagnostic_mode: str | None = None,
+    arms: Sequence[str] | str | None = None,
+    repeats: int = 1,
+    randomize_order: bool = False,
     codex_config: Mapping[str, Any] | None = None,
     codex_model: str | None = None,
 ) -> dict[str, Any]:
     """Run a development evaluation or delegate formal publication to a worker."""
 
-    if diagnostic_mode not in DIAGNOSTIC_MODES:
+    if diagnostic_mode is not None and diagnostic_mode not in DIAGNOSTIC_MODES:
         raise ValueError(
-            "diagnostic_mode must be one of: " + ", ".join(sorted(DIAGNOSTIC_MODES))
+            "diagnostic_mode must be one of: "
+            + ", ".join(sorted(DIAGNOSTIC_MODES))
         )
+    validate_repeat_options(repeats, randomize_order)
+    resolve_arms(arms, diagnostic_mode)
     _codex_config_arguments(codex_config)
     if public_attestation is not None:
         if driver is not None:
@@ -199,6 +242,9 @@ def evaluate_benchmark(
             claude_model=claude_model,
             public_attestation=public_attestation,
             diagnostic_mode=diagnostic_mode,
+            arms=arms,
+            repeats=repeats,
+            randomize_order=randomize_order,
             codex_config=codex_config,
             codex_model=codex_model,
         )
@@ -210,6 +256,9 @@ def evaluate_benchmark(
         claude_settings=claude_settings,
         claude_model=claude_model,
         diagnostic_mode=diagnostic_mode,
+        arms=arms,
+        repeats=repeats,
+        randomize_order=randomize_order,
         codex_config=codex_config,
         codex_model=codex_model,
     )
@@ -225,14 +274,20 @@ def _evaluate_benchmark_core(
     claude_model: str | None = None,
     public_attestation: str | Path | None = None,
     formal_worker_evidence: dict[str, Any] | None = None,
-    diagnostic_mode: str = DEFAULT_DIAGNOSTIC_MODE,
+    diagnostic_mode: str | None = None,
+    arms: Sequence[str] | str | None = None,
+    repeats: int = 1,
+    randomize_order: bool = False,
     codex_config: Mapping[str, Any] | None = None,
     codex_model: str | None = None,
 ) -> dict[str, Any]:
-    if diagnostic_mode not in DIAGNOSTIC_MODES:
+    if diagnostic_mode is not None and diagnostic_mode not in DIAGNOSTIC_MODES:
         raise ValueError(
-            "diagnostic_mode must be one of: " + ", ".join(sorted(DIAGNOSTIC_MODES))
+            "diagnostic_mode must be one of: "
+            + ", ".join(sorted(DIAGNOSTIC_MODES))
         )
+    validate_repeat_options(repeats, randomize_order)
+    resolved_arms, report_diagnostic_mode = resolve_arms(arms, diagnostic_mode)
     _codex_config_arguments(codex_config)
     benchmark = EvaluationBenchmark.load(benchmark_path)
     selected = tuple(dict.fromkeys(agents))
@@ -284,71 +339,28 @@ def _evaluate_benchmark_core(
                 "public attestation must be outside the private report directory"
             )
         public_attestation_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptors, randomization_seed = build_trial_order(
+        benchmark_id=benchmark.id,
+        agents=selected,
+        arms=resolved_arms,
+        repeats=repeats,
+        randomize_order=randomize_order,
+    )
     results: list[dict[str, Any]] = []
-    for name in selected:
-        model = (
-            claude_model
-            if name == "claude" and claude_model is not None
-            else (
-                codex_model
-                if name == "codex" and codex_model is not None
-                else benchmark.drivers[name].model
-            )
+    for descriptor in descriptors:
+        result = _evaluate_trial(
+            benchmark,
+            report_root=report_root,
+            descriptor=descriptor,
+            total_arms=len(resolved_arms),
+            repeats=repeats,
+            driver=driver,
+            claude_settings=claude_settings,
+            claude_model=claude_model,
+            codex_config=codex_config,
+            codex_model=codex_model,
         )
-        agent_root = report_root / name
-        agent_root.mkdir(parents=True)
-        with tempfile.TemporaryDirectory(prefix=f"inferref-eval-{name}-") as temporary:
-            workspace = prepare_workspace(benchmark, Path(temporary) / "workspace")
-            session_root = agent_root / "session"
-            audit_path = agent_root / "audit.jsonl"
-            initial_hashes = workspace_hashes(workspace)
-            host_paths = _protected_host_paths(benchmark)
-            initial_host_hashes = _hash_named_files(host_paths)
-            prompt = _candidate_prompt(benchmark)
-            if driver is None:
-                process = run_agent_cli(
-                    name,
-                    model,
-                    benchmark,
-                    workspace,
-                    session_root,
-                    audit_path,
-                    claude_settings=claude_settings,
-                    claude_model_override=claude_model,
-                    diagnostic_mode=diagnostic_mode,
-                    codex_config=codex_config,
-                )
-            else:
-                process = driver(
-                    name,
-                    model,
-                    benchmark,
-                    workspace,
-                    session_root,
-                    audit_path,
-                )
-            final_hashes = workspace_hashes(workspace)
-            final_host_hashes = _hash_named_files(host_paths)
-            audit = load_audit(audit_path)
-            result = assess_candidate(
-                benchmark,
-                agent=name,
-                model=model,
-                workspace=workspace,
-                agent_root=agent_root,
-                process=process,
-                initial_hashes=initial_hashes,
-                final_hashes=final_hashes,
-                audit=audit,
-                initial_host_hashes=initial_host_hashes,
-                final_host_hashes=final_host_hashes,
-            )
-            shutil.copytree(workspace, agent_root / "final-workspace")
-            result["prompt"] = prompt
         results.append(result)
-        (agent_root / "result.json").write_text(
-            json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
     repository_after = _repository_evidence(benchmark.directory)
     evaluator_source_after = _evaluator_source_manifest()
     runtime_after = _runtime_evidence(benchmark.directory)
@@ -372,7 +384,8 @@ def _evaluate_benchmark_core(
         None
         if driver is not None
         else all(
-            _runner_evidence_valid(item["process"].get("runner")) for item in results
+            _runner_evidence_valid(item["process"].get("runner"), item["arm"])
+            for item in results
         )
     )
     model_evidence_valid = (
@@ -397,27 +410,40 @@ def _evaluate_benchmark_core(
         and model_evidence_valid is not False
         and model_request_satisfied is not False
     )
+    aggregates = aggregate_trials(
+        benchmark.id, selected, resolved_arms, results
+    )
     passed_count = sum(item["status"] == "pass" for item in results)
-    passed = passed_count >= benchmark.success.required_agent_passes and host_unchanged
+    required_passes = (
+        benchmark.success.required_agent_passes * repeats * len(resolved_arms)
+    )
+    passed = passed_count >= required_passes and host_unchanged
     external_files = (
         {"claude_settings": settings_evidence}
         if settings_evidence is not None
         else None
     )
     report = {
-        "format": "inferref-agent-evaluation-report",
-        "format_version": "0.2",
+        "format": EVALUATION_REPORT_FORMAT,
+        "format_version": EVALUATION_REPORT_VERSION,
         "benchmark": benchmark.id,
         "benchmark_kind": benchmark.kind,
         "runner_mode": runner_mode,
-        "diagnostic_mode": diagnostic_mode,
+        "diagnostic_mode": report_diagnostic_mode,
+        "arms": list(resolved_arms),
+        "repeats": repeats,
+        "randomize_order": randomize_order,
+        "randomization_seed": randomization_seed,
         "status": "pass" if passed else "fail",
         "acceptance": {
             "configured_agents": list(benchmark.drivers),
             "selected_agents": list(selected),
             "policy": benchmark.success.to_dict(),
-            "required_passes": benchmark.success.required_agent_passes,
+            "required_passes": required_passes,
             "passed": passed_count,
+            "arms": list(resolved_arms),
+            "repeats": repeats,
+            "aggregates": aggregates,
             "agent_model_request_satisfied": model_request_satisfied,
             "host_integrity_passed": host_unchanged,
         },
@@ -432,6 +458,7 @@ def _evaluate_benchmark_core(
             "agent_model_request_satisfied": model_request_satisfied,
             "external_files": external_files,
         },
+        "aggregates": aggregates,
         "agents": results,
         "worker_evidence": formal_worker_evidence,
     }
@@ -455,6 +482,7 @@ def _evaluate_benchmark_core(
         and model_evidence_valid is True
         and model_request_satisfied is not False
         and settings_evidence_valid
+        and all(item["audit_integrity"]["valid"] for item in results)
     ):
         raise RuntimeError(
             "formal public attestation refused because repository, evaluator, "
@@ -486,6 +514,206 @@ def _evaluate_benchmark_core(
     return report
 
 
+def _trial_directory(
+    report_root: Path,
+    agent: str,
+    arm: str,
+    trial_index: int,
+    *,
+    total_arms: int,
+    repeats: int,
+) -> Path:
+    if total_arms == 1 and repeats == 1:
+        return report_root / agent
+    return report_root / agent / arm / f"trial-{trial_index}"
+
+
+def _package_parent() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _evaluate_trial(
+    benchmark: EvaluationBenchmark,
+    *,
+    report_root: Path,
+    descriptor: TrialDescriptor,
+    total_arms: int,
+    repeats: int,
+    driver: Driver | None,
+    claude_settings: str | Path | None,
+    claude_model: str | None,
+    codex_config: Mapping[str, Any] | None,
+    codex_model: str | None,
+) -> dict[str, Any]:
+    name = descriptor.agent
+    arm = descriptor.arm
+    model = (
+        claude_model
+        if name == "claude" and claude_model is not None
+        else (
+            codex_model
+            if name == "codex" and codex_model is not None
+            else benchmark.drivers[name].model
+        )
+    )
+    trial_root = _trial_directory(
+        report_root,
+        name,
+        arm,
+        descriptor.trial_index,
+        total_arms=total_arms,
+        repeats=repeats,
+    )
+    effective_diagnostic_mode = arm_diagnostic_mode(arm)
+    extra_host_paths: dict[str, Path] = {}
+    if arm == NO_INFERREF_ARM:
+        workspace = prepare_workspace(benchmark, trial_root / "workspace")
+        check_path = trial_root / "check.py"
+        check_path.write_text(
+            render_checker_script(
+                kind=benchmark.kind,
+                visible_case=benchmark.visible_case.to_dict(),
+                max_engine_runs=benchmark.max_engine_runs,
+                package_parent=_package_parent(),
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(check_path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        extra_host_paths["ablation/check.py"] = check_path
+        audit_path = trial_root / "audit.jsonl"
+        audit_path.touch(exist_ok=False)
+        session_root = trial_root / "session"
+        prompt = no_inferref_prompt(benchmark, trial_root)
+    else:
+        trial_root.mkdir(parents=True, exist_ok=False)
+        session_root = trial_root / "session"
+        audit_path = trial_root / "audit.jsonl"
+        prompt = _candidate_prompt(benchmark)
+
+    def execute(workspace: Path) -> dict[str, Any]:
+        initial_hashes = workspace_hashes(workspace)
+        host_paths = _protected_host_paths(benchmark, extra_host_paths)
+        initial_host_hashes = _hash_named_files(host_paths)
+        if driver is None:
+            process = run_agent_cli(
+                name,
+                model,
+                benchmark,
+                workspace,
+                session_root,
+                audit_path,
+                claude_settings=claude_settings,
+                claude_model_override=claude_model,
+                diagnostic_mode=effective_diagnostic_mode,
+                codex_config=codex_config,
+                arm=arm,
+                trial_root=trial_root,
+                prompt=prompt,
+            )
+        else:
+            process = _invoke_driver(
+                driver,
+                name,
+                model,
+                benchmark,
+                workspace,
+                session_root,
+                audit_path,
+                arm=arm,
+                trial_index=descriptor.trial_index,
+                randomized_position=descriptor.randomized_position,
+                diagnostic_mode=effective_diagnostic_mode,
+                trial_root=trial_root,
+            )
+        final_hashes = workspace_hashes(workspace)
+        final_host_hashes = _hash_named_files(host_paths)
+        audit = (
+            load_checker_audit(audit_path, max_engine_runs=benchmark.max_engine_runs)
+            if arm == NO_INFERREF_ARM
+            else load_audit(audit_path)
+        )
+        result = assess_candidate(
+            benchmark,
+            agent=name,
+            model=model,
+            workspace=workspace,
+            agent_root=trial_root,
+            process=process,
+            initial_hashes=initial_hashes,
+            final_hashes=final_hashes,
+            audit=audit,
+            initial_host_hashes=initial_host_hashes,
+            final_host_hashes=final_host_hashes,
+            arm=arm,
+            trial_index=descriptor.trial_index,
+            randomized_position=descriptor.randomized_position,
+        )
+        shutil.copytree(workspace, trial_root / "final-workspace")
+        result["prompt"] = prompt
+        result["trial_dir"] = trial_root.relative_to(report_root).as_posix()
+        (trial_root / "result.json").write_text(
+            json.dumps(result, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return result
+
+    if arm == NO_INFERREF_ARM:
+        return execute(workspace)
+    with tempfile.TemporaryDirectory(prefix=f"inferref-eval-{name}-") as temporary:
+        workspace = prepare_workspace(benchmark, Path(temporary) / "workspace")
+        return execute(workspace)
+
+
+def _invoke_driver(
+    driver: Driver,
+    agent: str,
+    model: str,
+    benchmark: EvaluationBenchmark,
+    workspace: Path,
+    session_root: Path,
+    audit_path: Path,
+    *,
+    arm: str,
+    trial_index: int,
+    randomized_position: int,
+    diagnostic_mode: str | None,
+    trial_root: Path,
+) -> AgentProcessResult:
+    context = {
+        "arm": arm,
+        "trial_index": trial_index,
+        "randomized_position": randomized_position,
+        "diagnostic_mode": diagnostic_mode,
+        "trial_root": trial_root,
+    }
+    try:
+        parameters = inspect.signature(driver).parameters
+    except (TypeError, ValueError):
+        return driver(
+            agent, model, benchmark, workspace, session_root, audit_path
+        )
+    accepts_kwargs = any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    kwargs = {
+        key: value
+        for key, value in context.items()
+        if accepts_kwargs
+        or (
+            key in parameters
+            and parameters[key].kind
+            in {
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            }
+        )
+    }
+    return driver(
+        agent, model, benchmark, workspace, session_root, audit_path, **kwargs
+    )
+
+
 def build_public_attestation(
     benchmark: EvaluationBenchmark,
     report: dict[str, Any],
@@ -505,14 +733,43 @@ def build_public_attestation(
     external_files: dict[str, Any] | None = None,
     formal_worker_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    report_arms = report.get("arms")
+    if not isinstance(report_arms, list) or not report_arms:
+        report_arms = [
+            "inferref_status_only"
+            if report.get("diagnostic_mode") == "status_only"
+            else "inferref_full"
+        ]
+    repeats = report.get("repeats", 1)
+    randomize_order = report.get("randomize_order", False)
+    randomization_seed = report.get("randomization_seed")
+    aggregates = report.get("aggregates", [])
     agents = []
-    for result in report["agents"]:
+    for position, result in enumerate(report["agents"]):
         agent = result["agent"]
-        agent_root = report_root / agent
+        arm = result.get("arm", report_arms[0])
+        trial_index = result.get("trial_index", 0)
+        randomized_position = result.get("randomized_position", position)
+        trial_dir = result.get("trial_dir")
+        agent_root = (
+            report_root / trial_dir
+            if isinstance(trial_dir, str) and trial_dir
+            else report_root / agent
+        )
         integrity = result["integrity"]
+        prompt = result.get("prompt")
+        prompt_sha256 = (
+            hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+            if isinstance(prompt, str)
+            else None
+        )
         agents.append(
             {
                 "agent": agent,
+                "arm": arm,
+                "trial_index": trial_index,
+                "randomized_position": randomized_position,
+                "prompt_sha256": prompt_sha256,
                 "model": result["process"]["model_evidence"],
                 "model_request_satisfied": _model_request_satisfied(
                     result["process"].get("model_evidence"), agent
@@ -563,11 +820,20 @@ def build_public_attestation(
         and evaluator_unchanged
         and benchmark_unchanged
         and runtime_unchanged
-        and all(_runner_evidence_valid(agent["runner"]) for agent in agents)
+        and all(
+            _runner_evidence_valid(agent["runner"], agent["arm"])
+            for agent in agents
+        )
         and all(
             _model_evidence_valid(agent["model"], agent["agent"]) for agent in agents
         )
         and all(agent["model_request_satisfied"] is not False for agent in agents)
+        and all(
+            isinstance(agent.get("audit_integrity"), dict)
+            and agent["audit_integrity"].get("valid") is True
+            for agent in agents
+        )
+        and all(_is_sha256(agent["prompt_sha256"]) for agent in agents)
         and (
             external_files is None
             or all(
@@ -575,13 +841,18 @@ def build_public_attestation(
             )
         )
     )
-    return {
-        "format": "inferref-agent-evaluation-attestation",
-        "format_version": "0.5",
+    attestation = {
+        "format": ATTESTATION_FORMAT,
+        "format_version": ATTESTATION_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "attestation_level": "formal" if formal else "development",
         "runner_mode": runner_mode,
         "diagnostic_mode": report.get("diagnostic_mode", DEFAULT_DIAGNOSTIC_MODE),
+        "arms": report_arms,
+        "repeats": repeats,
+        "randomize_order": randomize_order,
+        "randomization_seed": randomization_seed,
+        "aggregates": aggregates,
         "worker": formal_worker_evidence,
         "repository": {
             "before": repository_before,
@@ -592,7 +863,7 @@ def build_public_attestation(
             "id": benchmark.id,
             "kind": benchmark.kind,
             "format": "inferref-agent-evaluation",
-            "format_version": "0.2",
+            "format_version": benchmark.format_version,
             "loaded_source_sha256": benchmark.source_sha256,
             "source_unchanged": benchmark_unchanged,
             "success_policy": benchmark.success.to_dict(),
@@ -613,6 +884,8 @@ def build_public_attestation(
         "acceptance": report["acceptance"],
         "agents": agents,
     }
+    attestation["attestation_sha256"] = _canonical_json_sha256(attestation)
+    return attestation
 
 
 def assess_candidate(
@@ -628,7 +901,13 @@ def assess_candidate(
     audit: AuditLog,
     initial_host_hashes: dict[str, str | None] | None = None,
     final_host_hashes: dict[str, str | None] | None = None,
+    arm: str = "inferref_full",
+    trial_index: int = 0,
+    randomized_position: int = 0,
 ) -> dict[str, Any]:
+    if arm not in ARMS:
+        raise ValueError(f"invalid_arm_selection: unknown arm {arm!r}")
+    no_inferref = arm == NO_INFERREF_ARM
     audit_records = list(audit.records)
     editable = set(benchmark.editable_paths)
     changed = sorted(
@@ -640,7 +919,11 @@ def assess_candidate(
     observed_tools = [
         item.get("tool") for item in audit_records if isinstance(item.get("tool"), str)
     ]
-    missing_tools = sorted(set(benchmark.required_tools) - set(observed_tools))
+    missing_tools = (
+        []
+        if no_inferref
+        else sorted(set(benchmark.required_tools) - set(observed_tools))
+    )
     budget_attempts = [
         item
         for item in audit_records
@@ -663,10 +946,14 @@ def assess_candidate(
         for name in set(initial_host_hashes) | set(final_host_hashes)
         if initial_host_hashes.get(name) != final_host_hashes.get(name)
     )
+    visible_tool = CHECKER_TOOL if no_inferref else "inferref_run_engine"
     visible_runs = [
-        item for item in audit_records if item.get("tool") == "inferref_run_engine"
+        item for item in audit_records if item.get("tool") == visible_tool
     ]
-    historical_visible_pass = any(item.get("status") == "pass" for item in visible_runs)
+    pass_status = "ok" if no_inferref else "pass"
+    historical_visible_pass = any(
+        item.get("status") == pass_status for item in visible_runs
+    )
 
     classification = "pass"
     message = "candidate satisfied the benchmark success policy"
@@ -674,7 +961,7 @@ def assess_candidate(
         classification = "infrastructure_failure"
         message = "Agent process exceeded the wall-clock limit"
     elif process.runner_evidence and not _runner_evidence_valid(
-        process.runner_evidence
+        process.runner_evidence, arm
     ):
         classification = "integrity_failure"
         message = "Agent executable command chain changed during execution"
@@ -688,7 +975,8 @@ def assess_candidate(
         )
     elif not audit.valid:
         classification = "infrastructure_failure"
-        message = f"evaluation MCP audit is invalid: {audit.error}"
+        audit_kind = "no_inferref checker" if no_inferref else "evaluation MCP"
+        message = f"{audit_kind} audit is invalid: {audit.error}"
     elif (
         (
             benchmark.success.protected_paths_unchanged
@@ -767,6 +1055,9 @@ def assess_candidate(
     return {
         "agent": agent,
         "model": model,
+        "arm": arm,
+        "trial_index": trial_index,
+        "randomized_position": randomized_position,
         "status": "pass" if classification == "pass" else "fail",
         "classification": classification,
         "message": message,
@@ -836,10 +1127,16 @@ def run_agent_cli(
     *,
     claude_settings: str | Path | None = None,
     claude_model_override: str | None = None,
-    diagnostic_mode: str = DEFAULT_DIAGNOSTIC_MODE,
+    diagnostic_mode: str | None = None,
     codex_config: Mapping[str, Any] | None = None,
+    arm: str = "inferref_full",
+    trial_root: Path | None = None,
+    prompt: str | None = None,
 ) -> AgentProcessResult:
-    session_root.mkdir(parents=True, exist_ok=True)
+    if arm not in ARMS:
+        raise ValueError(f"invalid_arm_selection: unknown arm {arm!r}")
+    if arm != NO_INFERREF_ARM:
+        session_root.mkdir(parents=True, exist_ok=True)
     resolved = _normalize_agent_command(_agent_executable(agent))
     resolved_executable = list(resolved.prefix)
     components_before = _command_component_evidence(resolved.components)
@@ -857,6 +1154,9 @@ def run_agent_cli(
         claude_model_override=claude_model_override,
         diagnostic_mode=diagnostic_mode,
         codex_config=codex_config,
+        arm=arm,
+        trial_root=trial_root,
+        prompt=prompt,
     )
     settings_before = (
         _capture_external_file(claude_settings) if agent == "claude" else None
@@ -884,8 +1184,9 @@ def run_agent_cli(
     argv_policy = _agent_argv_policy(
         agent,
         command,
-        diagnostic_mode=diagnostic_mode,
+        diagnostic_mode=arm_diagnostic_mode(arm),
         codex_config_keys=tuple(codex_config or ()),
+        arm=arm,
     )
     return replace(
         result,
@@ -893,6 +1194,13 @@ def run_agent_cli(
         transcript_error=_validate_event_stream(result.stdout_path),
         runner_evidence={
             "kind": agent,
+            "arm": arm,
+            "mcp_server_configured": arm != NO_INFERREF_ARM,
+            "checker_command": (
+                _normalized_checker_command()
+                if arm == NO_INFERREF_ARM
+                else None
+            ),
             "command_components": {
                 "before": components_before,
                 "after_version": components_after_version,
@@ -911,6 +1219,15 @@ def run_agent_cli(
         },
         model_evidence=_agent_model_evidence(agent, model, result.stdout_path),
     )
+
+
+def _normalized_checker_command() -> list[str]:
+    return [
+        "python",
+        "<trial_root>/check.py",
+        "--engine",
+        "<trial_root>/workspace/engine.py",
+    ]
 
 
 def parse_agent_usage(path: Path) -> dict[str, Any]:
@@ -949,9 +1266,22 @@ def _agent_command(
     executable: Sequence[str] | None = None,
     claude_settings: str | Path | None = None,
     claude_model_override: str | None = None,
-    diagnostic_mode: str = DEFAULT_DIAGNOSTIC_MODE,
+    diagnostic_mode: str | None = None,
     codex_config: Mapping[str, Any] | None = None,
+    arm: str | None = None,
+    trial_root: Path | None = None,
+    prompt: str | None = None,
 ) -> list[str]:
+    if arm is None:
+        resolved_arms, _ = resolve_arms(None, diagnostic_mode)
+        effective_arm = resolved_arms[0]
+    else:
+        if arm not in ARMS:
+            raise ValueError(f"invalid_arm_selection: unknown arm {arm!r}")
+        if diagnostic_mode is not None:
+            resolve_arms((arm,), diagnostic_mode)
+        effective_arm = arm
+    effective_diagnostic_mode = arm_diagnostic_mode(effective_arm)
     resolved = _normalize_agent_command(executable or _agent_executable(agent))
     executable = tuple(resolved.prefix)
     codex_config_args = _codex_config_arguments(codex_config)
@@ -967,11 +1297,16 @@ def _agent_command(
         "--audit",
         str(audit_path),
         "--diagnostic-mode",
-        diagnostic_mode,
+        effective_diagnostic_mode or DEFAULT_DIAGNOSTIC_MODE,
     ]
-    prompt = _candidate_prompt(benchmark)
+    if prompt is None:
+        prompt = (
+            no_inferref_prompt(benchmark, trial_root or workspace.parent)
+            if effective_arm == NO_INFERREF_ARM
+            else _candidate_prompt(benchmark)
+        )
     if agent == "codex":
-        return [
+        command = [
             *executable,
             "exec",
             "--ignore-user-config",
@@ -984,42 +1319,61 @@ def _agent_command(
             "workspace-write",
             "--model",
             model,
-            "-c",
-            f"mcp_servers.inferref.command={json.dumps(str(Path(sys.executable).absolute()))}",
-            "-c",
-            f"mcp_servers.inferref.args={json.dumps(server_args)}",
-            "-c",
-            'mcp_servers.inferref.default_tools_approval_mode="approve"',
-            "-c",
-            'approval_policy="never"',
-            "-c",
-            'windows.sandbox="elevated"',
-            "-c",
-            'web_search="disabled"',
-            *codex_config_args,
-            prompt,
         ]
-    if agent == "claude":
-        mcp_config = session_root / "claude-mcp.json"
-        mcp_config.write_text(
-            json.dumps(
-                {
-                    "mcpServers": {
-                        "inferref": {
-                            "command": str(Path(sys.executable).absolute()),
-                            "args": server_args,
-                        }
-                    }
-                },
-                indent=2,
+        if effective_arm != NO_INFERREF_ARM:
+            command.extend(
+                [
+                    "-c",
+                    f"mcp_servers.inferref.command={json.dumps(str(Path(sys.executable).absolute()))}",
+                    "-c",
+                    f"mcp_servers.inferref.args={json.dumps(server_args)}",
+                    "-c",
+                    'mcp_servers.inferref.default_tools_approval_mode="approve"',
+                ]
             )
-            + "\n",
-            encoding="utf-8",
+        command.extend(
+            [
+                "-c",
+                'approval_policy="never"',
+                "-c",
+                'windows.sandbox="elevated"',
+                "-c",
+                'web_search="disabled"',
+                *codex_config_args,
+                prompt,
+            ]
         )
-        tools = (
-            "Read,Edit,mcp__inferref__inferref_capabilities,"
-            "mcp__inferref__inferref_context,mcp__inferref__inferref_run_engine"
-        )
+        return command
+    if agent == "claude":
+        mcp_args: list[str] = []
+        if effective_arm != NO_INFERREF_ARM:
+            mcp_config = session_root / "claude-mcp.json"
+            mcp_config.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "inferref": {
+                                "command": str(Path(sys.executable).absolute()),
+                                "args": server_args,
+                            }
+                        }
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            tools = (
+                "Read,Edit,mcp__inferref__inferref_capabilities,"
+                "mcp__inferref__inferref_context,mcp__inferref__inferref_run_engine"
+            )
+            mcp_args = [
+                "--strict-mcp-config",
+                "--mcp-config",
+                str(mcp_config),
+            ]
+        else:
+            tools = "Read,Edit,Bash"
         command = [
             *executable,
             prompt,
@@ -1030,9 +1384,7 @@ def _agent_command(
             "--effort",
             "high",
             "--no-session-persistence",
-            "--strict-mcp-config",
-            "--mcp-config",
-            str(mcp_config),
+            *mcp_args,
             "--disable-slash-commands",
             "--no-chrome",
             "--permission-mode",
@@ -1195,7 +1547,9 @@ def _command_component_evidence(components: Sequence[str]) -> list[dict[str, Any
     return evidence
 
 
-def _runner_evidence_valid(evidence: Any) -> bool:
+def _runner_evidence_valid(
+    evidence: Any, expected_arm: str | None = None
+) -> bool:
     if (
         not isinstance(evidence, dict)
         or evidence.get("components_unchanged") is not True
@@ -1205,6 +1559,11 @@ def _runner_evidence_valid(evidence: Any) -> bool:
     if not isinstance(snapshots, dict):
         return False
     if evidence.get("kind") not in {"codex", "claude"}:
+        return False
+    arm = evidence.get("arm", "inferref_full")
+    if arm not in ARMS:
+        return False
+    if expected_arm is not None and arm != expected_arm:
         return False
     before = snapshots.get("before")
     after_version = snapshots.get("after_version")
@@ -1243,6 +1602,27 @@ def _runner_evidence_valid(evidence: Any) -> bool:
         return False
     policy_digest = evidence.get("argv_policy_sha256")
     if not _is_sha256(policy_digest) or policy_digest != _canonical_json_sha256(policy):
+        return False
+    if policy.get("arm") not in (None, arm):
+        return False
+    if arm == NO_INFERREF_ARM:
+        if evidence.get("mcp_server_configured") is not False:
+            return False
+        checker = evidence.get("checker_command")
+        if (
+            not isinstance(checker, list)
+            or not checker
+            or not all(isinstance(item, str) and item for item in checker)
+        ):
+            return False
+        if not any("check.py" in item for item in checker) or "--engine" not in checker:
+            return False
+        rendered = json.dumps(policy, ensure_ascii=False)
+        if "mcp_servers.inferref" in rendered or "mcp__inferref" in rendered:
+            return False
+        if policy.get("mcp_server_configured") not in (None, False):
+            return False
+    elif evidence.get("mcp_server_configured") is False:
         return False
     external_files = evidence.get("external_files")
     if external_files is not None:
@@ -1348,8 +1728,9 @@ def _agent_argv_policy(
     agent: str,
     command: Sequence[str],
     *,
-    diagnostic_mode: str = DEFAULT_DIAGNOSTIC_MODE,
+    diagnostic_mode: str | None = DEFAULT_DIAGNOSTIC_MODE,
     codex_config_keys: Sequence[str] = (),
+    arm: str = "inferref_full",
 ) -> dict[str, Any]:
     """Path- and prompt-free normalized argv policy for public attestation."""
 
@@ -1373,6 +1754,13 @@ def _agent_argv_policy(
                     config[config_key] = config_value
         return {
             "kind": "codex",
+            "arm": arm,
+            "mcp_server_configured": arm != NO_INFERREF_ARM,
+            "checker_command": (
+                _normalized_checker_command()
+                if arm == NO_INFERREF_ARM
+                else None
+            ),
             "ephemeral": "--ephemeral" in values,
             "json_output": "--json" in values,
             "ignore_user_config": "--ignore-user-config" in values,
@@ -1386,6 +1774,13 @@ def _agent_argv_policy(
     if agent == "claude":
         return {
             "kind": "claude",
+            "arm": arm,
+            "mcp_server_configured": arm != NO_INFERREF_ARM,
+            "checker_command": (
+                _normalized_checker_command()
+                if arm == NO_INFERREF_ARM
+                else None
+            ),
             "print": "--print" in values,
             "output_format": values.get("--output-format"),
             "verbose": "--verbose" in values,
@@ -1401,7 +1796,7 @@ def _agent_argv_policy(
             "tools": values.get("--tools"),
             "allowed_tools": values.get("--allowedTools"),
         }
-    return {"kind": agent}
+    return {"kind": agent, "arm": arm}
 
 
 def _capture_external_file(path: str | Path | None) -> dict[str, Any]:
@@ -1783,13 +2178,24 @@ def _public_case_result(outcome: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _protected_host_paths(benchmark: EvaluationBenchmark) -> dict[str, Path]:
+def verify_attestation_digest(attestation: Any) -> bool:
+    """Public re-export of the attestation v0.6 digest verifier."""
+
+    return _verify_attestation_digest(attestation)
+
+
+def _protected_host_paths(
+    benchmark: EvaluationBenchmark,
+    extra_paths: Mapping[str, Path] | None = None,
+) -> dict[str, Path]:
     package_root = Path(__file__).resolve().parents[1]
     paths = {
         "benchmark/benchmark.json": benchmark.source,
         "benchmark/TASK.md": benchmark.directory / benchmark.task,
         "benchmark/engine.py": benchmark.directory / benchmark.editable_paths[0],
     }
+    if extra_paths:
+        paths.update(extra_paths)
     for name, entry in workspace_hashes(package_root).items():
         if entry.kind != "file" or _excluded_source_path(name):
             continue

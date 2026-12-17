@@ -107,14 +107,46 @@ def run_request(path: Path) -> dict[str, Any]:
         "codex_model",
         "codex_config",
         "diagnostic_mode",
+        "arms",
+        "repeats",
+        "randomize_order",
     }
-    if set(request) != allowed:
+    required = {
+        "benchmark",
+        "agents",
+        "report_dir",
+        "public_attestation",
+        "claude_settings",
+        "claude_model",
+        "codex_model",
+        "codex_config",
+        "diagnostic_mode",
+    }
+    if not required.issubset(request) or not set(request).issubset(allowed):
         raise ValueError("formal worker request has missing or unexpected fields")
     diagnostic_mode = request["diagnostic_mode"]
-    if diagnostic_mode not in DIAGNOSTIC_MODES:
+    if diagnostic_mode is not None and diagnostic_mode not in DIAGNOSTIC_MODES:
         raise ValueError(
             "formal worker request diagnostic_mode must be one of: "
             + ", ".join(sorted(DIAGNOSTIC_MODES))
+            + " or null"
+        )
+    arms = request.get("arms")
+    if arms is not None and (
+        not isinstance(arms, list)
+        or not arms
+        or not all(isinstance(item, str) and item for item in arms)
+    ):
+        raise ValueError(
+            "formal worker request arms must be a non-empty string list or null"
+        )
+    repeats = request.get("repeats", 1)
+    if not isinstance(repeats, int) or isinstance(repeats, bool) or repeats < 1:
+        raise ValueError("formal worker request repeats must be an integer >= 1")
+    randomize_order = request.get("randomize_order", False)
+    if not isinstance(randomize_order, bool):
+        raise ValueError(
+            "formal worker request randomize_order must be a boolean"
         )
     agents = request["agents"]
     if (
@@ -134,6 +166,9 @@ def run_request(path: Path) -> dict[str, Any]:
         public_attestation=_required_string(request, "public_attestation"),
         formal_worker_evidence=worker_evidence,
         diagnostic_mode=diagnostic_mode,
+        arms=tuple(arms) if arms is not None else None,
+        repeats=repeats,
+        randomize_order=randomize_order,
     )
 
 

@@ -20,6 +20,10 @@ from typing import Any
 
 import numpy as np
 
+from inferref.agent.ablation.arms import (
+    DEFAULT_DIAGNOSTIC_MODE,
+    DIAGNOSTIC_MODES,
+)
 from inferref.agent.adapter import (
     _assign_windows_kill_job,
     _close_windows_job,
@@ -42,7 +46,14 @@ from inferref.tensor.codec import TensorView
 from inferref.tensor.dtype_numpy import inferref_dtype_for_numpy
 
 EVALUATION_FORMAT = "inferref-agent-evaluation"
-EVALUATION_VERSION = "0.2"
+EVALUATION_VERSION = "0.3"
+EVALUATION_READ_VERSIONS = ("0.2", "0.3")
+EVALUATION_REPORT_FORMAT = "inferref-agent-evaluation-report"
+EVALUATION_REPORT_VERSION = "0.3"
+EVALUATION_REPORT_READ_VERSIONS = ("0.2", "0.3")
+ATTESTATION_FORMAT = "inferref-agent-evaluation-attestation"
+ATTESTATION_VERSION = "0.6"
+ATTESTATION_READ_VERSIONS = ("0.5", "0.6")
 VISIBLE_URI = "eval://visible"
 CANDIDATE_URI = "eval://candidate"
 RUNS_URI = "eval://runs"
@@ -55,8 +66,6 @@ BENCHMARK_KINDS = frozenset(
     {"rope", "nf4_block_scale_offset", "kv_cache_index_stride"}
 )
 DEFAULT_BENCHMARK_KIND = "rope"
-DIAGNOSTIC_MODES = frozenset({"full", "status_only"})
-DEFAULT_DIAGNOSTIC_MODE = "full"
 
 
 @dataclass(frozen=True)
@@ -214,6 +223,7 @@ class EvaluationSuccessPolicy:
 class EvaluationBenchmark:
     source: Path
     source_sha256: str
+    format_version: str
     kind: str
     id: str
     title: str
@@ -237,11 +247,12 @@ class EvaluationBenchmark:
             raise AgentProtocolError("evaluation manifest root must be an object")
         if data.get("format") != EVALUATION_FORMAT:
             raise AgentProtocolError("not an InferRef Agent evaluation manifest")
-        if data.get("format_version") != EVALUATION_VERSION:
+        if data.get("format_version") not in EVALUATION_READ_VERSIONS:
             raise AgentProtocolError(
                 f"unsupported evaluation format_version {data.get('format_version')!r}; "
-                f"expected {EVALUATION_VERSION!r}"
+                f"expected one of {', '.join(repr(v) for v in EVALUATION_READ_VERSIONS)}"
             )
+        format_version = data["format_version"]
         kind = data.get("kind", DEFAULT_BENCHMARK_KIND)
         if not isinstance(kind, str) or kind not in BENCHMARK_KINDS:
             raise AgentProtocolError(
@@ -309,6 +320,7 @@ class EvaluationBenchmark:
         return cls(
             source=source,
             source_sha256=hashlib.sha256(source_bytes).hexdigest(),
+            format_version=format_version,
             kind=kind,
             id=identifier,
             title=title,
@@ -1050,6 +1062,56 @@ def _canonical_json_sha256(payload: Any) -> str:
         payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def verify_attestation_digest(attestation: Any) -> bool:
+    """Verify the v0.6 canonical attestation digest; v0.5 has none."""
+
+    if not isinstance(attestation, Mapping):
+        return False
+    if (
+        "format" in attestation
+        and attestation.get("format") != ATTESTATION_FORMAT
+    ):
+        return False
+    version = attestation.get("format_version")
+    if version == "0.5":
+        return True
+    if version != ATTESTATION_VERSION:
+        return False
+    digest = attestation.get("attestation_sha256")
+    if not _is_sha256(digest):
+        return False
+    payload = {
+        key: value
+        for key, value in attestation.items()
+        if key != "attestation_sha256"
+    }
+    return digest == _canonical_json_sha256(payload)
+
+
+def load_checker_audit(path: Path, *, max_engine_runs: int) -> AuditLog:
+    """Lazily expose the no_inferref checker audit loader."""
+
+    from inferref.agent.ablation.checker import load_checker_audit as _loader
+
+    return _loader(path, max_engine_runs=max_engine_runs)
+
+
+def load_evaluation_report(path: str | Path) -> dict[str, Any]:
+    """Read an evaluation report in a supported format version."""
+
+    payload = json.loads(_read_regular_file(Path(path)).decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise AgentProtocolError("evaluation report root must be an object")
+    if payload.get("format") != EVALUATION_REPORT_FORMAT:
+        raise AgentProtocolError("not an InferRef Agent evaluation report")
+    if payload.get("format_version") not in EVALUATION_REPORT_READ_VERSIONS:
+        raise AgentProtocolError(
+            "unsupported evaluation report format_version "
+            f"{payload.get('format_version')!r}"
+        )
+    return payload
 
 
 def _is_sha256(value: Any) -> bool:

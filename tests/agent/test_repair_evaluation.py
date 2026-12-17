@@ -1146,7 +1146,7 @@ def test_development_attestation_omits_private_transcript_and_paths(
     assert all(agent["engine_patch"] for agent in attestation["agents"])
     assert all(agent["final_engine_sha256"] for agent in attestation["agents"])
     assert all(agent["raw_transcript_sha256"] for agent in attestation["agents"])
-    assert attestation["format_version"] == "0.5"
+    assert attestation["format_version"] == "0.6"
     assert attestation["attestation_level"] == "development"
     assert attestation["runner_mode"] == "custom_driver"
     assert attestation["repository"]["unchanged"] is True
@@ -1351,7 +1351,7 @@ def test_formal_attestation_level_requires_worker_and_bound_runner(
 
     assert development["attestation_level"] == "development"
     assert formal["attestation_level"] == "formal"
-    assert formal["format_version"] == "0.5"
+    assert formal["format_version"] == "0.6"
     assert formal["worker"] == _valid_worker_evidence()
     assert formal["agents"][0]["model"]["identity_level"] == "requested_only"
     assert formal["agents"][0]["runner"]["components_unchanged"] is True

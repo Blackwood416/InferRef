@@ -918,10 +918,66 @@ def cmd_agent_run_scenario(args: argparse.Namespace) -> int:
     return _agent_emit(response, args)
 
 
+class _ArmListAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        from inferref.agent.ablation.arms import ARMS
+
+        if getattr(namespace, "arm_supplied", False):
+            current = getattr(namespace, self.dest, None) or []
+        else:
+            current = []
+            namespace.arm_supplied = True
+        parsed = [item.strip() for item in str(values).split(",") if item.strip()]
+        if not parsed:
+            parser.error(f"argument {option_string}: at least one arm is required")
+        invalid = [item for item in parsed if item not in ARMS]
+        if invalid:
+            parser.error(
+                f"argument {option_string}: invalid choice: "
+                + ", ".join(repr(item) for item in invalid)
+                + " (choose from "
+                + ", ".join(repr(item) for item in ARMS)
+                + ")"
+            )
+        setattr(namespace, self.dest, [*current, *parsed])
+
+
+class _DiagnosticModeAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        namespace.diagnostic_mode_supplied = True
+
+
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer >= 1") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be an integer >= 1")
+    return parsed
+
+
 def cmd_agent_evaluate(args: argparse.Namespace) -> int:
+    from inferref.agent.ablation.arms import resolve_arms
     from inferref.agent.evaluation_host import evaluate_benchmark
 
     agents = tuple(item.strip() for item in args.agents.split(",") if item.strip())
+    if hasattr(args, "diagnostic_mode_supplied"):
+        diagnostic_mode = (
+            args.diagnostic_mode if args.diagnostic_mode_supplied else None
+        )
+    else:
+        diagnostic_mode = getattr(args, "diagnostic_mode", None)
+    if hasattr(args, "arm_supplied"):
+        arms = args.arm if args.arm_supplied else None
+    else:
+        arms = getattr(args, "arm", None)
+    try:
+        resolve_arms(arms, diagnostic_mode)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
     codex_config = None
     if args.codex_config:
         try:
@@ -942,7 +998,10 @@ def cmd_agent_evaluate(args: argparse.Namespace) -> int:
         claude_settings=args.claude_settings,
         claude_model=args.claude_model,
         public_attestation=args.public_attestation,
-        diagnostic_mode=args.diagnostic_mode,
+        diagnostic_mode=diagnostic_mode,
+        arms=arms,
+        repeats=getattr(args, "repeats", 1),
+        randomize_order=getattr(args, "randomize_order", False),
         codex_config=codex_config,
         codex_model=args.codex_model,
     )
@@ -1730,12 +1789,37 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     q.add_argument(
+        "--arm",
+        action=_ArmListAction,
+        default=["inferref_full"],
+        metavar="ARM",
+        help=(
+            "repeatable or comma-separated ablation arms: inferref_full, "
+            "inferref_status_only, no_inferref (default: inferref_full)"
+        ),
+    )
+    q.add_argument(
+        "--repeats",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="fresh isolated trials per (agent, arm) cell (default: 1)",
+    )
+    q.add_argument(
+        "--randomize-order",
+        action="store_true",
+        default=False,
+        help="shuffle trial execution order with the frozen deterministic seed",
+    )
+    q.add_argument(
         "--diagnostic-mode",
+        action=_DiagnosticModeAction,
         choices=("full", "status_only"),
         default="full",
         help=(
             "full returns tensor metrics and first-failure coordinates; "
-            "status_only returns PASS/FAIL status without element-level diagnostics"
+            "status_only returns PASS/FAIL status without element-level diagnostics; "
+            "must agree with --arm when both are supplied"
         ),
     )
     q.add_argument(
@@ -1746,7 +1830,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_json(q)
-    q.set_defaults(func=cmd_agent_evaluate)
+    q.set_defaults(
+        func=cmd_agent_evaluate,
+        diagnostic_mode_supplied=False,
+        arm_supplied=False,
+    )
 
     # Agent alignment subcommands
     from inferref.cli.align import register_align_subparsers
