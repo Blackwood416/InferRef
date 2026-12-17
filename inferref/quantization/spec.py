@@ -95,11 +95,23 @@ class QuantizationSpec:
             ("compute_dtype", "float32"), ("rounding", "none" if codebook_scheme else "nearest_even"),
             ("saturation", "none" if codebook_scheme else "clamp"),
         ):
-            # Keep the Wave 1 FP8 production metadata readable alongside M3.
-            if fp8 and name in ("rounding", "saturation") and getattr(self, name) == "none":
+            if fp8 and name in ("rounding", "saturation"):
                 continue
             if getattr(self, name) != supported:
                 raise QuantizationError(f"unsupported {name}: {getattr(self, name)!r}")
+        if fp8:
+            if self.rounding not in ("nearest_even", "none"):
+                raise QuantizationError(f"unsupported rounding: {self.rounding!r}")
+            if self.saturation not in ("clamp", "none"):
+                raise QuantizationError(f"unsupported saturation: {self.saturation!r}")
+            if (self.rounding, self.saturation) not in (
+                ("nearest_even", "clamp"),
+                ("none", "none"),
+            ):
+                raise QuantizationError(
+                    "unsupported FP8 rounding/saturation combination: "
+                    f"{self.rounding!r}/{self.saturation!r}"
+                )
         if not isinstance(self.logical_shape, tuple):
             raise QuantizationError("logical_shape must be an immutable tuple")
         for dim in self.logical_shape:

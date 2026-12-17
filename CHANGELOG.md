@@ -48,6 +48,10 @@ quantization and the matching C++ reader ABI.
   `topk`, `GatedDeltaNet`, `chunk_gated_delta_rule` and
   `recurrent_gated_delta_rule`, plus a deterministic SDPA + GDN + MoE hybrid
   fixture with contract-bound extraction and injected-bug tests.
+- `scaled-fp8-e5m2/v1` and rank-2 `per_block`/`block_shape` scaled FP8
+  descriptors with `linear/scaled-fp8/v1`, plus the
+  `linear/w8a8-int32-accum-bias/v1` contract and reference with float32 bias
+  added after the scale epilogue.
 
 ## 0.12.2 — 2026-11-13
 

@@ -192,11 +192,21 @@ def test_unknown_scheme_fails_closed():
 
 
 @pytest.mark.parametrize("scheme", SCHEMES)
-@pytest.mark.parametrize("rounding", ["none", "nearest_even"])
-@pytest.mark.parametrize("saturation", ["none", "clamp"])
+@pytest.mark.parametrize(
+    ("rounding", "saturation"), [("none", "none"), ("nearest_even", "clamp")]
+)
 def test_wave1_production_metadata_remains_readable(scheme, rounding, saturation):
     descriptor = replace(spec(scheme=scheme), rounding=rounding, saturation=saturation)
     assert QuantizationSpec.from_dict(descriptor.to_dict()) == descriptor
+
+
+@pytest.mark.parametrize("scheme", SCHEMES)
+@pytest.mark.parametrize(
+    ("rounding", "saturation"), [("none", "clamp"), ("nearest_even", "none")]
+)
+def test_mixed_fp8_rounding_saturation_rejected(scheme, rounding, saturation):
+    with pytest.raises(QuantizationError, match="rounding/saturation combination"):
+        replace(spec(scheme=scheme), rounding=rounding, saturation=saturation)
 
 
 @pytest.mark.parametrize("scheme", SCHEMES)
