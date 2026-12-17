@@ -32,6 +32,9 @@ quantization and the matching C++ reader ABI.
 - Engine Adapter v0.3 with optional `binary_paths` composite SHA-256
   fingerprinting, automatic binary engine-identity binding, and an opt-in
   shell-free `build` hook; v0.1/v0.2 adapters remain readable.
+- High-level MCP `inferref_verify_patch` tool with opt-in rebuild, unchanged-
+  binary warning, neighbor boundary verification and structured delta/
+  regression reporting.
 
 ## 0.12.2 — 2026-11-13
 

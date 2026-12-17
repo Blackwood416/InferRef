@@ -71,10 +71,20 @@ def resolve_active_failing_boundary(
     """Resolve the active failing boundary from narrowing or boundary state."""
 
     boundaries = snapshot.boundaries or {}
+
+    def _failing_key(key: str) -> tuple[int, int, str]:
+        if key.startswith("step:"):
+            # Prefer the isolated spatial boundary over its coarse step parent.
+            return (0 if "|" in key else 1, -len(key), key)
+        return (2, 0, key)
+
     failing = sorted(
-        key
-        for key, entry in boundaries.items()
-        if isinstance(entry, Mapping) and entry.get("state") == "failing"
+        (
+            key
+            for key, entry in boundaries.items()
+            if isinstance(entry, Mapping) and entry.get("state") == "failing"
+        ),
+        key=_failing_key,
     )
     narrowing = snapshot.narrowing if isinstance(snapshot.narrowing, Mapping) else {}
     for key in ("smallest_confirmed_failure", "current_failure"):
@@ -108,9 +118,14 @@ def ordered_step_ids(snapshot: AlignmentSnapshot) -> list[str]:
         path = scenario.get("path")
         if isinstance(path, (str, Path)) and str(path).strip():
             try:
+                from inferref.alignment.hashing import tree_sha256
                 from inferref.scenario.schema import load_scenario
 
-                loaded = load_scenario(Path(path).expanduser().resolve())
+                candidate = Path(path).expanduser().resolve()
+                expected = scenario.get("tree_sha256")
+                if expected and tree_sha256(candidate) != expected:
+                    raise ValueError("scenario digest mismatch")
+                loaded = load_scenario(candidate)
                 return [step.id for step in loaded.steps]
             except Exception:
                 pass
@@ -150,11 +165,11 @@ def _spatial_neighbors(
     neighbors: list[str] = []
     for parent_id in inventory.parent_ids(boundary.id):
         parent = inventory.resolve(parent_id)
-        if parent is not None:
+        if parent is not None and parent.kind in {"region", "op"}:
             neighbors.append(step_boundary_for_inventory(step_id, parent))
     for child_id in inventory.child_ids(boundary.id):
         child = inventory.resolve(child_id)
-        if child is not None:
+        if child is not None and child.kind in {"region", "op"}:
             neighbors.append(step_boundary_for_inventory(step_id, child))
     return neighbors
 
@@ -280,7 +295,7 @@ def previous_status(
     )
     if evidence is not None:
         return evidence.result
-    entry = (snapshot.boundaries or {}).get(boundary_id)
+    entry = _boundary_entry(snapshot.boundaries or {}, inventory, boundary_id)
     if isinstance(entry, Mapping):
         state = entry.get("state")
         if isinstance(state, str):

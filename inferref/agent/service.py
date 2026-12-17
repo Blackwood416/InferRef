@@ -1432,7 +1432,10 @@ def verify_patch(
             snap, inventory, failing_boundary, include_neighbors=include_neighbors
         )
 
-        evidence_values = list(store.evidence.values())
+        committed = getattr(store, "committed_evidence", None)
+        evidence_values = list(
+            committed.values() if isinstance(committed, Mapping) else store.evidence.values()
+        )
         order = evidence_order(store.events)
         prior_statuses = {
             bid: resolve_previous_status(
@@ -1463,6 +1466,19 @@ def verify_patch(
             raw_identity = failing_evidence.provenance.get("engine_identity")
             if isinstance(raw_identity, Mapping):
                 previous_identity = normalize_engine_identity(raw_identity)
+        failing_fixture = (
+            failing_evidence.fixture
+            if failing_evidence is not None
+            and isinstance(failing_evidence.fixture, Mapping)
+            else {}
+        )
+        fixture_kind = failing_fixture.get("kind")
+        if not isinstance(fixture_kind, str) or not fixture_kind:
+            fixture_kind = "reference_derived"
+        raw_fixture_tags = failing_fixture.get("tags", ())
+        fixture_tags = tuple(
+            item for item in raw_fixture_tags if isinstance(item, str)
+        ) if isinstance(raw_fixture_tags, (list, tuple)) else ()
 
         build_result: dict[str, Any] | None = None
         if rebuild:
@@ -1506,7 +1522,7 @@ def verify_patch(
         else:
             current_identity = resolve_engine_identity(engine_adapter)
 
-        binary_changed = False
+        binary_changed = True
         warning: str | None = None
         current_normalized = normalize_engine_identity(current_identity)
         if previous_identity is not None:
@@ -1527,12 +1543,18 @@ def verify_patch(
                     f"({current_normalized['revision']}); rebuild the engine before "
                     "re-verifying"
                 )
+        else:
+            warning = (
+                "no previous failing evidence to compare the binary fingerprint against"
+            )
 
         runner = AlignmentRunner(store, pkg, engine_adapter, inventory=inventory)
         results = runner.run(
             limit=len(selected_ids),
             boundary_ids=selected_ids,
             continue_on_fail=True,
+            fixture_kind=fixture_kind,
+            fixture_tags=fixture_tags,
         )
         result_by_boundary = {result.boundary: result for result in results}
         failing_result = result_by_boundary.get(failing_boundary)
@@ -1597,10 +1619,18 @@ def verify_patch(
         if response_status == "error":
             message = failing_result.error_message
             if not message and failing_result.evidence is not None:
-                message = str(
-                    failing_result.evidence.observations.get("comparison_status")
-                    or "failing boundary verification errored"
-                )
+                observations = failing_result.evidence.observations
+                raw_diagnostics = observations.get("diagnostics")
+                if isinstance(raw_diagnostics, (list, tuple)):
+                    for item in raw_diagnostics:
+                        if isinstance(item, Mapping) and isinstance(item.get("message"), str):
+                            message = item["message"]
+                            break
+                if not message:
+                    message = str(
+                        observations.get("comparison_status")
+                        or "failing boundary verification errored"
+                    )
             diagnostics = (
                 {
                     "severity": "error",

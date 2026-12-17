@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from inferref.agent.service import alignment_init, alignment_run, verify_patch
+from inferref.alignment.boundaries import inventory_boundaries
 from inferref.alignment.store import AlignmentStore
+from inferref.alignment.verify import (
+    resolve_active_failing_boundary,
+    select_verify_boundaries,
+)
 from inferref.ir.graph import Graph
 from inferref.ir.manifest import Manifest
 from inferref.ir.module import ModuleRecord
@@ -454,6 +460,27 @@ def _write_scenario(tmp_path: Path, num_steps: int = 3) -> Path:
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )
     return root
+
+
+def test_spatial_failing_boundary_is_preferred_and_module_parents_filtered(
+    tmp_path: Path,
+) -> None:
+    package = _make_trace(tmp_path / "trace")
+    inventory = inventory_boundaries(package)
+    snapshot = SimpleNamespace(
+        boundaries={
+            "step:1": {"state": "failing"},
+            "step:1|region:2": {"state": "failing"},
+        },
+        narrowing={},
+        scenario=None,
+    )
+    assert resolve_active_failing_boundary(snapshot, inventory) == "step:1|region:2"
+    selected = select_verify_boundaries(
+        snapshot, inventory, "step:1|region:2", include_neighbors=True
+    )
+    assert selected == ["step:1|region:2"]
+    assert not any("module:" in item for item in selected)
 
 
 def test_unchanged_binary_reports_false_and_warning(tmp_path: Path) -> None:
