@@ -27,6 +27,8 @@ QUANTIZATION_FEATURES = frozenset(
     for scheme in (*AFFINE_SCHEMES, *FP8_SCHEMES)
     for granularity in ("per_tensor", "per_axis", "per_group")
 ) | frozenset(
+    f"quantization/{scheme}/per_block" for scheme in FP8_SCHEMES
+) | frozenset(
     f"quantization/{scheme}/{granularity}"
     for scheme in LUT_SCHEMES
     for granularity in ("per_block", "per_group")
@@ -34,6 +36,7 @@ QUANTIZATION_FEATURES = frozenset(
     f"quantization/{scheme}" for scheme in LUT_SCHEMES
 } | {
     "quantization/nf4/v1/per_block",
+    "quantization/scaled-fp8/v1",
     # Contract-level capability (freeze §1): an engine that declares it can run
     # ``linear/w8a8-int32-accum/v1`` with the granularities it also declares.
     "quantization/w8a8-int32-accum/v1",

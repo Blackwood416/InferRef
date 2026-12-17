@@ -506,3 +506,52 @@ def test_preflight_accepts_an_adapter_wide_w8a8_token_without_a_refinement(
     # The probe command declines to run, so reaching execution proves preflight passed.
     assert result["status"] == "execution_error"
     assert result["execution"] is not None
+
+
+# -- M3 bias contract ------------------------------------------------------
+
+BIAS_CONTRACT = "linear/w8a8-int32-accum-bias/v1"
+
+
+@pytest.mark.parametrize(("x_granularity", "w_granularity"), [
+    ("per_tensor", "per_tensor"), ("per_axis", "per_axis"),
+    ("per_group", "per_group"), ("per_group", "per_tensor"), ("per_axis", "per_group"),
+])
+def test_bias_contract_reuses_w8a8_operands_and_float32_output(x_granularity, w_granularity):
+    inputs = {**_operands(x_granularity, w_granularity, group_size=2, asymmetric=True),
+              "bias": _tensor([N_SIZE])}
+    contract = get_contract(BIAS_CONTRACT)
+    assert contract.inputs == ("x", "weight", "bias")
+    assert contract.outputs == ("y",) and contract.features == (W8A8_FEATURE,)
+    assert contract_boundary_issues(BIAS_CONTRACT, inputs, {"y": _tensor([M_SIZE, N_SIZE])}) == []
+    for dtype in ("float16", "bfloat16", "int8"):
+        assert contract_boundary_issues(BIAS_CONTRACT, inputs, {"y": _tensor([M_SIZE, N_SIZE], dtype)})
+    assert contract_boundary_issues(BIAS_CONTRACT, inputs, {"y": _tensor([N_SIZE, M_SIZE])})
+    assert contract_boundary_issues(BIAS_CONTRACT, inputs, {"y": {**_tensor([M_SIZE, N_SIZE]), "quantization": {}}})
+
+
+@pytest.mark.parametrize("bias", [None, _tensor([N_SIZE], "float16"), _tensor([N_SIZE + 1]),
+    _tensor([1, N_SIZE]), {**_tensor([N_SIZE]), "quantization": {}}])
+def test_bias_contract_rejects_malformed_bias(bias):
+    assert contract_input_issues(BIAS_CONTRACT, {**_operands(), "bias": bias})
+
+
+def test_bias_contract_requires_bias_and_keeps_operand_validation():
+    assert contract_input_issues(BIAS_CONTRACT, _operands())
+    inputs = {**_operands(), "bias": _tensor([N_SIZE])}
+    for role in ("x", "weight"):
+        assert contract_input_issues(BIAS_CONTRACT, {**inputs, role: None})
+        assert contract_input_issues(BIAS_CONTRACT, {**inputs, role: _tensor([M_SIZE, K_SIZE])})
+        assert contract_input_issues(BIAS_CONTRACT, {name: value for name, value in inputs.items() if name != role})
+    inputs = {**_operands("per_group", "per_group", group_size=2), "bias": _tensor([N_SIZE])}
+    inputs["weight"] = _quantized(_spec((N_SIZE, K_SIZE), "per_group", group_size=3))
+    assert contract_input_issues(BIAS_CONTRACT, inputs)
+
+
+def test_bias_contract_requirements_preserve_w8a8_feature_tokens():
+    inputs = {**_operands("per_axis", "per_group", group_size=2), "bias": _tensor([N_SIZE])}
+    manifest = {"inputs": [{"name": name, **item} for name, item in inputs.items()],
+                "outputs": [{"name": "y", **_tensor([M_SIZE, N_SIZE])}], "nodes": []}
+    requirements = contract_requirements(manifest, BIAS_CONTRACT)
+    assert requirements["features"] == [PER_AXIS, PER_GROUP, W8A8_FEATURE]
+    assert requirements["dtypes"] == ["float32", "int8"]

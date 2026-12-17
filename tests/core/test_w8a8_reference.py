@@ -16,6 +16,7 @@ import pytest
 from inferref.quantization import (
     QuantizationError,
     QuantizationSpec,
+    linear_w8a8_int32_bias_reference,
     linear_w8a8_int32_reference,
 )
 from inferref.tensor import codec
@@ -617,3 +618,66 @@ def test_injected_reversed_group_order_is_detected():
     reversed_order = oracle_float32(case, sums, order=-1)
     np.testing.assert_array_equal(actual, ascending)
     assert not np.array_equal(ascending, reversed_order)
+
+
+# --------------------------------------------------------- M3 bias extension
+
+
+def run_bias(case, bias):
+    return linear_w8a8_int32_bias_reference(
+        case.inputs, case.input_spec, case.weights, case.weight_spec, bias, values=case.values)
+
+
+@pytest.mark.parametrize("name", list(POSITIVE_CASES))
+def test_bias_extension_preserves_frozen_group_sum_and_epilogue(name):
+    case = POSITIVE_CASES[name]()
+    bias = np.arange(case.weights.shape[0], dtype=np.float32) / 8 + np.float32(0.5)
+    expected = oracle_float32(case, oracle_group_sums(case)) + bias
+    actual = run_bias(case, bias)
+    np.testing.assert_array_equal(actual, expected)
+    assert actual.dtype == np.float32 and actual.flags.c_contiguous
+    np.testing.assert_array_equal(run_bias(case, np.zeros_like(bias)), run(case))
+
+
+def test_bias_is_added_after_all_groups_and_scale_epilogue():
+    case = make_case([[1, 1]], [[1, 1]], x_scale=[[2.0**24, 1.0]],
+        w_scale=[[1.0, 1.0]], x_granularity="per_group", w_granularity="per_group", group_size=1)
+    bias = np.array([-2.0**24], np.float32)
+    actual = run_bias(case, bias)
+    np.testing.assert_array_equal(actual, [[0.0]])
+    # Starting y with bias lets the otherwise rounded-away second group survive.
+    buggy = bias.reshape(1, 1).copy()
+    for group, acc in enumerate(oracle_group_sums(case)):
+        buggy += acc.astype(np.float32) * (case.x_scale[:, group, None] * case.w_scale[None, :, group])
+    np.testing.assert_array_equal(buggy, [[1.0]])
+    assert not np.array_equal(actual, buggy)
+
+
+def test_bias_is_not_scaled_with_integer_accumulator():
+    case = make_case([[2]], [[3]], x_scale=[[0.5]], w_scale=[[0.25]])
+    actual = run_bias(case, np.array([1.0], np.float32))
+    np.testing.assert_array_equal(actual, [[1.75]])
+    assert actual[0, 0] != np.float32((6 + 1) * 0.125)
+
+
+@pytest.mark.parametrize("bias", [np.array([np.inf], np.float32), np.array([np.nan], np.float32),
+    np.array([1], np.float64), np.array([[1]], np.float32), np.array([1, 2], np.float32), None])
+def test_bias_requires_finite_float32_vector_of_output_width(bias):
+    case = make_case([[1]], [[1]], x_scale=[[1]], w_scale=[[1]])
+    with pytest.raises(QuantizationError, match="bias"):
+        run_bias(case, bias)
+
+
+def test_bias_extension_rejects_int32_and_epilogue_overflow():
+    with pytest.raises(QuantizationError, match="int32 accumulation overflow in group 0"):
+        run_bias(overflow_case(), np.zeros(1, np.float32))
+    case = make_case([[32]], [[32]], x_scale=[[1e20]], w_scale=[[1e20]])
+    with pytest.raises(QuantizationError, match="non-finite W8A8 output"):
+        run_bias(case, np.zeros(1, np.float32))
+
+
+def test_bias_add_overflow_is_rejected_after_finite_epilogue():
+    case = make_case([[1]], [[1]], x_scale=[[np.finfo(np.float32).max]], w_scale=[[1]])
+    assert np.isfinite(run(case)).all()
+    with pytest.raises(QuantizationError, match="non-finite W8A8 output after bias"):
+        run_bias(case, np.array([np.finfo(np.float32).max], np.float32))

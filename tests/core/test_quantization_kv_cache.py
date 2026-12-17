@@ -145,16 +145,12 @@ def test_scaled_fp8_descriptor_roundtrip_and_parameter_shapes():
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"scheme": "scaled-fp8-e5m2/v1", "storage_dtype": "float8_e5m2"},
         {"scheme": "scaled-fp8-e4m3fn/v1", "storage_dtype": "int8"},
         {"scheme": "scaled-fp8-e4m3fn/v1", "storage_dtype": "float8_e4m3fn", "compute_dtype": "float16"},
         {"scheme": "scaled-fp8-e4m3fn/v1", "storage_dtype": "float8_e4m3fn", "rounding": "nearest_away"},
         {"scheme": "scaled-fp8-e4m3fn/v1", "storage_dtype": "float8_e4m3fn", "saturation": "wrap"},
         {"scheme": "scaled-fp8-e4m3fn/v1", "storage_dtype": "float8_e4m3fn", "granularity": "per_block", "group_size": 4},
-        {"scheme": "scaled-fp8-e4m3fn/v1", "storage_dtype": "float8_e4m3fn", "granularity": "per_axis", "axis": 0},
-        {"scheme": "scaled-fp8-e4m3fn/v1", "storage_dtype": "float8_e4m3fn", "granularity": "per_axis", "axis": 3},
         {"scheme": "scaled-fp8-e4m3fn/v1", "storage_dtype": "float8_e4m3fn", "granularity": "per_axis"},
-        {"scheme": "scaled-fp8-e4m3fn/v1", "storage_dtype": "float8_e4m3fn", "granularity": "per_group", "axis": 2, "group_size": 2},
         {"scheme": "scaled-fp8-e4m3fn/v1", "storage_dtype": "float8_e4m3fn", "granularity": "per_group", "axis": 3, "group_size": 0},
         {"scheme": "scaled-fp8-e4m3fn/v1", "storage_dtype": "float8_e4m3fn", "granularity": "per_group", "axis": 3, "group_size": True},
         {"scheme": "scaled-fp8-e4m3fn/v1", "storage_dtype": "float8_e4m3fn", "zero_point_value_id": 2},
@@ -169,14 +165,13 @@ def test_scaled_fp8_descriptor_rejects_unsupported_fields(kwargs):
         QuantizationSpec(**base)
 
 
-def test_scaled_fp8_from_dict_rejects_block_shape_and_e5m2():
+def test_scaled_fp8_from_dict_rejects_non_block_shape_and_accepts_e5m2():
     data = fp8_spec((1, 2, 4, 8)).to_dict()
     with pytest.raises(QuantizationError):
         QuantizationSpec.from_dict({**data, "block_shape": [1, 128]})
-    with pytest.raises(QuantizationError):
-        QuantizationSpec.from_dict(
-            {**data, "scheme": "scaled-fp8-e5m2/v1", "storage_dtype": "float8_e5m2"}
-        )
+    assert QuantizationSpec.from_dict(
+        {**data, "scheme": "scaled-fp8-e5m2/v1", "storage_dtype": "float8_e5m2"}
+    ).storage_dtype == "float8_e5m2"
 
 
 def test_encode_e4m3fn_roundtrip_rounding_and_saturation():

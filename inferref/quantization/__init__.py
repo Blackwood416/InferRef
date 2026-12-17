@@ -32,6 +32,8 @@ if TYPE_CHECKING:
         linear_lut_q2_reference,
         linear_nf4_bf16_reference,
         linear_nf4_reference,
+        linear_scaled_fp8_reference,
+        linear_w8a8_int32_bias_reference,
         linear_w8a8_int32_reference,
         quantization_fingerprint,
         quantize_affine,
@@ -70,6 +72,7 @@ def __getattr__(name: str):
     if name in {"dequantize", "dequantize_affine", "dequantize_fp8", "dequantize_lut", "linear_nf4_reference", "linear_int8_reference", "linear_int4_reference",
                 "linear_nf4_bf16_reference", "linear_int4_bf16_reference",
                 "linear_lut_q2_reference", "linear_lut_q2_bf16_reference",
+                "linear_scaled_fp8_reference", "linear_w8a8_int32_bias_reference",
                 "linear_w8a8_int32_reference",
                 "quantization_fingerprint", "quantize_affine"}:
         from inferref.quantization import reference
@@ -102,6 +105,8 @@ __all__ = [
     "linear_lut_q2_reference",
     "linear_nf4_bf16_reference",
     "linear_nf4_reference",
+    "linear_scaled_fp8_reference",
+    "linear_w8a8_int32_bias_reference",
     "linear_w8a8_int32_reference",
     "max_abs_error",
     "quantization_fingerprint",

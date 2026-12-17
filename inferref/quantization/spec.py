@@ -13,8 +13,10 @@ FORMAT = "inferref-quantization"
 FORMAT_VERSION = "1.0"
 SCHEME = "affine-int8/v1"
 AFFINE_SCHEMES = {"affine-int8/v1": "int8", "affine-int4/v1": "int4", "affine-uint4/v1": "uint4"}
-#: Wave 1 minimal scaled-FP8 descriptor; e5m2 and per_block belong to M3.
-FP8_SCHEMES = {"scaled-fp8-e4m3fn/v1": "float8_e4m3fn"}
+FP8_SCHEMES = {
+    "scaled-fp8-e4m3fn/v1": "float8_e4m3fn",
+    "scaled-fp8-e5m2/v1": "float8_e5m2",
+}
 #: Generalized LUT codebook schemes and their fixed codebook lengths.
 LUT_SCHEMES = {"lut-q2/v1": "uint2", "lut-q4/v1": "uint4"}
 LUT_CODEBOOK_LENGTHS = {"lut-q2/v1": 4, "lut-q4/v1": 16}
@@ -73,6 +75,7 @@ class QuantizationSpec:
     saturation: str = "clamp"
     codebook_value_id: int | None = None
     codebook: str | None = None
+    block_shape: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         nf4 = self.scheme == "nf4/v1"
@@ -92,6 +95,9 @@ class QuantizationSpec:
             ("compute_dtype", "float32"), ("rounding", "none" if codebook_scheme else "nearest_even"),
             ("saturation", "none" if codebook_scheme else "clamp"),
         ):
+            # Keep the Wave 1 FP8 production metadata readable alongside M3.
+            if fp8 and name in ("rounding", "saturation") and getattr(self, name) == "none":
+                continue
             if getattr(self, name) != supported:
                 raise QuantizationError(f"unsupported {name}: {getattr(self, name)!r}")
         if not isinstance(self.logical_shape, tuple):
@@ -99,6 +105,13 @@ class QuantizationSpec:
         for dim in self.logical_shape:
             _integer(dim, "logical_shape dimension")
         _integer(self.scale_value_id, "scale_value_id")
+        if self.block_shape is not None:
+            if not fp8 or self.granularity != "per_block":
+                raise QuantizationError("block_shape requires scaled FP8 per_block")
+            if not isinstance(self.block_shape, tuple) or len(self.block_shape) != 2:
+                raise QuantizationError("block_shape must be a tuple of two positive integers")
+            for dim in self.block_shape:
+                _integer(dim, "block_shape dimension", minimum=1)
         if nf4:
             _integer(self.codebook_value_id, "codebook_value_id")
             if self.codebook_value_id == self.scale_value_id or self.codebook != "bitsandbytes-nf4/v1":
@@ -126,24 +139,27 @@ class QuantizationSpec:
                 raise QuantizationError("scaled FP8 requires a null zero point")
             if self.codebook_value_id is not None or self.codebook is not None:
                 raise QuantizationError("scaled FP8 cannot declare a codebook")
-            if self.granularity not in ("per_tensor", "per_axis", "per_group"):
+            for dim in self.logical_shape:
+                _integer(dim, "scaled FP8 logical_shape dimension", minimum=1)
+            if self.granularity not in ("per_tensor", "per_axis", "per_group", "per_block"):
                 raise QuantizationError(f"unsupported granularity: {self.granularity!r}")
-            if self.granularity == "per_tensor":
+            if self.granularity in ("per_tensor", "per_block"):
                 if self.axis is not None or self.group_size is not None:
-                    raise QuantizationError("per_tensor requires axis=null and group_size=null")
-            elif self.granularity == "per_axis":
-                if type(self.axis) is not int or self.axis not in (1, 2):
-                    raise QuantizationError("scaled FP8 per_axis requires axis 1 or 2")
-                if self.group_size is not None:
-                    raise QuantizationError("per_axis requires group_size=null")
-                if self.axis >= len(self.logical_shape):
-                    raise QuantizationError("axis must be less than the logical rank")
+                    raise QuantizationError(f"{self.granularity} requires axis=null and group_size=null")
+                if self.granularity == "per_block":
+                    if len(self.logical_shape) != 2:
+                        raise QuantizationError("scaled FP8 per_block requires rank 2")
+                    if self.block_shape is None:
+                        object.__setattr__(self, "block_shape", (1, self.logical_shape[1]))
             else:
-                if type(self.axis) is not int or self.axis != 3:
-                    raise QuantizationError("scaled FP8 per_group requires axis 3")
+                _integer(self.axis, "axis")
                 if self.axis >= len(self.logical_shape):
                     raise QuantizationError("axis must be less than the logical rank")
-                _integer(self.group_size, "group_size", minimum=1)
+                if self.granularity == "per_axis":
+                    if self.group_size is not None:
+                        raise QuantizationError("per_axis requires group_size=null")
+                else:
+                    _integer(self.group_size, "group_size", minimum=1)
             return
         if self.codebook_value_id is not None or self.codebook is not None:
             raise QuantizationError("affine quantization cannot declare a codebook")
@@ -170,7 +186,7 @@ class QuantizationSpec:
     def code_range(self) -> tuple[int, int]:
         return {"int8": (-128, 127), "int4": (-8, 7), "uint4": (0, 15),
                 "int2": (-2, 1), "uint2": (0, 3),
-                "float8_e4m3fn": (0, 255)}[self.storage_dtype]
+                "float8_e4m3fn": (0, 255), "float8_e5m2": (0, 255)}[self.storage_dtype]
 
     @property
     def zero_point_dtype(self) -> str:
@@ -191,6 +207,10 @@ class QuantizationSpec:
                 numel *= dim
             assert self.group_size is not None
             return ((numel + self.group_size - 1) // self.group_size,)
+        if self.scheme in FP8_SCHEMES and self.granularity == "per_block":
+            assert self.block_shape is not None
+            return tuple((dim + block - 1) // block
+                         for dim, block in zip(self.logical_shape, self.block_shape, strict=True))
         if self.granularity == "per_tensor":
             return ()
         assert self.axis is not None
@@ -210,8 +230,9 @@ class QuantizationSpec:
         return (self.scale_value_id, self.zero_point_value_id)
 
     def to_dict(self) -> dict[str, Any]:
-        """Canonical descriptor: defaults and nulls remain explicit on the wire."""
+        """Canonical descriptor; optional block_shape is omitted when null."""
         return {
+            **({"block_shape": list(self.block_shape)} if self.block_shape is not None else {}),
             "format": FORMAT,
             "format_version": FORMAT_VERSION,
             "scheme": self.scheme,
@@ -240,6 +261,8 @@ class QuantizationSpec:
         }
         if _is_codebook_scheme(data.get("scheme")):
             expected.update(("codebook_value_id", "codebook"))
+        if "block_shape" in data:
+            expected.add("block_shape")
         if set(data) != expected:
             raise QuantizationError(
                 f"quantization fields differ: missing={sorted(expected - set(data))}, "
@@ -251,4 +274,8 @@ class QuantizationSpec:
             raise QuantizationError("logical_shape must be a JSON array")
         fields = {k: v for k, v in data.items() if k not in ("format", "format_version")}
         fields["logical_shape"] = tuple(data["logical_shape"])
+        if data.get("block_shape") is not None:
+            if not isinstance(data["block_shape"], list):
+                raise QuantizationError("block_shape must be a JSON array")
+            fields["block_shape"] = tuple(data["block_shape"])
         return cls(**fields)

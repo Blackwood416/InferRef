@@ -513,6 +513,67 @@ def _w8a8_relation(inputs, outputs) -> Sequence[str]:
     return []
 
 
+def _scaled_fp8_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
+    from inferref.quantization.spec import (
+        FP8_SCHEMES,
+        QuantizationError,
+        QuantizationSpec,
+    )
+
+    specs = {}
+    issues = ["scaled FP8 v1 has no bias"] if "bias" in inputs else []
+    for label in ("x", "weight"):
+        record = inputs.get(label)
+        if not isinstance(record, dict):
+            issues.append(f"{label} must be a tensor")
+            continue
+        try:
+            spec = QuantizationSpec.from_dict(record.get("quantization"))
+        except QuantizationError as exc:
+            issues.append(f"{label} quantization descriptor is invalid: {exc}")
+            continue
+        if spec.scheme not in FP8_SCHEMES or record.get("dtype") != spec.storage_dtype:
+            issues.append(f"{label} must use a scaled FP8 scheme with matching storage dtype")
+        elif len(spec.logical_shape) != 2:
+            issues.append(f"{label} must be rank 2 [rows, K]")
+        elif _shape(record) != list(spec.logical_shape):
+            issues.append(f"{label} shape must equal its quantization logical_shape")
+        else:
+            specs[label] = spec
+    if len(specs) == 2 and specs["x"].logical_shape[1] != specs["weight"].logical_shape[1]:
+        issues.append("x and weight must agree on the reduction size K")
+    return issues
+
+
+_scaled_fp8_inputs._inferref_dtype_checked = True  # type: ignore[attr-defined]
+
+
+def _scaled_fp8_relation(inputs, outputs) -> Sequence[str]:
+    y = outputs.get("y", {})
+    if y.get("dtype") not in ("float32", "float16", "bfloat16") or "quantization" in y:
+        return ["scaled FP8 y must be ordinary float32, float16 or bfloat16"]
+    return _linear_output_shape_issues(inputs, outputs)
+
+
+def _w8a8_bias_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
+    issues = list(_w8a8_inputs(inputs))
+    bias = inputs.get("bias", {})
+    if not isinstance(bias, dict) or bias.get("dtype") != "float32" or "quantization" in bias:
+        issues.append("bias must be an ordinary float32 tensor")
+        return issues
+    shape = _shape(bias)
+    weight = inputs.get("weight")
+    out_features = _linear_out_features(weight) if isinstance(weight, dict) else None
+    if shape is None or len(shape) != 1:
+        issues.append("bias must have rank 1 with shape [N]")
+    elif out_features is not None and shape[0] != out_features:
+        issues.append("bias length must equal weight out_features")
+    return issues
+
+
+_w8a8_bias_inputs._inferref_dtype_checked = True  # type: ignore[attr-defined]
+
+
 def _y_output_issues(outputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
     """Shared non-empty shape/dtype check for ``y`` outputs that mirror ``x``.
 
@@ -1570,6 +1631,18 @@ def _build_builtin_contracts() -> tuple[ExecutableContract, ...]:
                     validate_inputs=_w8a8_inputs, validate_relation=_w8a8_relation,
                     features=("quantization/w8a8-int32-accum/v1",),
                     description="int8xint8 per-group int32 accumulation, float32 epilogue, no bias",
+                ),
+                ExecutableContract(
+                    id="linear/scaled-fp8/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_scaled_fp8_inputs, validate_relation=_scaled_fp8_relation,
+                    features=("quantization/scaled-fp8/v1",),
+                    description="Scaled FP8 operands, float32 dequant/matmul, one output cast; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/w8a8-int32-accum-bias/v1", inputs=("x", "weight", "bias"), outputs=("y",),
+                    validate_inputs=_w8a8_bias_inputs, validate_relation=_w8a8_relation,
+                    features=("quantization/w8a8-int32-accum/v1",),
+                    description="int8xint8 per-group int32 accumulation, float32 scale epilogue then float32 bias",
                 ),
                 ExecutableContract(
                     id="rmsnorm/last-dim/v1",

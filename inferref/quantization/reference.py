@@ -61,6 +61,11 @@ def _expand(data: np.ndarray, spec: QuantizationSpec) -> np.ndarray:
         # temporary allocation for a tensor whose last group is very short.
         indices = np.arange(spec.logical_shape[spec.axis], dtype=np.int64) // spec.group_size
         data = np.take(data, indices, axis=spec.axis)
+    elif spec.scheme in FP8_SCHEMES and spec.granularity == "per_block":
+        assert spec.block_shape is not None
+        rows = np.arange(spec.logical_shape[0]) // spec.block_shape[0]
+        cols = np.arange(spec.logical_shape[1]) // spec.block_shape[1]
+        data = data[rows[:, None], cols[None, :]]
     return np.broadcast_to(data, spec.logical_shape)
 
 
@@ -123,7 +128,7 @@ def _fp8_parameters(spec: QuantizationSpec, values: Mapping[int, TensorView]) ->
     if not isinstance(spec, QuantizationSpec):
         raise QuantizationError("spec must be a validated QuantizationSpec")
     if spec.scheme not in FP8_SCHEMES:
-        raise QuantizationError("scaled FP8 requires scaled-fp8-e4m3fn/v1")
+        raise QuantizationError("scaled FP8 requires an explicit supported FP8 scheme")
     if spec.zero_point_value_id is not None or spec.codebook_value_id is not None:
         raise QuantizationError("scaled FP8 supports only symmetric scale multiplication")
     scale = _parameter(values, spec.scale_value_id, "float32", spec.parameter_shape, "scale")
@@ -135,13 +140,13 @@ def _fp8_parameters(spec: QuantizationSpec, values: Mapping[int, TensorView]) ->
 def dequantize_fp8(
     codes: TensorView, spec: QuantizationSpec, *, values: Mapping[int, TensorView],
 ) -> np.ndarray:
-    """Decode E4M3FN codes and multiply by broadcast scale in float32.
+    """Decode E4M3FN/E5M2 codes and multiply by broadcast scale in float32.
 
     Non-finite decoded codes and non-positive scales fail closed.
     """
     scale = _fp8_parameters(spec, values)
-    raw = _tensor(codes, "float8_e4m3fn", spec.logical_shape, "codes")
-    decoded = float8_bytes_to_float32(raw, "float8_e4m3fn")
+    raw = _tensor(codes, spec.storage_dtype, spec.logical_shape, "codes")
+    decoded = float8_bytes_to_float32(raw, spec.storage_dtype)
     if not np.all(np.isfinite(decoded)):
         raise QuantizationError("FP8 codes must decode to finite values")
     try:
@@ -152,6 +157,47 @@ def dequantize_fp8(
     if not np.all(np.isfinite(result)):
         raise QuantizationError("FP8 dequantization produced nonfinite float32")
     return result
+
+
+def linear_scaled_fp8_reference(
+    inputs: TensorView, input_spec: QuantizationSpec,
+    weights: TensorView, weight_spec: QuantizationSpec, *,
+    values: Mapping[int, TensorView], output_dtype: str = "float32",
+) -> np.ndarray:
+    """Scaled FP8 rank-2 operands, float32 matmul, one output conversion.
+
+    Bfloat16 output uses uint16 bit patterns, matching the tensor codec.
+    """
+    if output_dtype not in ("float32", "float16", "bfloat16"):
+        raise QuantizationError("scaled FP8 output must be float32, float16 or bfloat16")
+    for spec in (input_spec, weight_spec):
+        if not isinstance(spec, QuantizationSpec) or spec.scheme not in FP8_SCHEMES:
+            raise QuantizationError("scaled FP8 Linear requires explicit FP8 descriptors")
+        if len(spec.logical_shape) != 2:
+            raise QuantizationError("scaled FP8 Linear operands must be rank 2")
+    if input_spec.logical_shape[1] != weight_spec.logical_shape[1]:
+        raise QuantizationError("scaled FP8 Linear reduction size mismatch")
+    inputs32 = dequantize_fp8(inputs, input_spec, values=values)
+    weights32 = dequantize_fp8(weights, weight_spec, values=values)
+    try:
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            result = inputs32 @ weights32.T
+    except FloatingPointError:
+        raise QuantizationError("scaled FP8 Linear non-finite float32 output") from None
+    if not np.all(np.isfinite(result)):
+        raise QuantizationError("scaled FP8 Linear non-finite float32 output")
+    if output_dtype == "float32":
+        return result
+    if output_dtype == "bfloat16":
+        encoded = float32_to_bfloat16_bytes(result)
+        if not np.all(np.isfinite(bfloat16_bytes_to_float32(encoded))):
+            raise QuantizationError("scaled FP8 Linear output overflow in bfloat16")
+        return encoded
+    try:
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            return result.astype(np.float16)
+    except FloatingPointError:
+        raise QuantizationError("scaled FP8 Linear output overflow in float16") from None
 
 
 def dequantize_lut(codes, spec, *, values):
@@ -351,6 +397,25 @@ def linear_w8a8_int32_reference(
     if not np.all(np.isfinite(y)):
         raise QuantizationError("non-finite W8A8 output")
     return y
+
+
+def linear_w8a8_int32_bias_reference(
+    inputs: TensorView, input_spec: QuantizationSpec,
+    weights: TensorView, weight_spec: QuantizationSpec, bias: np.ndarray, *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
+    """Frozen W8A8 accumulation/scale epilogue, then a float32 bias add."""
+    _validate_w8a8_descriptor(weight_spec, "W8A8 weight")
+    bias = _float32(bias, (weight_spec.logical_shape[0],), "bias")
+    result = linear_w8a8_int32_reference(inputs, input_spec, weights, weight_spec, values=values)
+    try:
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            result += bias
+    except FloatingPointError:
+        raise QuantizationError("non-finite W8A8 output after bias") from None
+    if not np.all(np.isfinite(result)):
+        raise QuantizationError("non-finite W8A8 output after bias")
+    return result
 
 
 def linear_int4_reference(

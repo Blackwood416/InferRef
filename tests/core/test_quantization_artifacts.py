@@ -430,7 +430,7 @@ def test_quantization_features_register_fp8_and_kv_cache_tokens() -> None:
     ):
         assert token in QUANTIZATION_FEATURES
         assert token in FEATURE_VOCABULARY
-    assert "quantization/scaled-fp8-e5m2/v1/per_tensor" not in QUANTIZATION_FEATURES
+    assert "quantization/scaled-fp8-e5m2/v1/per_tensor" in QUANTIZATION_FEATURES
     spec = QuantizationSpec(
         logical_shape=(1, 2, 4, 8),
         scale_value_id=1,
