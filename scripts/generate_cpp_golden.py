@@ -724,13 +724,26 @@ def main() -> int:
             if original != rewritten:
                 raise RuntimeError(f"C++ FP8 roundtrip changed wire bytes: {dtype}")
 
-    for dtype, carrier in (("int4", "int8"), ("uint4", "uint8")):
-        values = np.array([value for byte in range(256) for value in (byte % 16, byte // 16)], dtype=np.uint8)
-        if dtype == "int4":
-            values = values.astype(np.int8)
-            values[values >= 8] -= 16
+    for dtype, carrier, bits in (
+        ("int4", "int8", 4),
+        ("uint4", "uint8", 4),
+        ("int2", "int8", 2),
+        ("uint2", "uint8", 2),
+    ):
+        mask = (1 << bits) - 1
+        per_byte = 8 // bits
+        signed = dtype.startswith("int")
+        values = []
+        for byte in range(256):
+            for slot in range(per_byte):
+                code = (byte >> (bits * slot)) & mask
+                if signed and code >= (1 << (bits - 1)):
+                    code -= 1 << bits
+                values.append(code)
+        values = np.array(values, dtype=carrier)
+        scalar = {"int2": 1, "uint2": 3}.get(dtype, 7)
         for label, codes in (("pairs", values), ("odd", values[:31]),
-                             ("scalar", np.array(7, dtype=carrier)),
+                             ("scalar", np.array(scalar, dtype=carrier)),
                              ("empty", np.empty((2, 0), dtype=carrier))):
             source = codec.write_array(output / f"{dtype}.{label}.irtensor", codes, dtype=dtype)
             if args.packed_selftest:

@@ -3,6 +3,30 @@
 User-facing changes belong here. Historical implementation evidence remains in
 [development status](docs/dev/status/README.md).
 
+## Unreleased — 0.13.0
+
+0.13.0 expands quantization coverage and the closed-loop Agent/alignment
+infrastructure. Wave 1 adds quantized KV-cache contracts, 2-bit/LUT
+quantization and the matching C++ reader ABI.
+
+### Added
+
+- Quantized KV-cache contracts `kv-cache/quantized-append/v1` and
+  `attention/sdpa-gqa-quant-kv/v1`, with numpy-only reference arithmetic,
+  GQA head expansion, optional mask/scale, and the
+  `quantization/kv-cache/v1` preflight feature.
+- Minimal `scaled-fp8-e4m3fn/v1` quantization descriptor with
+  per-tensor/per-axis/per-group scales, including C++ bit-exact
+  dequantization.
+- Scenario drift tracking for reference-vs-quantized KV trajectories,
+  recording per-step cosine similarity, max absolute error and L2 drift.
+- Frozen `.irtensor` wire codes `int2` (20) and `uint2` (21), LSB-first
+  sub-byte packing, and `lut-q2/v1`/`lut-q4/v1` codebook quantization with
+  `linear/lut-q2-w2a16/v1` and `linear/lut-q2-w2a16-bf16/v1` contracts.
+- C++ `Testcase::Load`/`DequantizeInputToFloat32` support and deterministic
+  Python/C++ float32 bit-pattern goldens for LUT, scaled FP8 and KV-shaped
+  quantized inputs.
+
 ## 0.12.2 — 2026-11-13
 
 Patch release that refreshes the PyPI project page and install metadata. There
