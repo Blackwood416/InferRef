@@ -93,6 +93,7 @@ Owner: Python core developer. Branch `feat/0.13-m1-kv`. Depends on W0.
 Exclusive files:
 
 - `inferref/quantization/kv_cache.py` (new)
+- `inferref/quantization/spec.py` (minimal `scaled-fp8-e4m3fn/v1` descriptor)
 - `inferref/quantization/__init__.py`
 - `inferref/quantization/reference.py` (shared quantize/dequantize helpers
   only if needed)
