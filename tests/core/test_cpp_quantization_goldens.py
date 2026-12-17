@@ -19,13 +19,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from inferref.quantization import QuantizationSpec, dequantize
+from inferref.quantization import QuantizationError, QuantizationSpec, dequantize
 from inferref.tensor import codec
 from inferref.testcase.validate import validate_testcase
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = REPO_ROOT / "scripts" / "generate_cpp_golden.py"
 FIXTURE_ROOT = REPO_ROOT / "tests" / "fixtures" / "cpp_quantization_goldens"
+SCALED_FP8_SCHEMES = ("scaled-fp8-e4m3fn/v1", "scaled-fp8-e5m2/v1")
+SCALED_FP8_GRANULARITIES = ("per_tensor", "per_axis", "per_group", "per_block")
 
 
 def _generate(destination: Path) -> Path:
@@ -134,6 +136,208 @@ def test_goldens_match_python_reference() -> None:
             int(bits)
             for bits in np.ascontiguousarray(reference.data).reshape(-1).view(np.uint32)
         ] == [int(bits, 16) for bits in case["bits"]], case["name"]
+
+
+def _case_manifest(case: dict) -> dict:
+    case_dir = FIXTURE_ROOT / case["testcase"]
+    return json.loads((case_dir / "testcase.json").read_text(encoding="utf-8"))
+
+
+def _input_descriptor(manifest: dict) -> dict:
+    return manifest["inputs"][0]["quantization"]
+
+
+def test_scaled_fp8_golden_coverage() -> None:
+    cases = _golden_cases()
+    scaled = [
+        case for case in cases if case["scheme"] in SCALED_FP8_SCHEMES
+    ]
+    observed = {(case["scheme"], case["granularity"]) for case in scaled}
+    for scheme in SCALED_FP8_SCHEMES:
+        for granularity in SCALED_FP8_GRANULARITIES:
+            assert (scheme, granularity) in observed, (scheme, granularity)
+
+    block_shapes: dict[
+        tuple[str, tuple[int, int]], tuple[tuple[int, ...], tuple[int, ...]]
+    ] = {}
+    rounding_pairs: set[tuple[str, str]] = set()
+    for case in scaled:
+        manifest = _case_manifest(case)
+        descriptor = _input_descriptor(manifest)
+        rounding_pairs.add((descriptor["rounding"], descriptor["saturation"]))
+        if case["granularity"] != "per_block":
+            continue
+        block_shape = tuple(descriptor["block_shape"])
+        rows, cols = case["shape"]
+        expected_scale_shape = (
+            (rows + block_shape[0] - 1) // block_shape[0],
+            (cols + block_shape[1] - 1) // block_shape[1],
+        )
+        scale = next(
+            item
+            for item in manifest["quantization_parameters"]
+            if item["value_id"] == descriptor["scale_value_id"]
+        )
+        assert tuple(scale["shape"]) == expected_scale_shape, case["name"]
+        if block_shape in ((1, 128), (128, 128)):
+            block_shapes[(case["scheme"], block_shape)] = (
+                tuple(case["shape"]),
+                expected_scale_shape,
+            )
+
+    for scheme in SCALED_FP8_SCHEMES:
+        for block_shape in ((1, 128), (128, 128)):
+            assert (scheme, block_shape) in block_shapes, (scheme, block_shape)
+            shape, scale_shape = block_shapes[(scheme, block_shape)]
+            assert any(
+                dim % block != 0 for dim, block in zip(shape, block_shape)
+            ), (scheme, block_shape, shape)
+            assert scale_shape == tuple(
+                (dim + block - 1) // block
+                for dim, block in zip(shape, block_shape)
+            )
+    assert rounding_pairs == {("nearest_even", "clamp"), ("none", "none")}
+
+
+def test_scaled_fp8_block_shape_wire_validation() -> None:
+    base = QuantizationSpec(
+        logical_shape=(2, 3),
+        scheme="scaled-fp8-e5m2/v1",
+        storage_dtype="float8_e5m2",
+        scale_value_id=10,
+        granularity="per_block",
+        rounding="none",
+        saturation="none",
+    )
+    document = base.to_dict()
+    assert document["block_shape"] == [1, 3]
+    omitted = dict(document)
+    omitted.pop("block_shape")
+    assert QuantizationSpec.from_dict(omitted) == base
+    assert QuantizationSpec.from_dict({**omitted, "block_shape": None}) == base
+    for block in (
+        [], [1], [1, 2, 3], [0, 2], [-1, 2], [True, 2], [1.5, 2],
+        [1, None], "1,2", {"bm": 1, "bn": 2},
+    ):
+        with pytest.raises(QuantizationError):
+            QuantizationSpec.from_dict({**document, "block_shape": block})
+
+    per_tensor = QuantizationSpec(
+        logical_shape=(2, 3),
+        scheme="scaled-fp8-e4m3fn/v1",
+        storage_dtype="float8_e4m3fn",
+        scale_value_id=10,
+        granularity="per_tensor",
+        rounding="nearest_even",
+        saturation="clamp",
+    ).to_dict()
+    assert "block_shape" not in per_tensor
+    assert QuantizationSpec.from_dict({**per_tensor, "block_shape": None})
+    with pytest.raises(QuantizationError):
+        QuantizationSpec.from_dict({**per_tensor, "block_shape": [1, 128]})
+
+
+def test_scaled_fp8_unknown_scheme_rejected() -> None:
+    document = QuantizationSpec(
+        logical_shape=(2, 3),
+        scheme="scaled-fp8-e4m3fn/v1",
+        storage_dtype="float8_e4m3fn",
+        scale_value_id=10,
+    ).to_dict()
+    for scheme in ("scaled-fp8-e4m3/v1", "scaled-fp8-e5m2/v2", "unknown/v1"):
+        with pytest.raises(QuantizationError, match="unsupported scheme"):
+            QuantizationSpec.from_dict({**document, "scheme": scheme})
+
+
+def _tensor(array: np.ndarray, dtype: str) -> object:
+    return codec.decode(
+        codec.encode(
+            dtype=dtype,
+            shape=array.shape,
+            stride=codec.contiguous_stride(array.shape),
+            payload=np.ascontiguousarray(array).tobytes(),
+        )
+    )
+
+
+def test_scaled_fp8_nonfinite_decode_rejected() -> None:
+    scale = _tensor(np.ones((), dtype=np.float32), "float32")
+    for scheme, storage, codes in (
+        ("scaled-fp8-e4m3fn/v1", "float8_e4m3fn", (0x7F, 0xFF)),
+        ("scaled-fp8-e5m2/v1", "float8_e5m2", (0x7C, 0x7D, 0xFC, 0xFD)),
+    ):
+        spec = QuantizationSpec(
+            logical_shape=(1,),
+            scheme=scheme,
+            storage_dtype=storage,
+            scale_value_id=10,
+            rounding="none",
+            saturation="none",
+        )
+        for code in codes:
+            raw = _tensor(np.asarray([code], dtype=np.uint8), storage)
+            with pytest.raises(QuantizationError, match="finite"):
+                dequantize(raw, spec, values={10: scale})
+
+
+def test_scaled_fp8_malformed_scale_shape_rejected(tmp_path: Path) -> None:
+    spec = QuantizationSpec(
+        logical_shape=(2, 3),
+        scheme="scaled-fp8-e5m2/v1",
+        storage_dtype="float8_e5m2",
+        scale_value_id=10,
+        granularity="per_block",
+        block_shape=(1, 2),
+        rounding="none",
+        saturation="none",
+    )
+    raw = _tensor(np.zeros((2, 3), dtype=np.uint8), "float8_e5m2")
+    wrong_scale = _tensor(np.ones((3,), dtype=np.float32), "float32")
+    with pytest.raises(QuantizationError, match="scale"):
+        dequantize(raw, spec, values={10: wrong_scale})
+
+    # A committed fixture mutated to carry a malformed scale shape must fail
+    # standalone testcase validation rather than silently load.
+    case_name = "scaled-fp8-e5m2-per-block-default-shape"
+    case_dir = FIXTURE_ROOT / "cases" / case_name
+    mutated = tmp_path / case_name
+    shutil.copytree(case_dir, mutated)
+    manifest = json.loads((mutated / "testcase.json").read_text(encoding="utf-8"))
+    descriptor = _input_descriptor(manifest)
+    assert descriptor["block_shape"] == [1, 3]
+    for entry in manifest["quantization_parameters"]:
+        if entry["value_id"] == descriptor["scale_value_id"]:
+            entry["shape"] = [3]
+    for record in manifest["values"]:
+        if record["id"] == descriptor["scale_value_id"]:
+            record["shape"] = [3]
+    (mutated / "testcase.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    result = validate_testcase(mutated)
+    assert not result.valid
+    assert any(issue.code == "quantization_invalid" for issue in result.errors)
+
+
+def test_scaled_fp8_malformed_fixture_block_shape_rejected(tmp_path: Path) -> None:
+    case_name = "scaled-fp8-e5m2-per-block-default-shape"
+    mutated = tmp_path / case_name
+    shutil.copytree(FIXTURE_ROOT / "cases" / case_name, mutated)
+    manifest = json.loads((mutated / "testcase.json").read_text(encoding="utf-8"))
+    for entry in manifest["inputs"]:
+        if "quantization" in entry:
+            entry["quantization"]["block_shape"] = [1]
+    for record in manifest["values"]:
+        if "quantization" in record:
+            record["quantization"]["block_shape"] = [1]
+    (mutated / "testcase.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    result = validate_testcase(mutated)
+    assert not result.valid
+    assert any(issue.code == "quantization_invalid" for issue in result.errors)
 
 
 def test_generated_testcases_pass_standalone_validation() -> None:

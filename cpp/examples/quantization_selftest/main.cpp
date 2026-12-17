@@ -5,7 +5,9 @@
 //   - Loading 0.1-0.4 testcases, the top-level quantization_parameters
 //     collection (value_id key), and every fail-closed validation rule.
 //   - DequantizeInputToFloat32 for affine-int8/int4/uint4 (per_tensor,
-//     per_axis, per_group) and nf4/v1 (per_block), compared as float32 bits.
+//     per_axis, per_group), nf4/v1/lut (per_block/per_group), and scaled FP8
+//     e4m3fn/e5m2 (per_tensor/per_axis/per_group/per_block), compared as
+//     float32 bits.
 //   - Every fail-closed rule with a negative manifest.
 //
 // With one argument it also loads a Python-generated golden directory
@@ -170,11 +172,12 @@ inferref::IRTensor MakePacked2(inferref::DataType dtype,
     return tensor;
 }
 
-inferref::IRTensor MakeFloat8E4M3(const std::vector<std::int64_t> &shape,
-                                  const std::vector<int> &bits)
+inferref::IRTensor MakeFloat8(inferref::DataType dtype,
+                               const std::vector<std::int64_t> &shape,
+                               const std::vector<int> &bits)
 {
     inferref::IRTensor tensor;
-    tensor.dtype = inferref::DataType::kFloat8E4M3FN;
+    tensor.dtype = dtype;
     tensor.shape = shape;
     tensor.stride.assign(shape.size(), 1);
     std::int64_t running = 1;
@@ -190,6 +193,18 @@ inferref::IRTensor MakeFloat8E4M3(const std::vector<std::int64_t> &shape,
             static_cast<std::uint8_t>(bits[i] & 0xFF));
     }
     return tensor;
+}
+
+inferref::IRTensor MakeFloat8E4M3(const std::vector<std::int64_t> &shape,
+                                  const std::vector<int> &bits)
+{
+    return MakeFloat8(inferref::DataType::kFloat8E4M3FN, shape, bits);
+}
+
+inferref::IRTensor MakeFloat8E5M2(const std::vector<std::int64_t> &shape,
+                                  const std::vector<int> &bits)
+{
+    return MakeFloat8(inferref::DataType::kFloat8E5M2, shape, bits);
 }
 
 inferref::IRTensor MakeNf4Codebook()
@@ -256,6 +271,7 @@ struct DescriptorFields
     std::string compute_dtype = "float32";
     std::string rounding;
     std::string saturation;
+    std::string block_shape;
     std::string extra_fields;
 };
 
@@ -288,6 +304,8 @@ std::string Descriptor(const DescriptorFields &fields)
                 std::to_string(fields.codebook_value_id) + ", \"codebook\": \"" +
                 fields.codebook + "\"";
     }
+    if (!fields.block_shape.empty())
+        text += ", \"block_shape\": " + fields.block_shape;
     if (!fields.extra_fields.empty())
         text += ", " + fields.extra_fields;
     return text + "}";
@@ -817,7 +835,7 @@ void TestLutQ4PerGroup(const std::string &base)
 
 void TestScaledFp8(const std::string &base)
 {
-    std::printf("scaled-fp8-e4m3fn/v1 per_tensor and per_axis\n");
+    std::printf("scaled FP8 e4m3fn/e5m2 per_tensor, per_axis and per_block\n");
     {
         const std::string dir = BeginCase(base, "positive-fp8-per-tensor");
         WriteTensor(dir + "/inputs/weight.irtensor",
@@ -889,6 +907,127 @@ void TestScaledFp8(const std::string &base)
                          0x40000000u, 0x3f800000u, 0x40800000u, 0xc0000000u,
                          0x40000000u, 0x3f800000u, 0x40800000u, 0xc0000000u}),
               "float32 bits for FP8 per_axis broadcast");
+    }
+    {
+        // E5M2 per_tensor with the M3 (none, none) policy and block_shape null.
+        const std::string dir = BeginCase(base, "positive-fp8-e5m2-per-tensor");
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeFloat8E5M2({2, 3},
+                                   {0x00, 0x80, 0x3C, 0xBC, 0x7B, 0xFB}));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat32({}, {0.5f}));
+
+        DescriptorFields fields;
+        fields.scheme = "scaled-fp8-e5m2/v1";
+        fields.storage_dtype = "float8_e5m2";
+        fields.logical_shape = {2, 3};
+        fields.zero_point_value_id = "null";
+        fields.granularity = "per_tensor";
+        fields.axis = "null";
+        fields.group_size = "null";
+        fields.rounding = "none";
+        fields.saturation = "none";
+        fields.block_shape = "null";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "float8_e5m2",
+                      {2, 3}, descriptor),
+            ValueRecord(100, "float8_e5m2", {2, 3}, descriptor) + ", " +
+                ValueRecord(10, "float32", {}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor", "float32", {})));
+
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        const inferref::QuantizationSpec &spec =
+            testcase.InputQuantization("weight");
+        Check(spec.scheme == "scaled-fp8-e5m2/v1" &&
+                  spec.storage_dtype == "float8_e5m2" &&
+                  spec.IsScaledFp8(),
+              "E5M2 descriptor uses the E5M2 scheme and storage dtype");
+        Check(spec.block_shape.empty(),
+              "non-per_block block_shape=null resolves to no block shape");
+        Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"),
+                        {0x00000000u, 0x80000000u, 0x3f000000u, 0xbf000000u,
+                         0x46e00000u, 0xc6e00000u}),
+              "float32 bits for E5M2 per_tensor including signed zero");
+    }
+    {
+        // Explicit per_block [1, 2] with a partial final column block.
+        const std::string dir = BeginCase(base, "positive-fp8-e5m2-per-block");
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeFloat8E5M2({2, 3},
+                                   {0x3C, 0xBC, 0x40, 0xC0, 0x7B, 0xFB}));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat32({2, 2}, {0.5f, 0.25f, 1.0f, 2.0f}));
+
+        DescriptorFields fields;
+        fields.scheme = "scaled-fp8-e5m2/v1";
+        fields.storage_dtype = "float8_e5m2";
+        fields.logical_shape = {2, 3};
+        fields.zero_point_value_id = "null";
+        fields.granularity = "per_block";
+        fields.axis = "null";
+        fields.group_size = "null";
+        fields.block_shape = "[1, 2]";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "float8_e5m2",
+                      {2, 3}, descriptor),
+            ValueRecord(100, "float8_e5m2", {2, 3}, descriptor) + ", " +
+                ValueRecord(10, "float32", {2, 2}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor", "float32",
+                           {2, 2})));
+
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        const inferref::QuantizationSpec &spec =
+            testcase.InputQuantization("weight");
+        Check(spec.block_shape ==
+                  std::vector<std::int64_t>({1, 2}),
+              "per_block block_shape is [1, 2]");
+        Check(spec.ParameterShape() ==
+                  std::vector<std::int64_t>({2, 2}),
+              "per_block scale shape is ceil(2/1) x ceil(3/2) = [2, 2]");
+        Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"),
+                        {0x3f000000u, 0xbf000000u, 0x3f000000u, 0xc0000000u,
+                         0x47600000u, 0xc7e00000u}),
+              "float32 bits for E5M2 per_block partial column block");
+    }
+    {
+        // Omitted per_block block_shape defaults to [1, cols].
+        const std::string dir = BeginCase(base, "positive-fp8-per-block-default");
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeFloat8E4M3({2, 3},
+                                   {0x38, 0xB8, 0x40, 0xC0, 0x7E, 0xFE}));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat32({2, 1}, {0.5f, 2.0f}));
+
+        DescriptorFields fields;
+        fields.scheme = "scaled-fp8-e4m3fn/v1";
+        fields.storage_dtype = "float8_e4m3fn";
+        fields.logical_shape = {2, 3};
+        fields.zero_point_value_id = "null";
+        fields.granularity = "per_block";
+        fields.axis = "null";
+        fields.group_size = "null";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "float8_e4m3fn",
+                      {2, 3}, descriptor),
+            ValueRecord(100, "float8_e4m3fn", {2, 3}, descriptor) + ", " +
+                ValueRecord(10, "float32", {2, 1}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor", "float32",
+                           {2, 1})));
+
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        const inferref::QuantizationSpec &spec =
+            testcase.InputQuantization("weight");
+        Check(spec.block_shape == std::vector<std::int64_t>({1, 3}),
+              "omitted per_block block_shape defaults to [1, cols]");
+        Check(spec.ParameterShape() == std::vector<std::int64_t>({2, 1}),
+              "default per_block scale shape is [rows, 1]");
+        Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"),
+                        {0x3f000000u, 0xbf000000u, 0x3f800000u, 0xc0800000u,
+                         0x44600000u, 0xc4600000u}),
+              "float32 bits for default per_block block shape");
     }
 }
 
@@ -1061,24 +1200,170 @@ void TestWave1FailClosedRules(const std::string &base)
     {
         DescriptorFields fields = fp8;
         fields.granularity = "per_axis";
-        fields.axis = "0";
-        reject_descriptor("fp8-per-axis-zero", fields,
-                          "scaled FP8 per_axis requires axis 1 or 2");
+        fields.axis = "4";
+        reject_descriptor("fp8-per-axis-out-of-range", fields,
+                          "axis must be less than the logical rank");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.granularity = "per_axis";
+        fields.axis = "-1";
+        reject_descriptor("fp8-per-axis-negative", fields,
+                          "axis must be an integer >= 0");
     }
     {
         DescriptorFields fields = fp8;
         fields.granularity = "per_group";
-        fields.axis = "2";
+        fields.axis = "4";
         fields.group_size = "2";
-        reject_descriptor("fp8-per-group-wrong-axis", fields,
-                          "scaled FP8 per_group requires axis 3");
+        reject_descriptor("fp8-per-group-out-of-range", fields,
+                          "axis must be less than the logical rank");
     }
     {
         DescriptorFields fields = fp8;
         fields.granularity = "per_block";
         fields.axis = "3";
         fields.group_size = "4";
-        reject_descriptor("fp8-per-block", fields, "unsupported granularity");
+        reject_descriptor("fp8-per-block-axis-group", fields,
+                          "per_block requires axis=null and group_size=null");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.logical_shape = {1, 2, 4};
+        fields.granularity = "per_block";
+        fields.axis = "null";
+        fields.group_size = "null";
+        reject_descriptor("fp8-per-block-rank", fields,
+                          "scaled FP8 per_block requires rank 2");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.logical_shape = {1, 0};
+        reject_descriptor("fp8-zero-dimension", fields,
+                          "logical_shape dimensions must be >= 1");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.granularity = "per_block";
+        fields.axis = "null";
+        fields.group_size = "null";
+        fields.block_shape = "[1, 128]";
+        reject_descriptor("fp8-block-shape-rank", fields,
+                          "scaled FP8 per_block requires rank 2");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.logical_shape = {2, 3};
+        fields.granularity = "per_block";
+        fields.axis = "null";
+        fields.group_size = "null";
+        fields.block_shape = "[]";
+        reject_descriptor("fp8-block-shape-empty", fields,
+                          "exactly two positive integers");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.logical_shape = {2, 3};
+        fields.granularity = "per_block";
+        fields.axis = "null";
+        fields.group_size = "null";
+        fields.block_shape = "[1]";
+        reject_descriptor("fp8-block-shape-short", fields,
+                          "exactly two positive integers");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.logical_shape = {2, 3};
+        fields.granularity = "per_block";
+        fields.axis = "null";
+        fields.group_size = "null";
+        fields.block_shape = "[1, 2, 3]";
+        reject_descriptor("fp8-block-shape-long", fields,
+                          "exactly two positive integers");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.logical_shape = {2, 3};
+        fields.granularity = "per_block";
+        fields.axis = "null";
+        fields.group_size = "null";
+        fields.block_shape = "[0, 2]";
+        reject_descriptor("fp8-block-shape-zero", fields,
+                          "block_shape element must be an integer >= 1");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.logical_shape = {2, 3};
+        fields.granularity = "per_block";
+        fields.axis = "null";
+        fields.group_size = "null";
+        fields.block_shape = "[-1, 2]";
+        reject_descriptor("fp8-block-shape-negative", fields,
+                          "block_shape element must be an integer >= 1");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.logical_shape = {2, 3};
+        fields.granularity = "per_block";
+        fields.axis = "null";
+        fields.group_size = "null";
+        fields.block_shape = "[1.5, 2]";
+        reject_descriptor("fp8-block-shape-float", fields,
+                          "block_shape element must be an integer >= 1");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.logical_shape = {2, 3};
+        fields.granularity = "per_block";
+        fields.axis = "null";
+        fields.group_size = "null";
+        fields.block_shape = "[true, 2]";
+        reject_descriptor("fp8-block-shape-bool", fields,
+                          "block_shape element must be an integer >= 1");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.logical_shape = {2, 3};
+        fields.granularity = "per_block";
+        fields.axis = "null";
+        fields.group_size = "null";
+        fields.block_shape = "\"1,2\"";
+        reject_descriptor("fp8-block-shape-string", fields,
+                          "block_shape must be an array");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.logical_shape = {2, 3};
+        fields.granularity = "per_tensor";
+        fields.block_shape = "[1, 128]";
+        reject_descriptor("fp8-block-shape-non-block", fields,
+                          "block_shape requires scaled FP8 per_block");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.rounding = "none";
+        fields.saturation = "clamp";
+        reject_descriptor("fp8-mixed-rounding-none-clamp", fields,
+                          "rounding/saturation combination");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.rounding = "nearest_even";
+        fields.saturation = "none";
+        reject_descriptor("fp8-mixed-rounding-nearest-none", fields,
+                          "rounding/saturation combination");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.rounding = "nearest_away";
+        reject_descriptor("fp8-unknown-rounding", fields,
+                          "unsupported rounding");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.saturation = "wrap";
+        reject_descriptor("fp8-unknown-saturation", fields,
+                          "unsupported saturation");
     }
     {
         DescriptorFields fields = fp8;
@@ -1095,9 +1380,17 @@ void TestWave1FailClosedRules(const std::string &base)
     }
     {
         DescriptorFields fields = fp8;
-        fields.scheme = "scaled-fp8-e5m2/v1";
+        fields.scheme = "scaled-fp8-e5m2/v2";
         fields.storage_dtype = "float8_e5m2";
-        reject_descriptor("fp8-e5m2", fields, "unsupported quantization scheme");
+        reject_descriptor("fp8-e5m2-unknown-version", fields,
+                          "unsupported quantization scheme");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.scheme = "scaled-fp8-e4m3/v1";
+        fields.storage_dtype = "float8_e4m3fn";
+        reject_descriptor("fp8-e4m3-unknown-scheme", fields,
+                          "unsupported quantization scheme");
     }
 
     auto write_fp8 = [&](const std::string &name, const std::vector<int> &bits,
@@ -1145,6 +1438,69 @@ void TestWave1FailClosedRules(const std::string &base)
         const inferref::Testcase testcase = inferref::Testcase::Load(dir);
         ExpectDequantizeRejected(testcase, "weight",
                                  "FP8 float32 overflow is rejected", "overflow");
+    }
+    auto write_fp8_e5m2 = [&](const std::string &name,
+                              const std::vector<int> &bits,
+                              const std::vector<float> &scale) {
+        const std::string dir = BeginCase(base, name);
+        const std::vector<std::int64_t> shape = {
+            static_cast<std::int64_t>(bits.size())};
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeFloat8E5M2(shape, bits));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat32({}, scale));
+        DescriptorFields fields = fp8;
+        fields.scheme = "scaled-fp8-e5m2/v1";
+        fields.storage_dtype = "float8_e5m2";
+        fields.logical_shape = shape;
+        fields.rounding = "none";
+        fields.saturation = "none";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "float8_e5m2",
+                      shape, descriptor),
+            ValueRecord(100, "float8_e5m2", shape, descriptor) + ", " +
+                ValueRecord(10, "float32", {}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor", "float32", {})));
+        return dir;
+    };
+    {
+        const std::string dir = write_fp8_e5m2(
+            "fp8-e5m2-nonfinite-code", {0x3C, 0x7C}, {0.5f});
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "E5M2 Inf code is rejected", "finite");
+    }
+    {
+        const std::string dir = write_fp8_e5m2(
+            "fp8-e5m2-nan-code", {0x3C, 0xFD}, {0.5f});
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "E5M2 NaN code is rejected", "finite");
+    }
+    {
+        // Per_block scale shape mismatch: [2,3] with block [1,2] needs [2,2].
+        const std::string dir = BeginCase(base, "fp8-per-block-wrong-scale-shape");
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeFloat8E4M3({2, 3}, {0x38, 0x38, 0x38, 0x38, 0x38, 0x38}));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat32({2}, {0.5f, 0.25f}));
+        DescriptorFields fields = fp8;
+        fields.logical_shape = {2, 3};
+        fields.granularity = "per_block";
+        fields.axis = "null";
+        fields.group_size = "null";
+        fields.block_shape = "[1, 2]";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "float8_e4m3fn",
+                      {2, 3}, descriptor),
+            ValueRecord(100, "float8_e4m3fn", {2, 3}, descriptor) + ", " +
+                ValueRecord(10, "float32", {2}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor", "float32",
+                           {2})));
+        ExpectLoadRejected(dir, "per_block scale shape mismatch is rejected",
+                           "shape [2, 2]");
     }
 }
 

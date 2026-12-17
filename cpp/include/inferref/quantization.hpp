@@ -5,14 +5,15 @@
 // parameters.  This header parses that descriptor strictly (mirroring
 // inferref/quantization/spec.py) and reconstructs logical float32 values for
 // affine-int8/v1, affine-int4/v1, affine-uint4/v1, nf4/v1, lut-q2/v1,
-// lut-q4/v1, and scaled-fp8-e4m3fn/v1.
+// lut-q4/v1, scaled-fp8-e4m3fn/v1, and scaled-fp8-e5m2/v1.
 //
 // The arithmetic order matches inferref/quantization/reference.py,
 // inferref/quantization/nf4.py, inferref/quantization/lut.py, and
 // inferref/quantization/kv_cache.py exactly: affine is
 // ``(float32(code) - zero_point) * scale``, codebook schemes are
 // ``codebook[index] * scale[flat_index / group_size]``, and scaled FP8 is
-// ``DecodeFloat8(code) * scale``; all in float32. Unrepresentable (infinite)
+// ``DecodeFloat8(code) * scale`` with per_tensor/per_axis/per_group/per_block
+// scale broadcasting; all in float32. Unrepresentable (infinite)
 // results are rejected rather than returned, like the Python reference's
 // ``errstate(over="raise")``.
 //
@@ -80,6 +81,10 @@ struct QuantizationSpec
     std::int64_t axis = 0;
     bool has_group_size = false;
     std::int64_t group_size = 0;
+    // Resolved per_block shape for scaled FP8 (empty for other schemes and
+    // granularities).  Absent/null per_block wire fields resolve to
+    // [1, logical_shape[1]], matching the Python descriptor.
+    std::vector<std::int64_t> block_shape;
     std::string compute_dtype;
     std::string rounding;
     std::string saturation;
@@ -90,7 +95,11 @@ struct QuantizationSpec
         return scheme == "lut-q2/v1" || scheme == "lut-q4/v1";
     }
     bool IsCodebookScheme() const { return IsNf4() || IsLut(); }
-    bool IsScaledFp8() const { return scheme == "scaled-fp8-e4m3fn/v1"; }
+    bool IsScaledFp8() const
+    {
+        return scheme == "scaled-fp8-e4m3fn/v1" ||
+               scheme == "scaled-fp8-e5m2/v1";
+    }
 
     // Fixed codebook length for codebook schemes; throws for other schemes.
     std::int64_t CodebookLength() const
@@ -108,7 +117,9 @@ struct QuantizationSpec
         if (storage_dtype == "uint4") return {0, 15};
         if (storage_dtype == "int2") return {-2, 1};
         if (storage_dtype == "uint2") return {0, 3};
-        if (storage_dtype == "float8_e4m3fn") return {0, 255};
+        if (storage_dtype == "float8_e4m3fn" ||
+            storage_dtype == "float8_e5m2")
+            return {0, 255};
         throw QuantizationError("unsupported storage_dtype '" + storage_dtype +
                                 "'");
     }
@@ -135,6 +146,16 @@ struct QuantizationSpec
         if (granularity == "per_tensor")
         {
             return {};
+        }
+        if (granularity == "per_block")
+        {
+            if (block_shape.size() != 2 || logical_shape.size() != 2)
+                throw QuantizationError(
+                    "per_block requires rank 2 and a two-element block_shape");
+            return {
+                (logical_shape[0] + block_shape[0] - 1) / block_shape[0],
+                (logical_shape[1] + block_shape[1] - 1) / block_shape[1],
+            };
         }
         if (granularity == "per_axis")
         {
@@ -179,7 +200,10 @@ inline DataType StorageDataType(const QuantizationSpec &spec)
     if (spec.storage_dtype == "uint4") return DataType::kUInt4;
     if (spec.storage_dtype == "int2") return DataType::kInt2;
     if (spec.storage_dtype == "uint2") return DataType::kUInt2;
-    if (spec.storage_dtype == "float8_e4m3fn") return DataType::kFloat8E4M3FN;
+    if (spec.storage_dtype == "float8_e4m3fn")
+        return DataType::kFloat8E4M3FN;
+    if (spec.storage_dtype == "float8_e5m2")
+        return DataType::kFloat8E5M2;
     throw QuantizationError("unsupported storage_dtype '" + spec.storage_dtype +
                             "'");
 }
@@ -204,6 +228,7 @@ inline bool QuantizationSpecsEqual(const QuantizationSpec &left,
            left.has_axis == right.has_axis && left.axis == right.axis &&
            left.has_group_size == right.has_group_size &&
            left.group_size == right.group_size &&
+           left.block_shape == right.block_shape &&
            left.compute_dtype == right.compute_dtype &&
            left.rounding == right.rounding &&
            left.saturation == right.saturation;
@@ -339,13 +364,18 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
     };
     const bool nf4 = scheme == "nf4/v1";
     const bool lut = scheme == "lut-q2/v1" || scheme == "lut-q4/v1";
-    const bool fp8 = scheme == "scaled-fp8-e4m3fn/v1";
+    const bool fp8 = scheme == "scaled-fp8-e4m3fn/v1" ||
+                     scheme == "scaled-fp8-e5m2/v1";
     const bool codebook_scheme = nf4 || lut;
     if (codebook_scheme)
     {
         expected.push_back("codebook_value_id");
         expected.push_back("codebook");
     }
+    // block_shape is an optional scaled FP8 wire field: absent and null are
+    // both accepted; non-FP8 descriptors still reject it as unknown.
+    if (fp8 && value.Has("block_shape"))
+        expected.push_back("block_shape");
     detail::RequireExactFields(value, expected, context);
 
     QuantizationSpec spec;
@@ -364,6 +394,7 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
         : scheme == "lut-q2/v1" ? "uint2"
         : scheme == "lut-q4/v1" ? "uint4"
         : scheme == "scaled-fp8-e4m3fn/v1" ? "float8_e4m3fn"
+        : scheme == "scaled-fp8-e5m2/v1" ? "float8_e5m2"
         : scheme == "affine-int8/v1" ? "int8"
         : scheme == "affine-int4/v1" ? "int4"
         : scheme == "affine-uint4/v1" ? "uint4"
@@ -381,8 +412,28 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
     spec.saturation = detail::RequiredString(value, "saturation", context);
     const std::string supported_rounding = codebook_scheme ? "none" : "nearest_even";
     const std::string supported_saturation = codebook_scheme ? "none" : "clamp";
-    if (spec.compute_dtype != "float32" || spec.rounding != supported_rounding ||
-        spec.saturation != supported_saturation)
+    if (spec.compute_dtype != "float32")
+    {
+        throw QuantizationError(context + " has an unsupported compute_dtype, "
+                                "rounding, or saturation policy");
+    }
+    if (fp8)
+    {
+        // Scaled FP8 accepts exactly the Wave 1 (nearest_even, clamp) pair
+        // and the M3 (none, none) pair.
+        if (spec.rounding != "nearest_even" && spec.rounding != "none")
+            throw QuantizationError(context + " has an unsupported rounding policy");
+        if (spec.saturation != "clamp" && spec.saturation != "none")
+            throw QuantizationError(context + " has an unsupported saturation policy");
+        if (!((spec.rounding == "nearest_even" && spec.saturation == "clamp") ||
+              (spec.rounding == "none" && spec.saturation == "none")))
+        {
+            throw QuantizationError(
+                context + " has an unsupported FP8 rounding/saturation combination");
+        }
+    }
+    else if (spec.rounding != supported_rounding ||
+             spec.saturation != supported_saturation)
     {
         throw QuantizationError(context + " has an unsupported compute_dtype, "
                                 "rounding, or saturation policy");
@@ -391,6 +442,15 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
     spec.logical_shape = detail::ShapeField(
         detail::RequiredField(value, "logical_shape", context),
         context + ".logical_shape");
+    if (fp8)
+    {
+        for (const std::int64_t dim : spec.logical_shape)
+        {
+            if (dim < 1)
+                throw QuantizationError(
+                    "scaled FP8 logical_shape dimensions must be >= 1");
+        }
+    }
     spec.scale_value_id = detail::IntegerValue(
         detail::RequiredField(value, "scale_value_id", context),
         context + ".scale_value_id", 0);
@@ -412,6 +472,22 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
             value.At("group_size"), context + ".group_size", 1);
     }
     spec.granularity = detail::RequiredString(value, "granularity", context);
+    if (fp8 && value.Has("block_shape"))
+    {
+        const json::Value &block = value.At("block_shape");
+        if (!block.IsNull())
+        {
+            const std::vector<std::int64_t> dims = detail::IntegerArrayField(
+                block, context + ".block_shape", 1);
+            if (dims.size() != 2)
+            {
+                throw QuantizationError(
+                    context + ".block_shape must be a JSON array of exactly "
+                    "two positive integers");
+            }
+            spec.block_shape = dims;
+        }
+    }
 
     if (nf4)
     {
@@ -468,31 +544,38 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
         if (spec.has_codebook)
             throw QuantizationError("scaled FP8 cannot declare a codebook");
         if (spec.granularity != "per_tensor" && spec.granularity != "per_axis" &&
-            spec.granularity != "per_group")
+            spec.granularity != "per_group" && spec.granularity != "per_block")
         {
             throw QuantizationError("unsupported granularity '" + spec.granularity + "'");
         }
-        if (spec.granularity == "per_tensor")
+        if (spec.granularity != "per_block" && !spec.block_shape.empty())
+            throw QuantizationError("block_shape requires scaled FP8 per_block");
+        if (spec.granularity == "per_tensor" || spec.granularity == "per_block")
         {
             if (spec.has_axis || spec.has_group_size)
                 throw QuantizationError(
-                    "per_tensor requires axis=null and group_size=null");
+                    spec.granularity +
+                    " requires axis=null and group_size=null");
+            if (spec.granularity == "per_block")
+            {
+                if (spec.logical_shape.size() != 2)
+                    throw QuantizationError(
+                        "scaled FP8 per_block requires rank 2");
+                if (spec.block_shape.empty())
+                    spec.block_shape = {1, spec.logical_shape[1]};
+            }
             return spec;
         }
-        if (spec.granularity == "per_axis")
-        {
-            if (!spec.has_axis || (spec.axis != 1 && spec.axis != 2))
-                throw QuantizationError("scaled FP8 per_axis requires axis 1 or 2");
-            if (spec.has_group_size)
-                throw QuantizationError("per_axis requires group_size=null");
-            if (static_cast<std::size_t>(spec.axis) >= spec.logical_shape.size())
-                throw QuantizationError("axis must be less than the logical rank");
-            return spec;
-        }
-        if (!spec.has_axis || spec.axis != 3)
-            throw QuantizationError("scaled FP8 per_group requires axis 3");
+        if (!spec.has_axis)
+            throw QuantizationError("axis must be an integer >= 0");
         if (static_cast<std::size_t>(spec.axis) >= spec.logical_shape.size())
             throw QuantizationError("axis must be less than the logical rank");
+        if (spec.granularity == "per_axis")
+        {
+            if (spec.has_group_size)
+                throw QuantizationError("per_axis requires group_size=null");
+            return spec;
+        }
         if (!spec.has_group_size)
             throw QuantizationError("group_size must be an integer >= 1");
         return spec;
@@ -692,6 +775,19 @@ inline std::size_t ParameterIndexForFlatIndex(
     const std::vector<std::int64_t> &parameter_shape,
     std::vector<std::int64_t> &coordinates)
 {
+    if (spec.granularity == "per_block")
+    {
+        if (spec.block_shape.size() != 2 || spec.logical_shape.size() != 2 ||
+            parameter_shape.size() != 2)
+        {
+            throw QuantizationError(
+                "per_block requires rank 2 and a two-element block_shape");
+        }
+        CoordinatesForFlatIndex(flat, spec.logical_shape, coordinates);
+        const std::int64_t row = coordinates[0] / spec.block_shape[0];
+        const std::int64_t col = coordinates[1] / spec.block_shape[1];
+        return static_cast<std::size_t>(row * parameter_shape[1] + col);
+    }
     if (spec.granularity == "per_axis")
     {
         CoordinatesForFlatIndex(flat, spec.logical_shape, coordinates);
@@ -753,7 +849,7 @@ inline std::vector<float> DequantizeQuantizationFloat32(
         {
             const auto bits = static_cast<std::uint8_t>(
                 codes.data[static_cast<std::size_t>(i)]);
-            const float decoded = DecodeFloat8(bits, DataType::kFloat8E4M3FN);
+            const float decoded = DecodeFloat8(bits, expected_codes_dtype);
             if (!std::isfinite(decoded))
                 throw QuantizationError(
                     "FP8 codes must decode to finite values");

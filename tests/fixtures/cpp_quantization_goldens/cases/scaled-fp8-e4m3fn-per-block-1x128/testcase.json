@@ -1,0 +1,191 @@
+{
+  "format": "inferref-testcase",
+  "format_version": "0.4",
+  "name": "scaled-fp8-e4m3fn-per-block-1x128",
+  "origin": {
+    "region": "quantization/reference/v1"
+  },
+  "reproducible": true,
+  "inputs": [
+    {
+      "name": "weight",
+      "value_id": 100,
+      "payload": "inputs/weight.irtensor",
+      "role": "parameter",
+      "qualified_name": "weight",
+      "dtype": "float8_e4m3fn",
+      "shape": [
+        3,
+        129
+      ],
+      "stride": [
+        129,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 100,
+      "storage_version": 0,
+      "quantization": {
+        "block_shape": [
+          1,
+          128
+        ],
+        "format": "inferref-quantization",
+        "format_version": "1.0",
+        "scheme": "scaled-fp8-e4m3fn/v1",
+        "storage_dtype": "float8_e4m3fn",
+        "logical_shape": [
+          3,
+          129
+        ],
+        "scale_value_id": 10,
+        "zero_point_value_id": null,
+        "granularity": "per_block",
+        "axis": null,
+        "group_size": null,
+        "compute_dtype": "float32",
+        "rounding": "none",
+        "saturation": "none"
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "name": "y",
+      "value_id": 101,
+      "payload": "reference/y.irtensor",
+      "dtype": "float32",
+      "shape": [
+        3,
+        129
+      ],
+      "stride": [
+        129,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 101,
+      "storage_version": 0
+    }
+  ],
+  "nodes": [],
+  "values": [
+    {
+      "id": 100,
+      "dtype": "float8_e4m3fn",
+      "shape": [
+        3,
+        129
+      ],
+      "stride": [
+        129,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 100,
+      "storage_version": 0,
+      "quantization": {
+        "block_shape": [
+          1,
+          128
+        ],
+        "format": "inferref-quantization",
+        "format_version": "1.0",
+        "scheme": "scaled-fp8-e4m3fn/v1",
+        "storage_dtype": "float8_e4m3fn",
+        "logical_shape": [
+          3,
+          129
+        ],
+        "scale_value_id": 10,
+        "zero_point_value_id": null,
+        "granularity": "per_block",
+        "axis": null,
+        "group_size": null,
+        "compute_dtype": "float32",
+        "rounding": "none",
+        "saturation": "none"
+      },
+      "role": "parameter",
+      "qualified_name": "weight",
+      "producer": null
+    },
+    {
+      "id": 101,
+      "dtype": "float32",
+      "shape": [
+        3,
+        129
+      ],
+      "stride": [
+        129,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 101,
+      "storage_version": 0,
+      "role": "output",
+      "qualified_name": "y",
+      "producer": null
+    },
+    {
+      "id": 10,
+      "dtype": "float32",
+      "shape": [
+        3,
+        2
+      ],
+      "stride": [
+        2,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 10,
+      "storage_version": 0,
+      "role": "parameter",
+      "qualified_name": "v10",
+      "producer": null
+    }
+  ],
+  "quantization_parameters": [
+    {
+      "value_id": 10,
+      "name": "v10",
+      "payload": "quantization_parameters/v10.irtensor",
+      "dtype": "float32",
+      "shape": [
+        3,
+        2
+      ],
+      "stride": [
+        2,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 10,
+      "storage_version": 0
+    }
+  ],
+  "requirements": {
+    "dtypes": [
+      "float32",
+      "float8_e4m3fn"
+    ],
+    "max_rank": 2,
+    "features": [
+      "quantization/scaled-fp8-e4m3fn/v1/per_block"
+    ]
+  }
+}

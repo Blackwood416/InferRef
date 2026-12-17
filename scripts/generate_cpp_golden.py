@@ -53,12 +53,31 @@ _SCHEME_STORAGE = {
     "lut-q2/v1": "uint2",
     "lut-q4/v1": "uint4",
     "scaled-fp8-e4m3fn/v1": "float8_e4m3fn",
+    "scaled-fp8-e5m2/v1": "float8_e5m2",
 }
 
 _FP8_FINITE_CODES = np.asarray(
     [0x00, 0x38, 0xB8, 0x30, 0x40, 0x7E, 0xFE, 0x80, 0x01, 0x08, 0xC0, 0x34, 0x7D, 0xFD],
     dtype=np.uint8,
 )
+
+# E5M2 has IEEE-style exponent-31 infinities/NaNs (magnitude >= 0x7c), so its
+# finite code list differs from E4M3FN.  It covers signed zero, subnormals,
+# normal values and the maximum finite magnitudes 0x7b/0xfb.
+_FP8_E5M2_FINITE_CODES = np.asarray(
+    [
+        0x00, 0x80, 0x01, 0x81, 0x02, 0x82, 0x03, 0x83, 0x38, 0xB8,
+        0x3C, 0xBC, 0x40, 0xC0, 0x44, 0xC4, 0x48, 0xC8, 0x50, 0xD0,
+        0x58, 0xD8, 0x60, 0xE0, 0x68, 0xE8, 0x70, 0xF0, 0x78, 0xF8,
+        0x7B, 0xFB, 0x7A, 0xFA, 0x34, 0xB4,
+    ],
+    dtype=np.uint8,
+)
+
+_FP8_FINITE_CODES_BY_SCHEME = {
+    "scaled-fp8-e4m3fn/v1": _FP8_FINITE_CODES,
+    "scaled-fp8-e5m2/v1": _FP8_E5M2_FINITE_CODES,
+}
 
 
 @dataclass(frozen=True)
@@ -94,6 +113,9 @@ class QuantizationCase:
     input_name: str = "weight"
     extra_inputs: tuple[ExtraQuantizationInput, ...] = ()
     plain_inputs: tuple[tuple[str, np.ndarray, str], ...] = ()
+    rounding: str | None = None
+    saturation: str | None = None
+    block_shape: tuple[int, int] | None = None
 
 
 def _canonical_stride(shape: tuple[int, ...]) -> list[int]:
@@ -156,10 +178,15 @@ def _uint2_codes(shape: tuple[int, ...]) -> np.ndarray:
     return values.astype(np.uint8).reshape(shape)
 
 
-def _fp8_codes(shape: tuple[int, ...], roll: int = 0) -> np.ndarray:
+def _fp8_codes(
+    shape: tuple[int, ...],
+    roll: int = 0,
+    scheme: str = "scaled-fp8-e4m3fn/v1",
+) -> np.ndarray:
+    table = _FP8_FINITE_CODES_BY_SCHEME[scheme]
     count = int(np.prod(shape))
-    indices = (np.arange(count, dtype=np.int64) + roll) % len(_FP8_FINITE_CODES)
-    return _FP8_FINITE_CODES[indices].astype(np.uint8).reshape(shape)
+    indices = (np.arange(count, dtype=np.int64) + roll) % len(table)
+    return table[indices].astype(np.uint8).reshape(shape)
 
 
 def _nf4_indices(shape: tuple[int, ...]) -> np.ndarray:
@@ -369,6 +396,91 @@ def _quantization_cases() -> list[QuantizationCase]:
                 ("position", np.asarray([1], dtype=np.int32), "int32"),
             ),
         ),
+        # Wave 4b scaled FP8 coverage: both schemes, all four granularities,
+        # normalized per_axis/per_group axes, and per_block (1,128)/(128,128)
+        # including partial blocks in both dimensions.
+        QuantizationCase(
+            "scaled-fp8-e5m2-per-tensor", "scaled-fp8-e5m2/v1", "per_tensor", (2, 3),
+            _fp8_codes((2, 3), scheme="scaled-fp8-e5m2/v1"),
+            np.float32(0.5),
+            rounding="none", saturation="none",
+        ),
+        QuantizationCase(
+            "scaled-fp8-e4m3fn-per-axis-axis0", "scaled-fp8-e4m3fn/v1", "per_axis",
+            (3, 5),
+            _fp8_codes((3, 5), roll=2, scheme="scaled-fp8-e4m3fn/v1"),
+            _cycle([0.5, 0.25, 1.0], (3,)),
+            axis=0,
+        ),
+        QuantizationCase(
+            "scaled-fp8-e5m2-per-axis-axis0", "scaled-fp8-e5m2/v1", "per_axis",
+            (3, 5),
+            _fp8_codes((3, 5), roll=3, scheme="scaled-fp8-e5m2/v1"),
+            _cycle([0.5, 0.25, 1.0], (3,)),
+            axis=0,
+        ),
+        QuantizationCase(
+            "scaled-fp8-e5m2-per-axis-axis1", "scaled-fp8-e5m2/v1", "per_axis",
+            (3, 5),
+            _fp8_codes((3, 5), roll=5, scheme="scaled-fp8-e5m2/v1"),
+            _cycle([0.5, 0.25, 1.0, 2.0, 0.125], (5,)),
+            axis=1,
+        ),
+        QuantizationCase(
+            "scaled-fp8-e4m3fn-per-group-axis1", "scaled-fp8-e4m3fn/v1", "per_group",
+            (4, 7),
+            _fp8_codes((4, 7), roll=4, scheme="scaled-fp8-e4m3fn/v1"),
+            _cycle([0.5, 0.25, 1.0, 2.0, 0.125, 0.75, 1.5, 0.375, 0.625], (4, 3)),
+            axis=1, group_size=3,
+        ),
+        QuantizationCase(
+            "scaled-fp8-e5m2-per-group-axis1", "scaled-fp8-e5m2/v1", "per_group",
+            (4, 7),
+            _fp8_codes((4, 7), roll=1, scheme="scaled-fp8-e5m2/v1"),
+            _cycle([0.5, 0.25, 1.0, 2.0, 0.125, 0.75, 1.5, 0.375, 0.625], (4, 3)),
+            axis=1, group_size=3,
+        ),
+        QuantizationCase(
+            "scaled-fp8-e5m2-per-group-axis0", "scaled-fp8-e5m2/v1", "per_group",
+            (5, 3),
+            _fp8_codes((5, 3), roll=2, scheme="scaled-fp8-e5m2/v1"),
+            _cycle([0.5, 0.25, 1.0, 2.0, 0.125, 0.75, 1.5], (3, 3)),
+            axis=0, group_size=2,
+        ),
+        QuantizationCase(
+            "scaled-fp8-e4m3fn-per-block-1x128", "scaled-fp8-e4m3fn/v1", "per_block",
+            (3, 129),
+            _fp8_codes((3, 129), roll=3, scheme="scaled-fp8-e4m3fn/v1"),
+            _cycle([0.5, 0.25, 1.0, 2.0, 0.125, 0.75], (3, 2)),
+            block_shape=(1, 128), rounding="none", saturation="none",
+        ),
+        QuantizationCase(
+            "scaled-fp8-e5m2-per-block-1x128", "scaled-fp8-e5m2/v1", "per_block",
+            (3, 129),
+            _fp8_codes((3, 129), roll=5, scheme="scaled-fp8-e5m2/v1"),
+            _cycle([0.5, 0.25, 1.0, 2.0, 0.125, 0.75], (3, 2)),
+            block_shape=(1, 128),
+        ),
+        QuantizationCase(
+            "scaled-fp8-e4m3fn-per-block-128x128", "scaled-fp8-e4m3fn/v1", "per_block",
+            (129, 129),
+            _fp8_codes((129, 129), roll=7, scheme="scaled-fp8-e4m3fn/v1"),
+            _cycle([0.5, 0.25, 1.0, 2.0], (2, 2)),
+            block_shape=(128, 128), rounding="none", saturation="none",
+        ),
+        QuantizationCase(
+            "scaled-fp8-e5m2-per-block-128x128", "scaled-fp8-e5m2/v1", "per_block",
+            (129, 129),
+            _fp8_codes((129, 129), roll=11, scheme="scaled-fp8-e5m2/v1"),
+            _cycle([0.5, 0.25, 1.0, 2.0], (2, 2)),
+            block_shape=(128, 128),
+        ),
+        QuantizationCase(
+            "scaled-fp8-e5m2-per-block-default-shape", "scaled-fp8-e5m2/v1",
+            "per_block", (2, 3),
+            _fp8_codes((2, 3), roll=9, scheme="scaled-fp8-e5m2/v1"),
+            _cycle([0.5, 1.0], (2, 1)),
+        ),
     ]
 
 
@@ -392,6 +504,8 @@ def _spec_for(
     codebook_identity: str | None,
 ) -> QuantizationSpec:
     codebook_scheme = case.scheme in ("nf4/v1", "lut-q2/v1", "lut-q4/v1")
+    default_rounding = "none" if codebook_scheme else "nearest_even"
+    default_saturation = "none" if codebook_scheme else "clamp"
     return QuantizationSpec(
         logical_shape=case.shape,
         scale_value_id=scale_id,
@@ -401,10 +515,13 @@ def _spec_for(
         group_size=case.group_size,
         scheme=case.scheme,
         storage_dtype=storage,
-        rounding="none" if codebook_scheme else "nearest_even",
-        saturation="none" if codebook_scheme else "clamp",
+        rounding=case.rounding if case.rounding is not None else default_rounding,
+        saturation=(
+            case.saturation if case.saturation is not None else default_saturation
+        ),
         codebook_value_id=codebook_id if codebook_scheme else None,
         codebook=codebook_identity if codebook_scheme else None,
+        block_shape=case.block_shape,
     )
 
 
