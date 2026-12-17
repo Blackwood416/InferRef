@@ -279,7 +279,9 @@ GGUF_PROFILES = [
 
 
 def test_gguf_nibble_and_subblock_layout_is_pinned() -> None:
-    codes32 = np.arange(32, dtype=np.uint8)
+    codes32 = (
+        (np.arange(32) * 3 + np.arange(32) // 16) % 16
+    ).astype(np.uint8)
     q4_0 = _single_tensor_gguf(
         2, (32,), builders.pack_q4_0_block(0.5, codes32)
     )
@@ -296,7 +298,9 @@ def test_gguf_nibble_and_subblock_layout_is_pinned() -> None:
     )
     np.testing.assert_array_equal(item.codes[0], codes32)
 
-    codes_q4k = (np.arange(256) % 16).astype(np.uint8)
+    codes_q4k = (
+        (np.arange(256) % 16) + (np.arange(256) // 32)
+    ).astype(np.uint8) % 16
     q4_k = _single_tensor_gguf(
         12,
         (256,),
