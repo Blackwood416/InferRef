@@ -25,6 +25,7 @@ from inferref.agent.service import (
     extract_testcase,
     run_engine,
     run_scenario,
+    verify_patch,
 )
 from inferref.ir.version import INFERREF_VERSION
 
@@ -398,6 +399,28 @@ def create_server(
             output=allowed_output,
             json_sidecar=allowed_sidecar,
             access_policy=policy.read,
+        ).to_dict()
+
+    @server.tool()
+    def inferref_verify_patch(
+        session: str,
+        rebuild: bool = False,
+        include_neighbors: bool = True,
+    ) -> dict[str, Any]:
+        """Verify an engine patch against an alignment session."""
+        try:
+            allowed_session = policy.write(session, kind="alignment session")
+        except ValueError as exc:
+            return AgentResponse.error(
+                "verify_patch", str(exc), code="path_not_allowed"
+            ).to_dict()
+
+        return verify_patch(
+            allowed_session,
+            rebuild=rebuild,
+            include_neighbors=include_neighbors,
+            access_policy=policy.read,
+            build_policy=policy.write,
         ).to_dict()
 
     return server

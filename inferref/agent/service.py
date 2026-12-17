@@ -107,6 +107,14 @@ def capabilities() -> AgentResponse:
             "mutates": True,
             "description": "Generate markdown and JSON sidecar alignment reports.",
         },
+        {
+            "name": "verify_patch",
+            "mutates": True,
+            "description": (
+                "Optionally rebuild the adapter, re-run the failing boundary and "
+                "neighbors, and report the structured patch delta."
+            ),
+        },
     ]
     return AgentResponse(
         operation="capabilities",
@@ -1339,3 +1347,292 @@ def alignment_report(
 
 
 align_report = alignment_report
+
+
+def verify_patch(
+    session_dir: str | Path,
+    *,
+    rebuild: bool = False,
+    include_neighbors: bool = True,
+    adapter_path: str | Path | None = None,
+    access_policy: Any = None,
+    build_policy: Any = None,
+) -> AgentResponse:
+    """Re-verify the active failing boundary and neighbors after an engine patch."""
+    from inferref.agent.build import run_adapter_build
+    from inferref.alignment import AlignmentRunner, AlignmentStore, inventory_boundaries
+    from inferref.alignment.evidence import normalize_engine_identity
+    from inferref.alignment.hashing import (
+        binary_paths_fingerprint,
+        normalized_adapter_sha256,
+    )
+    from inferref.alignment.runner import resolve_engine_identity
+    from inferref.alignment.verify import (
+        empty_failure_details,
+        evidence_order,
+        failure_details,
+        first_failure_moved,
+        latest_evidence_for_boundary,
+        resolve_active_failing_boundary,
+        select_verify_boundaries,
+    )
+    from inferref.alignment.verify import (
+        previous_status as resolve_previous_status,
+    )
+
+    operation = "verify_patch"
+    try:
+        s_dir = Path(session_dir).resolve()
+        if access_policy is not None:
+            s_dir = Path(access_policy(s_dir, "alignment session")).resolve()
+        if not (s_dir / "alignment.json").is_file():
+            return AgentResponse.error(operation, f"no alignment session found at {s_dir}")
+
+        store = AlignmentStore.load(s_dir)
+        snap = store.snapshot
+        _validate_scenario_access(store, access_policy)
+
+        t_path = Path(snap.source["trace"]["path"]).resolve()
+        if access_policy is not None:
+            t_path = Path(access_policy(t_path, "trace input")).resolve()
+
+        if adapter_path is not None:
+            a_path = Path(adapter_path).resolve()
+        else:
+            a_path = Path(snap.target["adapter"]["path"]).resolve()
+        if access_policy is not None:
+            a_path = Path(access_policy(a_path, "adapter")).resolve()
+
+        if not a_path.is_file():
+            return AgentResponse.error(operation, f"adapter file not found: {a_path}")
+
+        engine_adapter = EngineAdapter.load(a_path)
+        actual_adapter_sha = normalized_adapter_sha256(engine_adapter.to_dict())
+        pinned_adapter_sha = snap.target["adapter"]["normalized_sha256"]
+        if actual_adapter_sha != pinned_adapter_sha:
+            return AgentResponse.error(
+                operation,
+                f"adapter digest mismatch: expected {pinned_adapter_sha}, "
+                f"got {actual_adapter_sha}",
+                code="adapter_digest_mismatch",
+            )
+
+        pkg = TracePackage.load(t_path)
+        inventory = inventory_boundaries(pkg)
+
+        failing_boundary = resolve_active_failing_boundary(snap, inventory)
+        if failing_boundary is None:
+            return AgentResponse.error(
+                operation,
+                "no active failing boundary in alignment session",
+                code="invalid_request",
+            )
+
+        selected_ids = select_verify_boundaries(
+            snap, inventory, failing_boundary, include_neighbors=include_neighbors
+        )
+
+        evidence_values = list(store.evidence.values())
+        order = evidence_order(store.events)
+        prior_statuses = {
+            bid: resolve_previous_status(
+                snap, inventory, evidence_values, order, bid
+            )
+            for bid in selected_ids
+        }
+        failing_evidence = latest_evidence_for_boundary(
+            evidence_values,
+            order,
+            inventory,
+            failing_boundary,
+            results=("fail", "error"),
+        )
+        if failing_evidence is None:
+            failing_evidence = latest_evidence_for_boundary(
+                evidence_values, order, inventory, failing_boundary
+            )
+        before_details = (
+            failure_details(store.root, failing_evidence)
+            if failing_evidence is not None
+            else empty_failure_details()
+        )
+        previous_identity = None
+        if failing_evidence is not None and isinstance(
+            failing_evidence.provenance, Mapping
+        ):
+            raw_identity = failing_evidence.provenance.get("engine_identity")
+            if isinstance(raw_identity, Mapping):
+                previous_identity = normalize_engine_identity(raw_identity)
+
+        build_result: dict[str, Any] | None = None
+        if rebuild:
+            if engine_adapter.build is None:
+                return AgentResponse.error(
+                    operation,
+                    "adapter does not declare a build",
+                    code="invalid_request",
+                )
+            effective_build_policy = (
+                build_policy if build_policy is not None else access_policy
+            )
+            build_result = run_adapter_build(
+                engine_adapter, policy=effective_build_policy
+            )
+            if build_result.get("status") != "ok":
+                return AgentResponse.error(
+                    operation,
+                    "adapter build "
+                    f"{build_result.get('status', 'failed')}: "
+                    f"{build_result.get('error') or 'build failed'}",
+                    code="build_failed",
+                    data={
+                        "boundary": failing_boundary,
+                        "build": build_result,
+                        "stdout": build_result.get("stdout", ""),
+                        "stderr": build_result.get("stderr", ""),
+                        "exit_code": build_result.get("exit_code"),
+                    },
+                )
+
+        if engine_adapter.binary_paths:
+            fingerprint = binary_paths_fingerprint(engine_adapter)
+            current_identity: dict[str, Any] = {
+                "kind": "binary",
+                "revision": f"sha256:{fingerprint['fingerprint'][:16]}",
+                "dirty": False,
+                "path_sha256": fingerprint["fingerprint"],
+                "files": fingerprint["files"],
+            }
+        else:
+            current_identity = resolve_engine_identity(engine_adapter)
+
+        binary_changed = False
+        warning: str | None = None
+        current_normalized = normalize_engine_identity(current_identity)
+        if previous_identity is not None:
+            previous_key = (
+                previous_identity["kind"],
+                previous_identity["revision"],
+                previous_identity["dirty"],
+            )
+            current_key = (
+                current_normalized["kind"],
+                current_normalized["revision"],
+                current_normalized["dirty"],
+            )
+            binary_changed = previous_key != current_key
+            if not binary_changed:
+                warning = (
+                    "binary fingerprint unchanged since the previous failing run "
+                    f"({current_normalized['revision']}); rebuild the engine before "
+                    "re-verifying"
+                )
+
+        runner = AlignmentRunner(store, pkg, engine_adapter, inventory=inventory)
+        results = runner.run(
+            limit=len(selected_ids),
+            boundary_ids=selected_ids,
+            continue_on_fail=True,
+        )
+        result_by_boundary = {result.boundary: result for result in results}
+        failing_result = result_by_boundary.get(failing_boundary)
+        if failing_result is None:
+            return AgentResponse.error(
+                operation,
+                f"failing boundary was not executed: {failing_boundary}",
+                code="verification_failed",
+            )
+
+        current_status = failing_result.status
+        after_details = (
+            failure_details(store.root, failing_result.evidence)
+            if failing_result.evidence is not None
+            else empty_failure_details()
+        )
+        neighbor_results: list[dict[str, Any]] = []
+        regressions: list[dict[str, Any]] = []
+        for bid in selected_ids:
+            if bid == failing_boundary:
+                continue
+            neighbor = result_by_boundary.get(bid)
+            status = neighbor.status if neighbor is not None else "error"
+            neighbor_results.append({"boundary": bid, "status": status})
+            prior = prior_statuses.get(bid)
+            if prior == "pass" and status in ("fail", "error"):
+                regressions.append(
+                    {
+                        "boundary": bid,
+                        "previous_status": prior,
+                        "current_status": status,
+                    }
+                )
+
+        max_abs_error_before = before_details.get("max_abs_error")
+        max_abs_error_after = after_details.get("max_abs_error")
+        error_ratio = None
+        if (
+            isinstance(max_abs_error_before, (int, float))
+            and not isinstance(max_abs_error_before, bool)
+            and max_abs_error_before > 0
+            and isinstance(max_abs_error_after, (int, float))
+            and not isinstance(max_abs_error_after, bool)
+        ):
+            error_ratio = float(max_abs_error_after) / float(max_abs_error_before)
+
+        moved = first_failure_moved(
+            before_details,
+            after_details,
+            current_status=current_status,
+            neighbor_results=neighbor_results,
+        )
+
+        if current_status == "pass":
+            response_status = "pass"
+        elif current_status == "fail":
+            response_status = "fail"
+        else:
+            response_status = "error"
+
+        diagnostics: tuple[dict[str, Any], ...] = ()
+        if response_status == "error":
+            message = failing_result.error_message
+            if not message and failing_result.evidence is not None:
+                message = str(
+                    failing_result.evidence.observations.get("comparison_status")
+                    or "failing boundary verification errored"
+                )
+            diagnostics = (
+                {
+                    "severity": "error",
+                    "code": current_status or "verification_error",
+                    "message": message
+                    or "failing boundary verification errored",
+                },
+            )
+
+        data: dict[str, Any] = {
+            "boundary": failing_boundary,
+            "binary_changed": binary_changed,
+            "warning": warning,
+            "previous_status": prior_statuses.get(failing_boundary),
+            "current_status": current_status,
+            "max_abs_error_before": max_abs_error_before,
+            "max_abs_error_after": max_abs_error_after,
+            "error_ratio": error_ratio,
+            "first_failure_moved": moved,
+            "regressions": regressions,
+            "neighbor_results": neighbor_results,
+            "engine_identity": current_identity,
+        }
+        if build_result is not None:
+            data["build"] = build_result
+
+        return AgentResponse(
+            operation=operation,
+            status=response_status,
+            data=data,
+            diagnostics=diagnostics,
+        )
+    except Exception as exc:
+        code = "path_not_allowed" if _is_path_error(exc) else "invalid_request"
+        return AgentResponse.error(operation, str(exc), code=code)
