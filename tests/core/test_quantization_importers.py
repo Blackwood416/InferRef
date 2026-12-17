@@ -312,7 +312,9 @@ def test_gguf_nibble_and_subblock_layout_is_pinned() -> None:
     np.testing.assert_array_equal(item.codes, codes_q4k)
 
     codes_q2k = (
-        (np.arange(256) % 4) + (np.arange(256) // 16)
+        (np.arange(256) % 4)
+        + (np.arange(256) // 16)
+        + (np.arange(256) % 16 // 4) * (np.arange(256) // 64)
     ).astype(np.uint8) % 4
     q2_k = _single_tensor_gguf(
         10,
