@@ -582,6 +582,7 @@ def test_no_inferref_checker_policy_and_sealed_audit(tmp_path: Path) -> None:
     failed = _run_checker(checker, workspace, workspace / "engine.py")
     assert failed.returncode == 1
     assert failed.stdout.splitlines() == ["FAIL"]
+    assert not (trial_root / "checker-runs").exists()
     forbidden = ("metrics", "first_failure", "shape", "holdout", "coordinate")
     assert all(word not in failed.stdout.lower() for word in forbidden)
 
@@ -631,6 +632,18 @@ def test_no_inferref_checker_policy_and_sealed_audit(tmp_path: Path) -> None:
     assert not load_checker_audit(
         wrong_tool, max_engine_runs=benchmark.max_engine_runs
     ).valid
+
+    lock = trial_root / "audit.jsonl.lock"
+    lock.write_text("locked", encoding="utf-8")
+    locked = _run_checker(checker, workspace, workspace / "engine.py")
+    assert locked.returncode == 3
+    assert locked.stdout.splitlines() == ["ERROR: audit_invalid"]
+    assert lock.is_file()
+    lock.unlink()
+    unlocked = _run_checker(checker, workspace, workspace / "engine.py")
+    assert unlocked.returncode == 2
+    assert unlocked.stdout.splitlines() == ["BUDGET_EXHAUSTED"]
+    assert not lock.exists()
 
 
 def test_no_inferref_evaluation_keeps_integrity_and_holdouts(

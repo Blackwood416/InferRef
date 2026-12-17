@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -174,6 +175,41 @@ def run_checker(
 
     trial_root = Path(trial_root).resolve()
     audit_path = trial_root / "audit.jsonl"
+    lock_path = audit_path.with_name(audit_path.name + ".lock")
+    try:
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        print("ERROR: audit_invalid")
+        return 3
+    except OSError:
+        print("ERROR: audit_invalid")
+        return 3
+    os.close(descriptor)
+    try:
+        return _run_checker_locked(
+            trial_root,
+            audit_path,
+            kind=kind,
+            visible_case=visible_case,
+            max_engine_runs=max_engine_runs,
+            argv=argv,
+        )
+    finally:
+        try:
+            lock_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _run_checker_locked(
+    trial_root: Path,
+    audit_path: Path,
+    *,
+    kind: str,
+    visible_case: dict[str, Any],
+    max_engine_runs: int,
+    argv: list[str] | None = None,
+) -> int:
     try:
         prior_records, prior_lines = _read_prior_audit(audit_path)
     except (OSError, ValueError, UnicodeDecodeError):
@@ -209,13 +245,14 @@ def run_checker(
         case = EvaluationCase.from_dict(
             visible_case, where="visible", kind=kind
         )
-        outcome = execute_case(
-            case,
-            engine=engine_path,
-            runs_root=trial_root / "checker-runs",
-            kind=kind,
-        )
-        outcome_status = outcome.get("status")
+        with tempfile.TemporaryDirectory(prefix="inferref-checker-") as run_dir:
+            outcome = execute_case(
+                case,
+                engine=engine_path,
+                runs_root=Path(run_dir),
+                kind=kind,
+            )
+            outcome_status = outcome.get("status")
     except Exception:
         outcome_status = "execution_error"
     if outcome_status == "pass":

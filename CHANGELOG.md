@@ -59,6 +59,11 @@ quantization and the matching C++ reader ABI.
   `Q4_0`, `Q4_1`, `Q4_K`, `Q2_K`), AWQ/GPTQ 4-bit packed tensors and TorchAO
   affine INT8/INT4 state dicts, with fail-closed profile validation and no
   Torch or third-party runtime dependency.
+- Evaluation v0.3 and Attestation 0.6 with three arms
+  (`inferref_full`, `inferref_status_only`, `no_inferref`), `--repeats` and
+  `--randomize-order`, per-cell pass-rate/median/IQR aggregates, a sealed
+  CLI checker for `no_inferref`, and verifiable canonical attestation digests;
+  report 0.2 and attestation 0.5 remain readable.
 
 ## 0.12.2 — 2026-11-13
 
