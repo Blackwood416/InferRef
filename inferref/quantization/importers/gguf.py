@@ -343,14 +343,11 @@ def _exact_integer_zero_point(
     return ratio.astype(np.uint8)
 
 
-def _unpack_adjacent_nibbles(packed: np.ndarray) -> np.ndarray:
-    """Unpack low-nibble-first adjacent pairs: element 2k low, 2k+1 high."""
+def _unpack_split_nibbles(packed: np.ndarray) -> np.ndarray:
+    """Unpack GGML nibble bytes: low nibble = first half, high = second half."""
     low = packed & np.uint8(0x0F)
     high = packed >> np.uint8(4)
-    codes = np.empty((packed.shape[0], packed.shape[1] * 2), dtype=np.uint8)
-    codes[:, 0::2] = low
-    codes[:, 1::2] = high
-    return codes
+    return np.concatenate((low, high), axis=1)
 
 
 def _affine_uint4_spec(
@@ -404,7 +401,7 @@ def _project_q4_0(
     scales = _finite(_fp16_column(blocks, 0), "Q4_0 scale")
     if np.any(scales <= 0):
         raise QuantizationError("Q4_0 scale must be strictly positive")
-    codes = _unpack_adjacent_nibbles(blocks[:, 2:18]).reshape(info.logical_shape)
+    codes = _unpack_split_nibbles(blocks[:, 2:18]).reshape(info.logical_shape)
     shape = _group_shape(info.logical_shape)
     spec = _affine_uint4_spec(info, scale_value_id, zero_point_value_id)
     zero_points = np.full(shape, 8, dtype=np.uint8)
@@ -446,7 +443,7 @@ def _project_q4_1(
         raise QuantizationError(
             "Q4_1 offset is not exactly representable as -zero_point * scale"
         )
-    codes = _unpack_adjacent_nibbles(blocks[:, 4:20]).reshape(info.logical_shape)
+    codes = _unpack_split_nibbles(blocks[:, 4:20]).reshape(info.logical_shape)
     shape = _group_shape(info.logical_shape)
     spec = _affine_uint4_spec(info, scale_value_id, zero_point_value_id)
     return _finalize(

@@ -112,13 +112,16 @@ offsets, and shape mismatches. Allowed ggml types:
 - `Q8_0` (type 8, block 32): fp16 `d` + 32 int8 quants; dequant `d * q`.
   Project to `affine-int8/v1`, `per_group`, `group_size=32`, last-dim axis,
   symmetric (no zero point); `d` is widened to float32.
-- `Q4_0` (type 2, block 32): fp16 `d` + 16 bytes low-nibble-first; dequant
-  `d * (q - 8)`. Project to `affine-uint4/v1`, `per_group`, `group_size=32`,
-  last-dim axis, scale `d`, zero point parameter filled with `8`.
-- `Q4_1` (type 3, block 32): fp16 `d` + fp16 `m` + 16 bytes low-nibble-first;
-  dequant `d * q + m`. Representable as `affine-uint4/v1` only when `d > 0`,
-  `z = -m / d` is an integer in `[0, 15]`, and `float32(z * d) == m`; then
-  scale `d`, zero point `z`; otherwise fail closed.
+- `Q4_0` (type 2, block 32): fp16 `d` + 16 bytes; byte `j` packs element `j`
+  in the low nibble and element `j + 16` in the high nibble (GGML layout);
+  dequant `d * (q - 8)`. Project to `affine-uint4/v1`, `per_group`,
+  `group_size=32`, last-dim axis, scale `d`, zero point parameter filled with
+  `8`.
+- `Q4_1` (type 3, block 32): fp16 `d` + fp16 `m` + 16 bytes packed with the
+  same low-half/high-half nibble layout; dequant `d * q + m`. Representable as
+  `affine-uint4/v1` only when `d > 0`, `z = -m / d` is an integer in `[0, 15]`,
+  and `float32(-z * d) == m`; then scale `d`, zero point `z`; otherwise fail
+  closed.
 - `Q4_K` (type 12, super-block 256, 8 sub-blocks of 32): standard GGML
   `d`/`dmin`/6-bit scales/mins and 4-bit quants. Dequant
   `(d * sc) * q - dmin * min`. Project to `affine-uint4/v1`, `per_group`,

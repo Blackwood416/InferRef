@@ -109,7 +109,7 @@ def _assert_input_bits(
 
 def test_goldens_match_python_reference() -> None:
     cases = _golden_cases()
-    assert len(cases) >= 26
+    assert len(cases) >= 38
     for case in cases:
         case_dir = FIXTURE_ROOT / case["testcase"]
         manifest = json.loads((case_dir / "testcase.json").read_text(encoding="utf-8"))
@@ -351,6 +351,14 @@ def _existing_selftest() -> Path | None:
     override = os.environ.get("INFERREF_CPP_QUANTIZATION_SELFTEST")
     if override:
         return Path(override)
+    sources = [
+        *sorted((REPO_ROOT / "cpp" / "include" / "inferref").glob("*.hpp")),
+        REPO_ROOT / "cpp" / "examples" / "quantization_selftest" / "main.cpp",
+    ]
+    newest_source = max(
+        (path.stat().st_mtime for path in sources if path.is_file()),
+        default=0.0,
+    )
     for build in sorted(REPO_ROOT.glob("cpp/build*")):
         for candidate in (
             build / "inferref_quantization_selftest.exe",
@@ -358,7 +366,7 @@ def _existing_selftest() -> Path | None:
             build / "Release" / "inferref_quantization_selftest.exe",
             build / "Release" / "inferref_quantization_selftest",
         ):
-            if candidate.is_file():
+            if candidate.is_file() and candidate.stat().st_mtime >= newest_source:
                 return candidate
     return None
 

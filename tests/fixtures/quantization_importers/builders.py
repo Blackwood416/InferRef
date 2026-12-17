@@ -98,7 +98,7 @@ def pack_q4_0_block(d: float, nibbles: np.ndarray) -> bytes:
     if nibbles.shape != (32,):
         raise ValueError("Q4_0 block requires 32 nibbles")
     packed = bytes(
-        int(nibbles[2 * i]) | (int(nibbles[2 * i + 1]) << 4) for i in range(16)
+        int(nibbles[i]) | (int(nibbles[i + 16]) << 4) for i in range(16)
     )
     return struct.pack("<e", float(d)) + packed
 
@@ -108,7 +108,7 @@ def pack_q4_1_block(d: float, m: float, nibbles: np.ndarray) -> bytes:
     if nibbles.shape != (32,):
         raise ValueError("Q4_1 block requires 32 nibbles")
     packed = bytes(
-        int(nibbles[2 * i]) | (int(nibbles[2 * i + 1]) << 4) for i in range(16)
+        int(nibbles[i]) | (int(nibbles[i + 16]) << 4) for i in range(16)
     )
     return struct.pack("<ee", float(d), float(m)) + packed
 

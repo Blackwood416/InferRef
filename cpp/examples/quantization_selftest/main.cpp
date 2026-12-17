@@ -2102,7 +2102,7 @@ void TestGoldenDirectory(const std::string &directory)
               root.At("format").string == "inferref-cpp-quantization-goldens",
           "goldens.json format");
     const auto &cases = root.At("cases").array;
-    Check(cases.size() >= 26, "goldens.json has at least 26 cases");
+    Check(cases.size() >= 38, "goldens.json has at least 38 cases");
     for (const inferref::json::Value &entry : cases)
     {
         const std::string name = entry.At("name").string;
