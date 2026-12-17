@@ -282,6 +282,52 @@ GGUF_PROFILES = [
     ("builder", "zero_id", "codebook_id", "scheme", "storage", "identity"),
     GGUF_PROFILES,
 )
+def test_gguf_nibble_and_subblock_layout_is_pinned() -> None:
+    codes32 = np.arange(32, dtype=np.uint8)
+    q4_0 = _single_tensor_gguf(
+        2, (32,), builders.pack_q4_0_block(0.5, codes32)
+    )
+    item = import_gguf(
+        q4_0, tensor_name="w", scale_value_id=10, zero_point_value_id=11
+    )
+    np.testing.assert_array_equal(item.codes[0], codes32)
+
+    q4_1 = _single_tensor_gguf(
+        3, (32,), builders.pack_q4_1_block(0.5, -4.0, codes32)
+    )
+    item = import_gguf(
+        q4_1, tensor_name="w", scale_value_id=10, zero_point_value_id=11
+    )
+    np.testing.assert_array_equal(item.codes[0], codes32)
+
+    codes_q4k = (np.arange(256) % 16).astype(np.uint8)
+    q4_k = _single_tensor_gguf(
+        12,
+        (256,),
+        builders.pack_q4_k_block(1.0, 0.0, [1] * 8, [0] * 8, codes_q4k),
+    )
+    item = import_gguf(
+        q4_k, tensor_name="w", scale_value_id=10, zero_point_value_id=11
+    )
+    np.testing.assert_array_equal(item.codes[0], codes_q4k)
+
+    codes_q2k = (
+        (np.arange(256) % 4) + (np.arange(256) // 16)
+    ).astype(np.uint8) % 4
+    q2_k = _single_tensor_gguf(
+        10,
+        (256,),
+        builders.pack_q2_k_block(1.0, 0.0, [1] * 16, [0] * 16, codes_q2k),
+    )
+    item = import_gguf(
+        q2_k,
+        tensor_name="w",
+        scale_value_id=10,
+        codebook_value_id=11,
+    )
+    np.testing.assert_array_equal(item.codes[0], codes_q2k)
+
+
 def test_gguf_profiles_project_and_roundtrip(
     builder, zero_id, codebook_id, scheme, storage, identity
 ):

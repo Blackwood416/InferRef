@@ -128,13 +128,15 @@ offsets, and shape mismatches. Allowed ggml types:
   `group_size=32`, last-dim axis, scale `float32(d * sc)`, zero point
   `z = (dmin * min) / (d * sc)`; require `z` finite integer in `[0, 15]` and
   `float32(z * scale) == float32(dmin * min)`, otherwise fail closed.
-- `Q2_K` (type 10, super-block 256, 8 sub-blocks of 32): standard GGML
-  16-byte scales, 64-byte 2-bit quants, fp16 `d`/`dmin`; dequant
-  `(d * sc) * q - dmin * min`. Project to `lut-q2/v1`, `per_group`,
+- `Q2_K` (type 10, super-block 256): standard GGML layout with 16 sub-blocks
+  of 16 elements (16-byte scales, 64-byte 2-bit quants, fp16 `d`/`dmin`);
+  dequant `(d * sc) * q - dmin * min`. Adjacent 16-element sub-blocks
+  `2g`/`2g+1` are paired into one 32-element group and must share the same
+  scale/min, otherwise fail closed. Project to `lut-q2/v1`, `per_group`,
   `group_size=32`, flattened row-major blocks, codebook
   `[0-z, 1-z, 2-z, 3-z]` (float32, identity `"gguf-q2k/v1"`), scale
   `float32(d * sc)`. Require one integer `z = (dmin * min) / (d * sc)` in
-  `[0, 3]` shared by every sub-block of the tensor with exact float32
+  `[0, 3]` shared by every group of the tensor with exact float32
   `float32(z * scale) == float32(dmin * min)`; otherwise fail closed.
 - Every allowed tensor requires the last dimension divisible by 32 and
   row-major block alignment. Unsupported K-quant sub-variants fail closed.
@@ -164,11 +166,12 @@ of the same shape unpacked to uint8. No AutoAWQ/AutoGPTQ import is used.
 ### 4.3 TorchAO (`torchao.py`)
 
 Pure metadata projection helper accepting a mapping with keys exactly
-`weight`, `scale`, optional `zero_point`, `bits`, `group_size`, `granularity`,
-`axis`, `layout`. Require `layout == "affine"`, `bits in {4, 8}`, no
-`desc_act`, and code dtype uint8 for `bits=4` (`affine-uint4/v1`) or int8 for
-`bits=8` (`affine-int8/v1`); reject int8 `bits=4` unless explicitly declared
-as `affine-int4/v1` with `code_dtype="int8"`. `weight` is the logical
+`weight`, `scale`, optional `zero_point`, optional `code_dtype`, `bits`,
+`group_size`, `granularity`, `axis`, `layout`. Require `layout == "affine"`,
+`bits in {4, 8}`, no `desc_act`, and code dtype uint8 for `bits=4`
+(`affine-uint4/v1`) or int8 for `bits=8` (`affine-int8/v1`); reject int8
+`bits=4` unless explicitly declared as `affine-int4/v1` with
+`code_dtype="int8"`. `weight` is the logical
 `[rows, cols]` code array; `scale`/`zero_point` must be ordinary arrays whose
 shapes equal the `QuantizationSpec.parameter_shape`. Unknown keys or
 unsupported layouts fail closed. No torch import or tensor object is accepted.
