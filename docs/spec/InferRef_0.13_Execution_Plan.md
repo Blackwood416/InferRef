@@ -473,6 +473,7 @@ Exclusive files:
 - `tests/core/test_quantization_kv_cache.py` (approved deviation: W1a scaled-FP8 descriptor negative expectations for newly supported e5m2/per_block/per_axis axes only)
 - `tests/core/test_quantization_artifacts.py` (approved deviation: W1a negative expectation for e5m2 feature token only)
 - `tests/core/test_contracts.py` (M3 cases only)
+- `tests/core/test_contract_registry.py` (approved deviation: hard-coded built-in contract ID expectations only)
 - `tests/core/test_quantization_scaled_fp8.py` (new)
 - `tests/core/test_w8a8_contract.py`
 - `tests/core/test_w8a8_reference.py`
