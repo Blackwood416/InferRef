@@ -763,6 +763,7 @@ def test_status_only_mcp_strips_element_level_diagnostics(tmp_path: Path) -> Non
                 "metrics",
                 "first_failure",
                 "comparisons",
+                "diagnostics",
                 "shape",
                 "input_view",
                 "output",

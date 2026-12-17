@@ -59,6 +59,7 @@ class TensorComparison:
     atol: float = 0.0
     rtol: float = 0.0
     comparison_domain: str | None = None
+    diagnostics: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -92,6 +93,8 @@ class TensorComparison:
             out["layout"] = self.layout.to_dict()
         if self.metrics is not None:
             out["metrics"] = self.metrics.to_dict()
+        if self.diagnostics:
+            out["diagnostics"] = self.diagnostics
         return out
 
 
@@ -188,6 +191,7 @@ def compare_tensors(
     policy: TolerancePolicy,
     ignore_stride: bool = False,
     strict_layout: bool = False,
+    group_size: int | None = None,
 ) -> TensorComparison:
     """Compare one decoded tensor pair, separating layout from value errors.
 
@@ -232,6 +236,20 @@ def compare_tensors(
     elif not values_ok and not layout_ok:
         message = "value mismatch and layout mismatch: " + layout.summary()
 
+    diagnostics: list[dict[str, Any]] = []
+    if not values_ok:
+        from inferref.compare.diagnostics import classify_failure
+
+        try:
+            diagnostics = classify_failure(
+                reference,
+                actual,
+                group_size=group_size,
+                tolerance={"atol": atol, "rtol": rtol},
+            )
+        except ValueError:
+            diagnostics = []
+
     return TensorComparison(
         name=name,
         status=status,
@@ -240,6 +258,7 @@ def compare_tensors(
         message=message,
         atol=atol,
         rtol=rtol,
+        diagnostics=diagnostics,
     )
 
 
@@ -575,6 +594,11 @@ def compare_testcase(
                 ignore_stride=role_ignore_stride,
                 strict_layout=role_strict_layout,
                 value_id=value_id,
+                group_size=(
+                    output["quantization"].get("group_size")
+                    if isinstance(output.get("quantization"), dict)
+                    else None
+                ),
             )
             if "quantization" in output:
                 from dataclasses import replace
@@ -590,7 +614,12 @@ def compare_testcase(
                     decoded = dequantize(reference, QuantizationSpec.from_dict(output["quantization"]), values=parameters)
                     comparison = compare_tensors(name, replace(reference, dtype="float32", data=decoded),
                                                  codec.read(actual_path), policy=role_policy,
-                                                 ignore_stride=role_ignore_stride, strict_layout=role_strict_layout)
+                                                 ignore_stride=role_ignore_stride, strict_layout=role_strict_layout,
+                                                 group_size=(
+                                                     output["quantization"].get("group_size")
+                                                     if isinstance(output.get("quantization"), dict)
+                                                     else None
+                                                 ))
                 except (ValueError, OSError, TypeError) as exc:
                     comparison = TensorComparison(name=name, status=STATUS_ERROR, message=str(exc))
                 comparison.comparison_domain = "dequantized_reference_vs_float32_output"
@@ -628,6 +657,7 @@ def _compare_one_file(
     ignore_stride: bool,
     strict_layout: bool = False,
     value_id: Any = None,
+    group_size: int | None = None,
 ) -> TensorComparison:
     if actual_path is None or not actual_path.is_file():
         return TensorComparison(
@@ -662,6 +692,7 @@ def _compare_one_file(
         policy=policy,
         ignore_stride=ignore_stride,
         strict_layout=strict_layout,
+        group_size=group_size,
     )
     comparison.value_id = value_id
     return comparison
@@ -787,10 +818,17 @@ def compare_traces(
                     try:
                         if quantization_mode == "raw_codes" and (value.quantization is None or actual_value.quantization is None):
                             raise ValueError("raw_codes comparison requires quantized descriptors on both sides")
+                        descriptor = value.quantization
+                        group_size = (
+                            descriptor.get("group_size")
+                            if isinstance(descriptor, dict)
+                            else getattr(descriptor, "group_size", None)
+                        )
                         comparison = compare_tensors(
                             name, trace_tensor(ref_pkg, value_id, dequantize=quantization_mode == "dequantized"),
                             trace_tensor(act_pkg, _actual_value_id, dequantize=quantization_mode == "dequantized"),
                             policy=policy, ignore_stride=ignore_stride, strict_layout=strict_layout,
+                            group_size=group_size,
                         )
                     except (ValueError, OSError) as exc:
                         comparison = TensorComparison(name=name, status=STATUS_ERROR, message=str(exc))

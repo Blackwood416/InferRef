@@ -1,0 +1,254 @@
+"""Tests for the 0.13 deterministic diagnostic fingerprints."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from inferref.compare.compare import compare_tensors, compare_testcase
+from inferref.compare.diagnostics import PATTERN_PRIORITY, classify_failure
+from inferref.compare.tolerance import TolerancePolicy
+from inferref.tensor import codec
+
+
+def _view(values: np.ndarray):
+    array = np.asarray(values, dtype=np.float32)
+    return codec.decode(
+        codec.encode(
+            dtype="float32",
+            shape=array.shape,
+            stride=codec.contiguous_stride(array.shape),
+            storage_offset=0,
+            payload=array.tobytes(),
+        )
+    )
+
+
+def _make_testcase(root: Path, outputs: dict[str, np.ndarray]) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    entries = []
+    values = []
+    for index, (name, array) in enumerate(outputs.items(), start=1):
+        relative = f"payloads/{name}.irtensor"
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        codec.write_array(path, array)
+        entries.append(
+            {
+                "name": name,
+                "value_id": index,
+                "payload": relative,
+                **codec.read(path).to_metadata(),
+            }
+        )
+        values.append({"id": index})
+    (root / "testcase.json").write_text(
+        json.dumps(
+            {
+                "format": "inferref-testcase",
+                "format_version": "0.1",
+                "name": "diagnostics",
+                "inputs": [],
+                "outputs": entries,
+                "values": values,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_pattern_priority_is_fixed() -> None:
+    assert PATTERN_PRIORITY == (
+        "nan_inf_propagation",
+        "sign_inversion",
+        "group_boundary_periodic",
+        "single_slice_localized",
+        "tail_padding_only",
+        "uniform_scale_drift",
+    )
+
+
+def test_nan_inf_propagation() -> None:
+    reference = np.ones(16, dtype=np.float32)
+    actual = reference.copy()
+    actual[1] = np.nan
+    actual[7] = np.inf
+    results = classify_failure(reference, actual)
+    assert [item["pattern_id"] for item in results] == ["nan_inf_propagation"]
+    evidence = results[0]["evidence"]
+    assert evidence["nonfinite_count"] == 2
+    assert evidence["nan_count"] == 1
+    assert evidence["inf_count"] == 1
+    assert evidence["indices"] == [1, 7]
+
+
+def test_sign_inversion() -> None:
+    reference = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    results = classify_failure(reference, -reference)
+    assert [item["pattern_id"] for item in results] == ["sign_inversion"]
+    assert results[0]["evidence"]["signal"] == "negative_correlation"
+    assert results[0]["confidence"] == 1.0
+
+
+def test_half_sign_flip_is_sign_inversion() -> None:
+    reference = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    actual = reference * np.array([1.0, 1.0, -1.0, -1.0], dtype=np.float32)
+    results = classify_failure(reference, actual)
+    assert results[0]["pattern_id"] == "sign_inversion"
+    assert results[0]["evidence"]["signal"] == "half_sign_flip"
+
+
+def test_group_boundary_periodic() -> None:
+    reference = np.arange(1, 25, dtype=np.float32)
+    multiplier = np.where(
+        (np.arange(24) // 4) % 2 == 0, 2.0, 0.5
+    ).astype(np.float32)
+    actual = reference * multiplier
+    results = classify_failure(reference, actual, group_size=4)
+    assert [item["pattern_id"] for item in results] == ["group_boundary_periodic"]
+    evidence = results[0]["evidence"]
+    assert evidence["group_size"] == 4
+    assert evidence["signal"] == "boundary_change"
+    assert evidence["aligned_fraction"] == 1.0
+
+
+def test_group_boundary_requires_group_size() -> None:
+    reference = np.arange(1, 25, dtype=np.float32)
+    actual = reference * np.where(
+        (np.arange(24) // 4) % 2 == 0, 2.0, 0.5
+    ).astype(np.float32)
+    results = classify_failure(reference, actual)
+    assert "group_boundary_periodic" not in {
+        item["pattern_id"] for item in results
+    }
+
+
+def test_single_slice_localized() -> None:
+    reference = np.ones((2, 4, 4), dtype=np.float32)
+    actual = reference.copy()
+    actual[:, 1, :] += 1.0
+    results = classify_failure(reference, actual)
+    assert [item["pattern_id"] for item in results] == ["single_slice_localized"]
+    evidence = results[0]["evidence"]
+    assert evidence["axis"] == 1
+    assert evidence["affected_slices"] == [1]
+    assert evidence["dominant_slice"] == 1
+
+
+def test_tail_padding_only() -> None:
+    reference = np.ones((4, 4), dtype=np.float32)
+    actual = reference.copy()
+    actual.reshape(-1)[-2:] += 1.0
+    results = classify_failure(reference, actual)
+    assert [item["pattern_id"] for item in results] == ["tail_padding_only"]
+    evidence = results[0]["evidence"]
+    assert evidence["tail_size"] == 2
+    assert evidence["tail_start_flat_index"] == 14
+
+
+def test_uniform_scale_drift() -> None:
+    reference = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    results = classify_failure(reference, reference * 1.5)
+    assert [item["pattern_id"] for item in results] == ["uniform_scale_drift"]
+    evidence = results[0]["evidence"]
+    assert evidence["ratio"] == 1.5
+    assert evidence["relative_spread"] == 0.0
+
+
+def test_matching_arrays_and_no_pattern_return_empty() -> None:
+    values = np.arange(16, dtype=np.float32)
+    assert classify_failure(values, values) == []
+    reference = np.arange(1, 17, dtype=np.float32)
+    actual = reference.copy()
+    actual[3] = 100.0
+    actual[11] = -50.0
+    results = classify_failure(reference, actual)
+    assert results == []
+
+
+def test_shape_mismatch_is_rejected() -> None:
+    with pytest.raises(ValueError):
+        classify_failure(np.ones(4), np.ones(5))
+
+
+def test_tensor_view_inputs_are_supported() -> None:
+    reference = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    results = classify_failure(_view(reference), _view(-reference))
+    assert results[0]["pattern_id"] == "sign_inversion"
+
+
+def test_compare_tensors_attaches_diagnostics_only_on_value_failure() -> None:
+    reference = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    failed = compare_tensors(
+        "out", _view(reference), _view(-reference), policy=TolerancePolicy()
+    )
+    assert failed.diagnostics
+    assert failed.diagnostics[0]["pattern_id"] == "sign_inversion"
+    assert "diagnostics" in failed.to_dict()
+
+    passed = compare_tensors(
+        "out", _view(reference), _view(reference), policy=TolerancePolicy()
+    )
+    assert passed.diagnostics == []
+    assert "diagnostics" not in passed.to_dict()
+
+
+def test_compare_testcase_json_has_diagnostics_for_first_failure(
+    tmp_path: Path,
+) -> None:
+    reference = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    _make_testcase(tmp_path / "tc", {"out": reference})
+    codec.write_array(tmp_path / "engine" / "out.irtensor", -reference)
+
+    report = compare_testcase(tmp_path / "tc", tmp_path / "engine")
+    payload = report.to_dict()
+    assert payload["status"] == "fail"
+    diagnostics = payload["first_failure"]["diagnostics"]
+    assert diagnostics[0]["pattern_id"] == "sign_inversion"
+    assert payload["comparisons"][0]["diagnostics"] == diagnostics
+
+
+def test_compare_testcase_passing_report_has_no_diagnostics(tmp_path: Path) -> None:
+    reference = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    _make_testcase(tmp_path / "tc", {"out": reference})
+    codec.write_array(tmp_path / "engine" / "out.irtensor", reference)
+
+    payload = compare_testcase(tmp_path / "tc", tmp_path / "engine").to_dict()
+    assert payload["status"] == "pass"
+    assert payload["first_failure"] is None
+    assert all("diagnostics" not in item for item in payload["comparisons"])
+
+
+def test_status_only_evaluation_data_omits_diagnostics() -> None:
+    from inferref.agent.evaluation import sanitize_evaluation_response
+    from inferref.agent.protocol import AgentResponse
+
+    reference = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    failed = compare_tensors(
+        "out", _view(reference), _view(-reference), policy=TolerancePolicy()
+    )
+    response = AgentResponse(
+        operation="run_engine",
+        status="fail",
+        data={
+            "run_id": "r1",
+            "kind": "rope",
+            "case": {"id": "visible"},
+            "status": "mismatch",
+            "comparison": {
+                "status": "fail",
+                "first_failure": failed.to_dict(),
+                "comparisons": [failed.to_dict()],
+            },
+        },
+    )
+    sanitized = sanitize_evaluation_response(response, "status_only")
+    encoded = json.dumps(sanitized.data)
+    assert "diagnostics" not in sanitized.data
+    assert '"diagnostics"' not in encoded
+    assert "sign_inversion" not in encoded
+    # Full mode keeps the response untouched.
+    assert sanitize_evaluation_response(response, "full") is response
