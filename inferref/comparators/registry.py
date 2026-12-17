@@ -70,14 +70,25 @@ def _ensure_builtins() -> None:
     if NUMERIC_COMPARATOR_ID not in BUILTIN_COMPARATORS:
         from inferref.comparators.numeric import NumericComparator
         BUILTIN_COMPARATORS[NUMERIC_COMPARATOR_ID] = NumericComparator()
+    from inferref.comparators.moe import (
+        TOPK_INDEX_SET_COMPARATOR_ID,
+        TopKIndexSetComparator,
+    )
+    if TOPK_INDEX_SET_COMPARATOR_ID not in BUILTIN_COMPARATORS:
+        BUILTIN_COMPARATORS[TOPK_INDEX_SET_COMPARATOR_ID] = TopKIndexSetComparator()
 
 
 def _reset_registry() -> None:
     """Reset loaded plugins cache and builtins to initial state (for testing)."""
     global BUILTIN_COMPARATORS
+    from inferref.comparators.moe import (
+        TOPK_INDEX_SET_COMPARATOR_ID,
+        TopKIndexSetComparator,
+    )
     from inferref.comparators.numeric import NumericComparator
     BUILTIN_COMPARATORS = {
         NUMERIC_COMPARATOR_ID: NumericComparator(),
+        TOPK_INDEX_SET_COMPARATOR_ID: TopKIndexSetComparator(),
     }
     _LOADED_PLUGINS.clear()
 

@@ -581,3 +581,83 @@ def test_comparator_list_cli_with_real_distribution(
     show_payload = json.loads(capsys.readouterr().out)
     assert show_payload["status"] == "ok"
     assert show_payload["comparator"]["id"] == "vision/object-detection/v1"
+
+
+# -- 9. Built-in Top-K Index-Set Comparator (0.13 M4) -----------------------
+
+
+def test_topk_index_set_comparator_registered_by_default() -> None:
+    from inferref.comparators.moe import (
+        TOPK_INDEX_SET_COMPARATOR_ID,
+        TopKIndexSetComparator,
+    )
+
+    builtins = builtin_comparators()
+    assert TOPK_INDEX_SET_COMPARATOR_ID == "topk/index-set/v1"
+    assert TOPK_INDEX_SET_COMPARATOR_ID in builtins
+    assert isinstance(builtins[TOPK_INDEX_SET_COMPARATOR_ID], TopKIndexSetComparator)
+    assert builtins[TOPK_INDEX_SET_COMPARATOR_ID].id == "topk/index-set/v1"
+
+    comp = get_comparator("topk/index-set/v1")
+    assert isinstance(comp, TopKIndexSetComparator)
+    assert comp.id == "topk/index-set/v1"
+
+    entries = comparator_list()
+    assert any(
+        entry.id == "topk/index-set/v1"
+        and entry.source == "builtin"
+        and entry.status == "loaded"
+        for entry in entries
+    )
+
+
+def test_topk_index_set_config_validation(tmp_path: Path) -> None:
+    from inferref.comparators.moe import TopKIndexSetComparator
+
+    comp = TopKIndexSetComparator()
+    comp.validate_config(None)
+    comp.validate_config({})
+    comp.validate_config({"logits_role": "router_logits", "near_tie_margin": 0.01})
+    comp.validate_config({"logits_role": "custom_logits", "near_tie_margin": 0})
+    comp.validate_config({"near_tie_margin": 1})
+
+    invalid_configs = [
+        (["invalid"], "must be a dictionary"),
+        ({"unknown_key": 1}, "unknown config key"),
+        ({"logits_role": 123}, "logits_role must be a non-empty string"),
+        ({"logits_role": ""}, "logits_role must be a non-empty string"),
+        ({"logits_role": "   "}, "logits_role must be a non-empty string"),
+        ({"near_tie_margin": "0.01"}, "near_tie_margin must be a finite non-negative float"),
+        ({"near_tie_margin": True}, "near_tie_margin must be a finite non-negative float"),
+        ({"near_tie_margin": -0.01}, "near_tie_margin must be a finite non-negative float"),
+        ({"near_tie_margin": float("nan")}, "near_tie_margin must be a finite non-negative float"),
+        ({"near_tie_margin": float("inf")}, "near_tie_margin must be a finite non-negative float"),
+    ]
+    for config, message in invalid_configs:
+        with pytest.raises(ValueError, match="comparator_config_invalid") as excinfo:
+            comp.validate_config(config)
+        assert message in str(excinfo.value), (config, str(excinfo.value))
+
+    # run_comparator fails closed with the comparator_config_invalid detail.
+    ref_file = _write_irtensor(
+        tmp_path / "config_ref.irtensor", np.array([[0, 1]], dtype=np.int32)
+    )
+    ref_set: ArtifactSet = {"topk_indices": Artifact("topk_indices", ref_file)}
+    result = run_comparator(
+        "topk/index-set/v1", ref_set, ref_set, config={"unknown_key": 1}
+    )
+    assert result.status == "error"
+    assert "comparator_config_invalid" in result.first_failure["message"]
+
+
+def test_cli_comparator_list_and_show_include_topk_index_set(capsys) -> None:
+    assert main(["comparator", "list", "--json"]) == EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert any(
+        entry["id"] == "topk/index-set/v1" and entry["source"] == "builtin"
+        for entry in payload["comparators"]
+    )
+    assert main(["comparator", "show", "topk/index-set/v1", "--json"]) == EXIT_OK
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["status"] == "ok"
+    assert shown["comparator"]["id"] == "topk/index-set/v1"

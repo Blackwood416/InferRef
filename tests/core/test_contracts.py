@@ -120,6 +120,8 @@ def test_registry_covers_builtin_engine_contracts() -> None:
         "linear/nf4-w4a16/v1",
         "linear/nf4-w4a16-bf16/v1",
         "linear/w8a8-int32-accum/v1",
+        "moe/topk-route-combine/v1",
+        "recurrence/gated-deltanet/v1",
         "swiglu/mlp/v1",
     }
     assert get_contract("rmsnorm/last-dim/v1").inputs == ("x", "weight", "epsilon")
@@ -1200,3 +1202,212 @@ def test_lut_q4_is_not_accepted_by_affine_or_nf4_contracts(
         {"x": _tensor([1, 4], dtype), "weight": _quantized(_lut_q4())},
     )
     assert any(message in issue for issue in issues), issues
+
+
+# -- 0.13 M4 MoE and Gated DeltaNet contracts ------------------------------
+
+
+def _moe_tensors() -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]]]:
+    inputs = {
+        "hidden_states": _tensor([2, 4], "float32"),
+        "router_logits": _tensor([2, 5], "float32"),
+        "top_k": _tensor([1], "int32"),
+        "norm_topk_prob": _tensor([1], "bool"),
+        "expert_outputs": _tensor([2, 2, 4], "float32"),
+    }
+    outputs = {
+        "output": _tensor([2, 4], "float32"),
+        "topk_indices": _tensor([2, 2], "int32"),
+        "topk_weights": _tensor([2, 2], "float32"),
+    }
+    return inputs, outputs
+
+
+def test_m4_contract_roles_are_frozen() -> None:
+    moe = get_contract("moe/topk-route-combine/v1")
+    assert moe.inputs == (
+        "hidden_states",
+        "router_logits",
+        "top_k",
+        "norm_topk_prob",
+        "expert_outputs",
+    )
+    assert moe.outputs == ("output", "topk_indices", "topk_weights")
+    gdn = get_contract("recurrence/gated-deltanet/v1")
+    assert gdn.inputs == ("q", "k", "v", "decay", "beta", "state_in")
+    assert gdn.outputs == ("output", "state_out")
+
+
+def test_moe_contract_accepts_valid_shapes_dtypes_and_derives_features() -> None:
+    inputs, outputs = _moe_tensors()
+    assert contract_input_issues("moe/topk-route-combine/v1", inputs) == []
+    assert (
+        contract_boundary_issues("moe/topk-route-combine/v1", inputs, outputs)
+        == []
+    )
+    manifest = {
+        "inputs": [{"name": name, **record, "stride": []} for name, record in inputs.items()],
+        "outputs": [
+            {"name": name, **record, "stride": []} for name, record in outputs.items()
+        ],
+        "nodes": [],
+    }
+    requirements = contract_requirements(manifest, "moe/topk-route-combine/v1")
+    assert "multiple_outputs" in requirements["features"]
+
+
+def test_moe_contract_rejects_role_shape_dtype_and_scalar_failures() -> None:
+    inputs, outputs = _moe_tensors()
+    input_cases = [
+        ({"hidden_states": _tensor([2], "float32")}, "hidden_states must be rank 2"),
+        ({"hidden_states": _tensor([0, 4], "float32")}, "hidden_states must have positive"),
+        ({"hidden_states": _tensor([2, 4], "float64")}, "hidden_states dtype must be float32"),
+        (
+            {"hidden_states": {**_tensor([2, 4], "float32"), "quantization": {}}},
+            "hidden_states must be an ordinary tensor",
+        ),
+        ({"router_logits": _tensor([3, 5], "float32")}, "router_logits token dimension must equal"),
+        ({"router_logits": _tensor([2, 5], "float16")}, "router_logits.dtype must equal"),
+        ({"router_logits": _tensor([2, 0], "float32")}, "router_logits must have positive"),
+        ({"top_k": _tensor([2], "int32")}, "top_k must be a scalar tensor"),
+        ({"top_k": _tensor([1], "int64")}, "top_k must have dtype int32"),
+        ({"top_k": {**_tensor([1], "int32"), "value": 0}}, "top_k value must be in [1, E]"),
+        ({"top_k": {**_tensor([1], "int32"), "value": 6}}, "top_k value must be in [1, E]"),
+        ({"top_k": {**_tensor([1], "int32"), "value": True}}, "top_k value must be an integer"),
+        ({"norm_topk_prob": _tensor([2], "bool")}, "norm_topk_prob must be a scalar tensor"),
+        ({"norm_topk_prob": _tensor([1], "int32")}, "norm_topk_prob must have dtype bool"),
+        (
+            {"norm_topk_prob": {**_tensor([1], "bool"), "value": 2}},
+            "norm_topk_prob value must be a boolean",
+        ),
+        ({"expert_outputs": _tensor([2, 4], "float32")}, "expert_outputs must be rank 3"),
+        ({"expert_outputs": _tensor([3, 2, 4], "float32")}, "expert_outputs token dimension must equal"),
+        ({"expert_outputs": _tensor([2, 2, 3], "float32")}, "expert_outputs hidden dimension must equal"),
+        ({"expert_outputs": _tensor([2, 6, 4], "float32")}, "expert_outputs.shape[1] must be in [1, E]"),
+        (
+            {
+                "top_k": {**_tensor([1], "int32"), "value": 3},
+                "expert_outputs": _tensor([2, 2, 4], "float32"),
+            },
+            "expert_outputs.shape[1] must equal top_k",
+        ),
+        ({"expert_outputs": _tensor([2, 2, 4], "float16")}, "expert_outputs.dtype must equal"),
+        ({"expert_outputs": _tensor([2, 0, 4], "float32")}, "expert_outputs must have positive"),
+    ]
+    for overrides, message in input_cases:
+        issues = contract_input_issues(
+            "moe/topk-route-combine/v1", {**inputs, **overrides}
+        )
+        assert any(message in issue for issue in issues), (overrides, issues)
+
+    for role in inputs:
+        missing = {key: value for key, value in inputs.items() if key != role}
+        assert contract_input_issues("moe/topk-route-combine/v1", missing)
+
+    output_cases = [
+        ({"output": _tensor([2, 3], "float32")}, "output.shape must equal hidden_states.shape"),
+        ({"output": _tensor([2, 4], "float16")}, "output.dtype must equal hidden_states.dtype"),
+        ({"topk_indices": _tensor([2, 2], "float32")}, "topk_indices dtype must be int32 or int64"),
+        ({"topk_indices": _tensor([2, 3], "int32")}, "topk_indices.shape must equal [T, K]"),
+        ({"topk_weights": _tensor([2, 2], "float16")}, "topk_weights must have dtype float32"),
+        ({"topk_weights": _tensor([2, 3], "float32")}, "topk_weights.shape must equal [T, K]"),
+        ({"topk_indices": _tensor([2, 2], "int64"), "topk_weights": _tensor([2, 3], "float32")}, "topk_indices and topk_weights shapes must match"),
+    ]
+    for overrides, message in output_cases:
+        issues = contract_boundary_issues(
+            "moe/topk-route-combine/v1", inputs, {**outputs, **overrides}
+        )
+        assert any(message in issue for issue in issues), (overrides, issues)
+
+    assert contract_boundary_issues(
+        "moe/topk-route-combine/v1",
+        inputs,
+        {**outputs, "topk_indices": _tensor([2, 2], "int64")},
+    ) == []
+
+
+def _gdn_tensors() -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]]]:
+    inputs = {
+        "q": _tensor([2, 3, 4], "float32"),
+        "k": _tensor([2, 3, 4], "float32"),
+        "v": _tensor([2, 3, 5], "float32"),
+        "decay": _tensor([2, 3], "float32"),
+        "beta": _tensor([2, 3], "float32"),
+        "state_in": _tensor([2, 3, 4, 5], "float32"),
+    }
+    outputs = {
+        "output": _tensor([2, 3, 5], "float32"),
+        "state_out": _tensor([2, 3, 4, 5], "float32"),
+    }
+    return inputs, outputs
+
+
+def test_gdn_contract_accepts_valid_shapes_dtypes_and_derives_features() -> None:
+    inputs, outputs = _gdn_tensors()
+    assert contract_input_issues("recurrence/gated-deltanet/v1", inputs) == []
+    assert (
+        contract_boundary_issues("recurrence/gated-deltanet/v1", inputs, outputs)
+        == []
+    )
+    manifest = {
+        "inputs": [{"name": name, **record, "stride": []} for name, record in inputs.items()],
+        "outputs": [
+            {"name": name, **record, "stride": []} for name, record in outputs.items()
+        ],
+        "nodes": [],
+    }
+    requirements = contract_requirements(
+        manifest, "recurrence/gated-deltanet/v1"
+    )
+    assert "multiple_outputs" in requirements["features"]
+
+
+def test_gdn_contract_rejects_role_shape_dtype_and_output_failures() -> None:
+    inputs, outputs = _gdn_tensors()
+    input_cases = [
+        ({"q": _tensor([2, 3], "float32")}, "q must be rank 3"),
+        ({"q": _tensor([2, 3, 0], "float32")}, "q must have positive"),
+        ({"q": _tensor([2, 3, 4], "float64")}, "q dtype must be float32"),
+        ({"k": _tensor([2, 3, 5], "float32")}, "k must share q's [B, H, Dk] shape"),
+        ({"v": _tensor([2, 4, 5], "float32")}, "v batch and head dimensions must match q"),
+        ({"v": _tensor([2, 3, 0], "float32")}, "v must have positive"),
+        ({"decay": _tensor([2, 3, 1], "float32")}, "decay must be rank 2"),
+        ({"decay": _tensor([2, 4], "float32")}, "decay must have shape [B, H] matching q"),
+        ({"beta": _tensor([2, 3], "float16")}, "q, k, v, decay, beta, and state_in dtypes must match"),
+        ({"state_in": _tensor([2, 3, 4], "float32")}, "state_in must be rank 4"),
+        ({"state_in": _tensor([2, 3, 5, 5], "float32")}, "state_in must share q's [B, H, Dk] dimensions"),
+        ({"state_in": _tensor([2, 3, 4, 6], "float32")}, "state_in Dv dimension must equal v Dv"),
+        ({"state_in": _tensor([2, 3, 0, 5], "float32")}, "state_in must have positive"),
+        (
+            {"state_in": {**_tensor([2, 3, 4, 5], "float32"), "quantization": {}}},
+            "state_in must be an ordinary tensor",
+        ),
+    ]
+    for overrides, message in input_cases:
+        issues = contract_input_issues(
+            "recurrence/gated-deltanet/v1", {**inputs, **overrides}
+        )
+        assert any(message in issue for issue in issues), (overrides, issues)
+
+    for role in inputs:
+        missing = {key: value for key, value in inputs.items() if key != role}
+        assert contract_input_issues("recurrence/gated-deltanet/v1", missing)
+
+    output_cases = [
+        ({"output": _tensor([2, 3, 4], "float32")}, "output.shape must equal [B, H, Dv]"),
+        ({"output": _tensor([2, 3, 5], "float16")}, "output.dtype must equal q.dtype"),
+        ({"output": _tensor([2, 3], "float32")}, "output must be rank 3"),
+        ({"state_out": _tensor([2, 3, 4], "float32")}, "state_out must be rank 4"),
+        ({"state_out": _tensor([2, 3, 4, 6], "float32")}, "state_out.shape must equal [B, H, Dk, Dv]"),
+        ({"state_out": _tensor([2, 3, 4, 5], "bfloat16")}, "state_out.dtype must equal q.dtype"),
+    ]
+    for overrides, message in output_cases:
+        issues = contract_boundary_issues(
+            "recurrence/gated-deltanet/v1", inputs, {**outputs, **overrides}
+        )
+        assert any(message in issue for issue in issues), (overrides, issues)
+
+    for role in outputs:
+        missing = {key: value for key, value in outputs.items() if key != role}
+        issues = contract_boundary_issues("recurrence/gated-deltanet/v1", inputs, missing)
+        assert any(role in issue for issue in issues)

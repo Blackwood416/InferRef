@@ -1092,6 +1092,433 @@ def _sdpa_quant_kv_relation(
     return issues
 
 
+# -- 0.13 M4 MoE and Gated DeltaNet contracts ------------------------------
+
+_M4_FLOAT_DTYPES = ("float32", "float16", "bfloat16")
+
+
+def _m4_float_dtype(
+    record: Mapping[str, Any], label: str, issues: list[str]
+) -> str | None:
+    """Check an ordinary floating contract role and return its dtype."""
+
+    if "quantization" in record:
+        issues.append(f"{label} must be an ordinary tensor without quantization")
+    dtype = record.get("dtype")
+    if not isinstance(dtype, str) or not dtype:
+        issues.append(f"{label} must declare a non-empty dtype")
+        return None
+    if dtype not in _M4_FLOAT_DTYPES:
+        issues.append(f"{label} dtype must be float32, float16, or bfloat16")
+        return None
+    return dtype
+
+
+def _m4_positive_rank(
+    shape: list[int] | None,
+    label: str,
+    rank: int,
+    description: str,
+    issues: list[str],
+) -> bool:
+    """Validate rank and positivity; return whether the shape is usable."""
+
+    if shape is None:
+        issues.append(f"{label} must be a tensor with a valid shape")
+        return False
+    if len(shape) != rank:
+        issues.append(f"{label} must be rank {rank} {description}")
+        return False
+    if any(dimension <= 0 for dimension in shape):
+        issues.append(f"{label} must have positive {description.strip('[]')} dimensions")
+        return False
+    return True
+
+
+def _moe_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
+    required = (
+        "hidden_states",
+        "router_logits",
+        "top_k",
+        "norm_topk_prob",
+        "expert_outputs",
+    )
+    missing = [
+        f"{name} must be a tensor"
+        for name in required
+        if not isinstance(inputs.get(name), dict)
+    ]
+    if missing:
+        return missing
+
+    hidden = inputs["hidden_states"]
+    logits = inputs["router_logits"]
+    top_k = inputs["top_k"]
+    norm = inputs["norm_topk_prob"]
+    experts = inputs["expert_outputs"]
+    issues: list[str] = []
+
+    hidden_shape = _shape(hidden)
+    logits_shape = _shape(logits)
+    expert_shape = _shape(experts)
+    top_k_shape = _shape(top_k)
+    norm_shape = _shape(norm)
+
+    hidden_dtype = _m4_float_dtype(hidden, "hidden_states", issues)
+    logits_dtype = _m4_float_dtype(logits, "router_logits", issues)
+    expert_dtype = _m4_float_dtype(experts, "expert_outputs", issues)
+
+    hidden_ok = _m4_positive_rank(
+        hidden_shape, "hidden_states", 2, "[T, H]", issues
+    )
+    logits_ok = _m4_positive_rank(
+        logits_shape, "router_logits", 2, "[T, E]", issues
+    )
+    if hidden_ok and logits_ok and hidden_shape[0] != logits_shape[0]:
+        issues.append(
+            "router_logits token dimension must equal hidden_states token dimension"
+        )
+    if (
+        hidden_dtype is not None
+        and logits_dtype is not None
+        and hidden_dtype != logits_dtype
+    ):
+        issues.append("router_logits.dtype must equal hidden_states.dtype")
+
+    if top_k_shape is None:
+        issues.append("top_k must be a tensor with a valid shape")
+    elif top_k_shape not in ([], [1]):
+        issues.append("top_k must be a scalar tensor with shape [] or [1]")
+    if "quantization" in top_k:
+        issues.append("top_k must be an ordinary tensor without quantization")
+    top_k_dtype = top_k.get("dtype")
+    if not isinstance(top_k_dtype, str) or not top_k_dtype:
+        issues.append("top_k must declare a non-empty dtype")
+    elif top_k_dtype != "int32":
+        issues.append("top_k must have dtype int32")
+    top_k_value: int | None = None
+    if "value" in top_k:
+        raw_value = top_k["value"]
+        if isinstance(raw_value, bool) or not isinstance(raw_value, int):
+            issues.append("top_k value must be an integer")
+        else:
+            top_k_value = raw_value
+    experts_count = logits_shape[1] if logits_ok else None
+    if (
+        top_k_value is not None
+        and experts_count is not None
+        and not (1 <= top_k_value <= experts_count)
+    ):
+        issues.append(
+            f"top_k value must be in [1, E] where E={experts_count}"
+        )
+
+    if norm_shape is None:
+        issues.append("norm_topk_prob must be a tensor with a valid shape")
+    elif norm_shape not in ([], [1]):
+        issues.append(
+            "norm_topk_prob must be a scalar tensor with shape [] or [1]"
+        )
+    if "quantization" in norm:
+        issues.append(
+            "norm_topk_prob must be an ordinary tensor without quantization"
+        )
+    norm_dtype = norm.get("dtype")
+    if not isinstance(norm_dtype, str) or not norm_dtype:
+        issues.append("norm_topk_prob must declare a non-empty dtype")
+    elif norm_dtype != "bool":
+        issues.append("norm_topk_prob must have dtype bool")
+    if "value" in norm:
+        raw_value = norm["value"]
+        if not isinstance(raw_value, bool) and not (
+            isinstance(raw_value, int) and raw_value in (0, 1)
+        ):
+            issues.append("norm_topk_prob value must be a boolean")
+
+    expert_ok = _m4_positive_rank(
+        expert_shape, "expert_outputs", 3, "[T, K, H]", issues
+    )
+    if expert_ok:
+        if hidden_ok:
+            if expert_shape[0] != hidden_shape[0]:
+                issues.append(
+                    "expert_outputs token dimension must equal hidden_states token dimension"
+                )
+            if expert_shape[2] != hidden_shape[1]:
+                issues.append(
+                    "expert_outputs hidden dimension must equal hidden_states hidden dimension"
+                )
+        if experts_count is not None and expert_shape[1] > experts_count:
+            issues.append(
+                "expert_outputs.shape[1] must be in [1, E] where "
+                f"E={experts_count} (top_k={expert_shape[1]})"
+            )
+        if top_k_value is not None and expert_shape[1] != top_k_value:
+            issues.append("expert_outputs.shape[1] must equal top_k")
+    if (
+        hidden_dtype is not None
+        and expert_dtype is not None
+        and hidden_dtype != expert_dtype
+    ):
+        issues.append("expert_outputs.dtype must equal hidden_states.dtype")
+    return issues
+
+
+_moe_inputs._inferref_dtype_checked = True  # type: ignore[attr-defined]
+
+
+def _moe_outputs(outputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
+    required = ("output", "topk_indices", "topk_weights")
+    missing = [
+        f"{name} must be a tensor"
+        for name in required
+        if not isinstance(outputs.get(name), dict)
+    ]
+    if missing:
+        return missing
+
+    output = outputs["output"]
+    indices = outputs["topk_indices"]
+    weights = outputs["topk_weights"]
+    issues: list[str] = []
+
+    _m4_float_dtype(output, "output", issues)
+    output_shape = _shape(output)
+    if output_shape is None:
+        issues.append("output must be a tensor with a valid shape")
+    elif len(output_shape) != 2:
+        issues.append("output must be rank 2 [T, H]")
+    elif any(dimension <= 0 for dimension in output_shape):
+        issues.append("output must have positive T and H dimensions")
+
+    if "quantization" in indices:
+        issues.append("topk_indices must be an ordinary tensor without quantization")
+    indices_dtype = indices.get("dtype")
+    if not isinstance(indices_dtype, str) or not indices_dtype:
+        issues.append("topk_indices must declare a non-empty dtype")
+    elif indices_dtype not in ("int32", "int64"):
+        issues.append("topk_indices dtype must be int32 or int64")
+    indices_shape = _shape(indices)
+    if indices_shape is None:
+        issues.append("topk_indices must be a tensor with a valid shape")
+    elif len(indices_shape) != 2:
+        issues.append("topk_indices must be rank 2 [T, K]")
+    elif any(dimension <= 0 for dimension in indices_shape):
+        issues.append("topk_indices must have positive T and K dimensions")
+
+    if "quantization" in weights:
+        issues.append("topk_weights must be an ordinary tensor without quantization")
+    weights_dtype = weights.get("dtype")
+    if not isinstance(weights_dtype, str) or not weights_dtype:
+        issues.append("topk_weights must declare a non-empty dtype")
+    elif weights_dtype != "float32":
+        issues.append("topk_weights must have dtype float32")
+    weights_shape = _shape(weights)
+    if weights_shape is None:
+        issues.append("topk_weights must be a tensor with a valid shape")
+    elif len(weights_shape) != 2:
+        issues.append("topk_weights must be rank 2 [T, K]")
+    elif any(dimension <= 0 for dimension in weights_shape):
+        issues.append("topk_weights must have positive T and K dimensions")
+
+    if (
+        indices_shape is not None
+        and weights_shape is not None
+        and len(indices_shape) == 2
+        and len(weights_shape) == 2
+        and indices_shape != weights_shape
+    ):
+        issues.append("topk_indices and topk_weights shapes must match")
+    return issues
+
+
+_moe_outputs._inferref_dtype_checked = True  # type: ignore[attr-defined]
+
+
+def _moe_relation(
+    inputs: Mapping[str, dict[str, Any]], outputs: Mapping[str, dict[str, Any]]
+) -> Sequence[str]:
+    hidden = inputs.get("hidden_states", {})
+    experts = inputs.get("expert_outputs", {})
+    output = outputs.get("output", {})
+    indices = outputs.get("topk_indices", {})
+    weights = outputs.get("topk_weights", {})
+    hidden_shape = _shape(hidden)
+    expert_shape = _shape(experts)
+    output_shape = _shape(output)
+    issues: list[str] = []
+    if (
+        hidden_shape is not None
+        and len(hidden_shape) == 2
+        and output_shape is not None
+        and len(output_shape) == 2
+        and output_shape != hidden_shape
+    ):
+        issues.append("output.shape must equal hidden_states.shape")
+    if (
+        hidden.get("dtype") is not None
+        and output.get("dtype") != hidden.get("dtype")
+    ):
+        issues.append("output.dtype must equal hidden_states.dtype")
+    if (
+        hidden_shape is not None
+        and len(hidden_shape) == 2
+        and expert_shape is not None
+        and len(expert_shape) == 3
+    ):
+        expected = [hidden_shape[0], expert_shape[1]]
+        indices_shape = _shape(indices)
+        if (
+            indices_shape is not None
+            and len(indices_shape) == 2
+            and indices_shape != expected
+        ):
+            issues.append("topk_indices.shape must equal [T, K]")
+        weights_shape = _shape(weights)
+        if (
+            weights_shape is not None
+            and len(weights_shape) == 2
+            and weights_shape != expected
+        ):
+            issues.append("topk_weights.shape must equal [T, K]")
+    return issues
+
+
+def _gdn_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
+    required = ("q", "k", "v", "decay", "beta", "state_in")
+    missing = [
+        f"{name} must be a tensor"
+        for name in required
+        if not isinstance(inputs.get(name), dict)
+    ]
+    if missing:
+        return missing
+
+    issues: list[str] = []
+    dtypes: dict[str, str | None] = {}
+    for name in required:
+        dtypes[name] = _m4_float_dtype(inputs[name], name, issues)
+    declared = {dtype for dtype in dtypes.values() if dtype is not None}
+    if len(declared) > 1:
+        issues.append(
+            "q, k, v, decay, beta, and state_in dtypes must match"
+        )
+
+    q_shape = _shape(inputs["q"])
+    k_shape = _shape(inputs["k"])
+    v_shape = _shape(inputs["v"])
+    decay_shape = _shape(inputs["decay"])
+    beta_shape = _shape(inputs["beta"])
+    state_shape = _shape(inputs["state_in"])
+
+    q_ok = _m4_positive_rank(q_shape, "q", 3, "[B, H, Dk]", issues)
+    k_ok = _m4_positive_rank(k_shape, "k", 3, "[B, H, Dk]", issues)
+    v_ok = _m4_positive_rank(v_shape, "v", 3, "[B, H, Dv]", issues)
+    decay_ok = _m4_positive_rank(
+        decay_shape, "decay", 2, "[B, H]", issues
+    )
+    beta_ok = _m4_positive_rank(beta_shape, "beta", 2, "[B, H]", issues)
+    state_ok = _m4_positive_rank(
+        state_shape, "state_in", 4, "[B, H, Dk, Dv]", issues
+    )
+
+    if q_ok:
+        if k_ok and k_shape != q_shape:
+            issues.append("k must share q's [B, H, Dk] shape")
+        if v_ok and v_shape[:2] != q_shape[:2]:
+            issues.append("v batch and head dimensions must match q")
+        if decay_ok and decay_shape != q_shape[:2]:
+            issues.append("decay must have shape [B, H] matching q")
+        if beta_ok and beta_shape != q_shape[:2]:
+            issues.append("beta must have shape [B, H] matching q")
+        if state_ok:
+            if state_shape[:3] != q_shape:
+                issues.append(
+                    "state_in must share q's [B, H, Dk] dimensions"
+                )
+            if v_ok and state_shape[3] != v_shape[2]:
+                issues.append("state_in Dv dimension must equal v Dv")
+    return issues
+
+
+_gdn_inputs._inferref_dtype_checked = True  # type: ignore[attr-defined]
+
+
+def _gdn_outputs(outputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
+    required = ("output", "state_out")
+    missing = [
+        f"{name} must be a tensor"
+        for name in required
+        if not isinstance(outputs.get(name), dict)
+    ]
+    if missing:
+        return missing
+
+    issues: list[str] = []
+    _m4_float_dtype(outputs["output"], "output", issues)
+    _m4_float_dtype(outputs["state_out"], "state_out", issues)
+    output_shape = _shape(outputs["output"])
+    if output_shape is None:
+        issues.append("output must be a tensor with a valid shape")
+    elif len(output_shape) != 3:
+        issues.append("output must be rank 3 [B, H, Dv]")
+    elif any(dimension <= 0 for dimension in output_shape):
+        issues.append("output must have positive B, H, and Dv dimensions")
+    state_shape = _shape(outputs["state_out"])
+    if state_shape is None:
+        issues.append("state_out must be a tensor with a valid shape")
+    elif len(state_shape) != 4:
+        issues.append("state_out must be rank 4 [B, H, Dk, Dv]")
+    elif any(dimension <= 0 for dimension in state_shape):
+        issues.append("state_out must have positive B, H, Dk, and Dv dimensions")
+    return issues
+
+
+_gdn_outputs._inferref_dtype_checked = True  # type: ignore[attr-defined]
+
+
+def _gdn_relation(
+    inputs: Mapping[str, dict[str, Any]], outputs: Mapping[str, dict[str, Any]]
+) -> Sequence[str]:
+    q = inputs.get("q", {})
+    v = inputs.get("v", {})
+    output = outputs.get("output", {})
+    state_out = outputs.get("state_out", {})
+    q_shape = _shape(q)
+    v_shape = _shape(v)
+    output_shape = _shape(output)
+    state_out_shape = _shape(state_out)
+    issues: list[str] = []
+    if q.get("dtype") is not None and output.get("dtype") != q.get("dtype"):
+        issues.append("output.dtype must equal q.dtype")
+    if (
+        q.get("dtype") is not None
+        and state_out.get("dtype") != q.get("dtype")
+    ):
+        issues.append("state_out.dtype must equal q.dtype")
+    if (
+        q_shape is not None
+        and len(q_shape) == 3
+        and v_shape is not None
+        and len(v_shape) == 3
+    ):
+        expected_output = [q_shape[0], q_shape[1], v_shape[2]]
+        if (
+            output_shape is not None
+            and len(output_shape) == 3
+            and output_shape != expected_output
+        ):
+            issues.append("output.shape must equal [B, H, Dv]")
+        expected_state = [q_shape[0], q_shape[1], q_shape[2], v_shape[2]]
+        if (
+            state_out_shape is not None
+            and len(state_out_shape) == 4
+            and state_out_shape != expected_state
+        ):
+            issues.append("state_out.shape must equal [B, H, Dk, Dv]")
+    return issues
+
+
 def _build_builtin_contracts() -> tuple[ExecutableContract, ...]:
     return tuple(
         sorted(
@@ -1217,6 +1644,24 @@ def _build_builtin_contracts() -> tuple[ExecutableContract, ...]:
                     validate_relation=_quantized_kv_append_relation,
                     features=("quantization/kv-cache/v1",),
                     description="quantize new K/V tokens and overwrite a position slice of quantized rank-4 caches",
+                ),
+                ExecutableContract(
+                    id="moe/topk-route-combine/v1",
+                    inputs=("hidden_states", "router_logits", "top_k", "norm_topk_prob", "expert_outputs"),
+                    outputs=("output", "topk_indices", "topk_weights"),
+                    validate_inputs=_moe_inputs,
+                    validate_outputs=_moe_outputs,
+                    validate_relation=_moe_relation,
+                    description="MoE Top-K router selection, full-float32 softmax gather, optional renormalization, and float32 combine",
+                ),
+                ExecutableContract(
+                    id="recurrence/gated-deltanet/v1",
+                    inputs=("q", "k", "v", "decay", "beta", "state_in"),
+                    outputs=("output", "state_out"),
+                    validate_inputs=_gdn_inputs,
+                    validate_outputs=_gdn_outputs,
+                    validate_relation=_gdn_relation,
+                    description="Gated DeltaNet recurrent step with decayed state and delta update in float32",
                 ),
             ),
             key=lambda contract: contract.id,
