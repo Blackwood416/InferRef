@@ -64,6 +64,16 @@ quantization and the matching C++ reader ABI.
   `--randomize-order`, per-cell pass-rate/median/IQR aggregates, a sealed
   CLI checker for `no_inferref`, and verifiable canonical attestation digests;
   report 0.2 and attestation 0.5 remain readable.
+- Three non-saturated Python evaluation benchmarks:
+  `quant_kv_decode_drift` (INT8 KV append + GQA decode diverging at decode
+  step 5), `moe_topk_dispatch_stride` (expert-offset bug only for
+  `num_experts > 4` and `top_k >= 2`), and `deep_layer_2d_narrow` (8-step x
+  16-layer conditional decode-only layer bug with 2D alignment narrowing).
+- Native C++ `cpp_lut_q2_kernel` repair benchmark with a header-only harness,
+  a v0.3 adapter declaring `binary_paths` and opt-in `build`, deterministic
+  visible/holdout LUT-Q2 testcases, and `verify_patch` stale-binary rebuild
+  coverage; it is driven through adapter v0.3/alignment rather than
+  `inferref agent evaluate`.
 
 ## 0.12.2 — 2026-11-13
 

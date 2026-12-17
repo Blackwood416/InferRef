@@ -343,8 +343,11 @@ public benchmark, the processes share one OS user, and hashes detect final-state
 changes rather than reads or modify-then-restore behavior.
 
 The manual dual-Agent gate uses fresh Codex and Claude sessions and requires both
-to pass within four engine runs. The M4 suite has three deterministic benchmarks:
-`rope_sign`, `nf4_block_scale_offset`, and `kv_cache_index_stride`.
+to pass within four engine runs. The original M4 suite has three deterministic
+benchmarks (`rope_sign`, `nf4_block_scale_offset`, `kv_cache_index_stride`),
+and 0.13 adds three harder Python benchmarks (`quant_kv_decode_drift`,
+`moe_topk_dispatch_stride`, `deep_layer_2d_narrow`) plus the native C++
+`cpp_lut_q2_kernel` benchmark driven through adapter v0.3 and alignment.
 
 ```bash
 inferref agent evaluate examples/agent_eval/rope_sign/benchmark.json \
@@ -422,8 +425,13 @@ development evidence; it does not spend model tokens or claim autonomous repair.
 The machine-readable contracts are
 [`rope_sign`](https://github.com/Blackwood416/InferRef/blob/main/examples/agent_eval/rope_sign/benchmark.json),
 [`nf4_block_scale_offset`](https://github.com/Blackwood416/InferRef/blob/main/examples/agent_eval/nf4_block_scale_offset/benchmark.json),
-and
-[`kv_cache_index_stride`](https://github.com/Blackwood416/InferRef/blob/main/examples/agent_eval/kv_cache_index_stride/benchmark.json).
+[`kv_cache_index_stride`](https://github.com/Blackwood416/InferRef/blob/main/examples/agent_eval/kv_cache_index_stride/benchmark.json),
+[`quant_kv_decode_drift`](https://github.com/Blackwood416/InferRef/blob/main/examples/agent_eval/quant_kv_decode_drift/benchmark.json),
+[`moe_topk_dispatch_stride`](https://github.com/Blackwood416/InferRef/blob/main/examples/agent_eval/moe_topk_dispatch_stride/benchmark.json),
+[`deep_layer_2d_narrow`](https://github.com/Blackwood416/InferRef/blob/main/examples/agent_eval/deep_layer_2d_narrow/benchmark.json),
+and the C++
+[`cpp_lut_q2_kernel`](https://github.com/Blackwood416/InferRef/blob/main/examples/agent_eval/cpp_lut_q2_kernel/benchmark.json)
+manifest (driven by `adapter.json` v0.3 and `prepare.py`).
 
 The M4 `status_only` mode enables a controlled full-diagnostics vs PASS/FAIL-only
 ablation with identical holdouts. It does not by itself establish that InferRef
