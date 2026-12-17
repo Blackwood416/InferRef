@@ -70,6 +70,8 @@ NAME_PATTERNS: tuple[tuple[str, str], ...] = (
     # Cache before Attention/MLP: cache wrappers often contain those words in
     # a model-qualified class name and the mutation semantic is more specific.
     (r"kv.?cache|key.?value.?cache|static.?cache|dynamic.?cache", "KVCacheUpdate"),
+    (r"sparsemoeblock$", "MoE"),
+    (r"gateddeltanet$", "GatedDeltaNet"),
     (r"rmsnorm", "RMSNorm"),
     (r"layernorm", "LayerNorm"),
     (r"rotary|rope", "RoPE"),

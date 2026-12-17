@@ -120,6 +120,10 @@ def _linear_package() -> TracePackage:
         ("mymodel.DecoderLayer", "TransformerBlock", CONFIDENCE_STRONG),
         ("mymodel.StaticKVCache", "KVCacheUpdate", CONFIDENCE_STRONG),
         ("mymodel.KeyValueCache", "KVCacheUpdate", CONFIDENCE_STRONG),
+        ("mymodel.SparseMoeBlock", "MoE", CONFIDENCE_STRONG),
+        ("mymodel.Qwen3MoeSparseMoeBlock", "MoE", CONFIDENCE_STRONG),
+        ("mymodel.GatedDeltaNet", "GatedDeltaNet", CONFIDENCE_STRONG),
+        ("mymodel.Qwen3_5GatedDeltaNet", "GatedDeltaNet", CONFIDENCE_STRONG),
     ],
 )
 def test_module_type_mapping(type_path: str, expected: str, confidence: float) -> None:
@@ -133,6 +137,9 @@ def test_module_type_mapping(type_path: str, expected: str, confidence: float) -
     [
         "",
         "mymodel.Frobnicator",
+        "mymodel.SparseMoeBlockConfig",
+        "mymodel.GatedDeltaNetConfig",
+        "mymodel.Qwen3MoeRouter",
         # An unlisted torch built-in is left unlabelled rather than guessed at.
         "torch.nn.modules.rnn.LSTM",
     ],
@@ -277,12 +284,45 @@ def test_nested_helper_is_not_its_own_region() -> None:
         ("update_kv_cache", "KVCacheUpdate"),
         ("append_kv_cache", "KVCacheUpdate"),
         ("scaled_dot_product_attention", "Attention"),
+        ("topk", "MoE"),
+        ("chunk_gated_delta_rule", "GatedDeltaNet"),
+        ("recurrent_gated_delta_rule", "GatedDeltaNet"),
+        ("sample_topk", None),
+        ("topk_accuracy", None),
+        ("chunk_gated_delta_rule_backward", None),
         ("forward", None),
         ("some_random_helper", None),
     ],
 )
 def test_source_function_mapping(function: str, expected: str | None) -> None:
     assert semantic_for_function(function) == expected
+
+
+def test_topk_requires_moe_context_and_preserves_attention_caller() -> None:
+    topk = SourceFrame("model.py", 10, "topk")
+    attention = SourceFrame("model.py", 20, "scaled_dot_product_attention")
+    package = _build(
+        modules=[
+            ModuleRecord(id=1, path="experts", type="model.SparseMoeBlock"),
+            ModuleRecord(id=2, path="experts.gate", type="model.Router", parent_id=1),
+            ModuleRecord(id=3, path="sampler", type="model.Sampler"),
+        ],
+        sources=[
+            SourceRecord(id=1, primary=topk, stack=(topk,)),
+            SourceRecord(id=2, primary=topk, stack=(topk, attention)),
+        ],
+        ops=[
+            (1, "topk", [1], 2, (1, 2), 1),
+            (2, "topk", [2], 3, (3,), 1),
+            (3, "topk", [3], 4, (), 2),
+        ],
+    )
+    routing, caller = SourceFunctionDetector().detect(package)
+    assert routing.region_name == "MoE@experts.gate"
+    assert routing.node_ids == (1,)
+    assert routing.confidence == CONFIDENCE_VERY_STRONG
+    assert routing.evidence == "operators issued from topk()"
+    assert (caller.name, caller.node_ids) == ("Attention", (3,))
 
 
 def test_source_detector_honours_instance_patterns() -> None:

@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from inferref.ir.package import TracePackage
 from inferref.semantic.base import CONFIDENCE_VERY_STRONG, Detection
 from inferref.semantic.invocations import split_invocations
+from inferref.semantic.module_type import semantic_for_type
 
 DETECTOR_ID = "inferref.semantic.source_function.v1"
 
@@ -38,6 +39,8 @@ FUNCTION_PATTERNS: tuple[tuple[str, str], ...] = (
     ),
     (r"^apply_rotary_pos_emb$|^apply_rope$|^apply_rotary_emb$", "RoPE"),
     (r"^repeat_kv$", "RepeatKV"),
+    (r"^topk$", "MoE"),
+    (r"^(chunk|recurrent)_gated_delta_rule$", "GatedDeltaNet"),
     (r"^scaled_dot_product_attention$|^eager_attention_forward$", "Attention"),
     (r"^sdpa_attention_forward$|^flash_attention_forward$", "Attention"),
     (r"^update_causal_mask$|^_prepare_4d_causal_attention_mask", "CausalMask"),
@@ -66,6 +69,15 @@ def semantic_for_function(
     return None
 
 
+def _in_moe_block(package: TracePackage, module_stack: tuple[int, ...]) -> bool:
+    for module_id in reversed(module_stack):
+        module = package.module(module_id)
+        resolved = semantic_for_type(module.type) if module else None
+        if resolved and resolved[0] == "MoE":
+            return True
+    return False
+
+
 @dataclass
 class SourceFunctionDetector:
     """Labels operator runs issued from a recognised source function."""
@@ -84,6 +96,14 @@ class SourceFunctionDetector:
             for frame in source.stack:
                 semantic_name = semantic_for_function(frame.function, self.patterns)
                 if semantic_name is None:
+                    continue
+                # Sampling and retrieval also call topk. Only claim expert routing
+                # inside a recognised MoE block, otherwise try the caller.
+                if (
+                    semantic_name == "MoE"
+                    and frame.function.lower() == "topk"
+                    and not _in_moe_block(package, op.module_stack)
+                ):
                     continue
                 matched.setdefault(f"{semantic_name}\x00{frame.function}", []).append(op.id)
                 break  # innermost recognised frame wins
