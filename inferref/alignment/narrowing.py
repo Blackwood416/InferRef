@@ -156,9 +156,10 @@ class NarrowingState:
     confidence: str = "high"
     reason: str = ""
     first_failure: dict[str, Any] | None = None
+    two_d: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "current_failure": self.current_failure,
             "smallest_confirmed_failure": self.smallest_confirmed_failure,
             "failing_descendants": list(self.failing_descendants),
@@ -170,6 +171,9 @@ class NarrowingState:
             "reason": self.reason,
             "first_failure": self.first_failure,
         }
+        if self.two_d is not None:
+            result["two_d"] = self.two_d
+        return result
 
 
 def compute_narrowing(
@@ -179,6 +183,9 @@ def compute_narrowing(
     current_failure: str | None = None,
     package_or_graph: TracePackage | Graph | None = None,
     first_failure: Any = None,
+    session: Any = None,
+    scenario: Any = None,
+    session_root: Any = None,
 ) -> NarrowingState:
     """Determine the smallest confirmed failing boundary and next candidates."""
     graph = (
@@ -186,6 +193,18 @@ def compute_narrowing(
         if isinstance(package_or_graph, Graph)
         else getattr(package_or_graph, "graph", None)
     )
+    two_d: dict[str, Any] | None = None
+    if session is not None:
+        from inferref.alignment.two_d import compute_two_d_plan, session_is_v0_2
+
+        if session_is_v0_2(session):
+            two_d = compute_two_d_plan(
+                package_or_graph,
+                session,
+                scenario=scenario,
+                session_root=session_root,
+                inventory=inventory,
+            ).to_dict()
     # Group failing and verified boundaries from current evidence
     failing_boundaries: set[str] = set()
     verified_boundaries: set[str] = set()
@@ -225,6 +244,7 @@ def compute_narrowing(
             confidence="low",
             reason="no active failure in inventory",
             first_failure=latest_ff,
+            two_d=two_d,
         )
 
     canonical_root = inventory.resolve_id(current_failure)
@@ -310,4 +330,5 @@ def compute_narrowing(
         confidence=confidence,
         reason=reason,
         first_failure=latest_ff,
+        two_d=two_d,
     )

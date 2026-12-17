@@ -30,6 +30,10 @@ from inferref.alignment.narrowing import (
     BINARY_SEARCH_REASON,
     binary_search_probe,
 )
+from inferref.alignment.two_d import (
+    compute_two_d_plan,
+    session_is_v0_2,
+)
 from inferref.ir.operator import Annotation
 from inferref.ir.package import TracePackage
 from inferref.ir.region import RegionRecord
@@ -144,6 +148,7 @@ class AlignmentPlan:
     causal_descendants: tuple[str, ...] = ()
     causal_confidence: str = "low"
     causal_reason: str = "no active failure"
+    two_d: dict[str, Any] | None = None
 
     def __iter__(self):
         return iter(self.candidates)
@@ -164,6 +169,8 @@ class AlignmentPlan:
         }
         if self.inventory is not None:
             result["inventory"] = self.inventory.to_dict()
+        if self.two_d is not None:
+            result["two_d"] = _json_value(self.two_d)
         return result
 
 
@@ -729,6 +736,8 @@ def plan_alignment(
     fixture_kind: str | None = None,
     requirements: Mapping[str, Any] | Mapping[str, Mapping[str, Any]] | None = None,
     include_unsupported: bool = False,
+    scenario: Any = None,
+    session_root: str | Path | None = None,
 ) -> AlignmentPlan:
     """Build a deterministic read-only alignment plan.
 
@@ -861,6 +870,43 @@ def plan_alignment(
         candidates.append(candidate)
 
     candidates.sort(key=lambda candidate: (-candidate.priority_score, candidate.node_count, candidate.boundary))
+    two_d: dict[str, Any] | None = None
+    if session_is_v0_2(session):
+        two_d_plan = compute_two_d_plan(
+            package,
+            session,
+            scenario=scenario,
+            session_root=session_root,
+            inventory=inventory,
+        )
+        two_d = two_d_plan.to_dict()
+        if two_d_plan.next_probe is not None:
+            action = (
+                "run_step"
+                if two_d_plan.phase == "temporal"
+                else "extract_and_run"
+            )
+            candidates.insert(
+                0,
+                PlanCandidate(
+                    boundary=two_d_plan.next_probe,
+                    name=two_d_plan.next_probe,
+                    priority_score=BINARY_SEARCH_BONUS * 10,
+                    plan_confidence="high",
+                    runnability=Runnability(
+                        status="eligible",
+                        basis="estimated",
+                        reasons=("two-dimensional midpoint probe",),
+                    ),
+                    fixture_kind=selected_fixture_kind,
+                    action=action,
+                    reasons=(f"two-dimensional {two_d_plan.phase} midpoint probe",),
+                    canonical_boundary=two_d_plan.next_probe,
+                    node_count=0,
+                    base_score=0,
+                    details={"two_d_phase": two_d_plan.phase},
+                ),
+            )
     if limit is not None:
         if limit <= 0:
             candidates = []
@@ -873,6 +919,7 @@ def plan_alignment(
         causal_descendants=tuple(sorted(causal_ids)),
         causal_confidence=causal.confidence,
         causal_reason=causal.reason,
+        two_d=two_d,
     )
 
 

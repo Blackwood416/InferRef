@@ -599,6 +599,7 @@ def alignment_init(
     name: str | None = None,
     force: bool = False,
     access_policy: Any = None,
+    scenario: str | Path | None = None,
 ) -> AgentResponse:
     """Initialize an InferRef alignment session."""
     import shutil
@@ -614,11 +615,16 @@ def alignment_init(
         t_path = Path(trace_path).resolve()
         a_path = Path(adapter_path).resolve()
         s_dir = Path(session_dir).resolve() if session_dir else Path.cwd() / "alignment"
+        scenario_path = Path(scenario).resolve() if scenario is not None else None
 
         if access_policy is not None:
             t_path = Path(access_policy(t_path, "trace input")).resolve()
             a_path = Path(access_policy(a_path, "adapter")).resolve()
             s_dir = Path(access_policy(s_dir, "alignment session")).resolve()
+            if scenario_path is not None:
+                scenario_path = Path(
+                    access_policy(scenario_path, "scenario input")
+                ).resolve()
 
         pkg = TracePackage.load(t_path)
         adapter = EngineAdapter.load(a_path)
@@ -639,6 +645,7 @@ def alignment_init(
             trace_metadata_digest=trace_sha,
             adapter_digest=adapter_sha,
             session_id=session_id,
+            scenario_path=scenario_path,
         )
         return AgentResponse(
             operation=operation,
@@ -700,7 +707,12 @@ def alignment_plan(
 
         adapter = EngineAdapter.load(a_path) if a_path and a_path.is_file() else None
         pkg = TracePackage.load(t_path)
-        plan = plan_alignment(pkg, session=store.snapshot if store else None, adapter=adapter)
+        plan = plan_alignment(
+            pkg,
+            session=store.snapshot if store else None,
+            adapter=adapter,
+            session_root=s_dir if store else None,
+        )
         recommended = plan.candidates[0].boundary if plan.candidates else None
         data = plan.to_dict()
         data["recommended_boundary"] = recommended
@@ -1133,10 +1145,14 @@ def alignment_narrow(
         pkg = TracePackage.load(t_path)
         inventory = inventory_boundaries(pkg)
 
+        is_two_d = store.snapshot.session_version == "0.2"
         narrowing = compute_narrowing(
             inventory,
             evidence_by_b,
             current_failure=boundary_id,
+            package_or_graph=pkg if is_two_d else None,
+            session=store.snapshot if is_two_d else None,
+            session_root=s_dir if is_two_d else None,
         )
         candidates: list[Any] = []
         if narrowing.smallest_confirmed_failure:
@@ -1149,13 +1165,16 @@ def alignment_narrow(
                 events=store.events,
             )
 
+        data: dict[str, Any] = {
+            "narrowing": narrowing.to_dict(),
+            "classification": [c.to_dict() for c in candidates],
+        }
+        if narrowing.two_d is not None:
+            data["two_d"] = narrowing.two_d
         return AgentResponse(
             operation=operation,
             status="ok",
-            data={
-                "narrowing": narrowing.to_dict(),
-                "classification": [c.to_dict() for c in candidates],
-            },
+            data=data,
         )
     except Exception as exc:
         code = "path_not_allowed" if _is_path_error(exc) else "invalid_request"

@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -29,12 +29,18 @@ from inferref.alignment.hashing import (
     normalized_adapter_sha256,
     sha256_file,
     trace_metadata_sha256,
+    tree_sha256,
 )
 from inferref.alignment.narrowing import compute_narrowing
 from inferref.alignment.planner import boundary_requirements, plan_alignment
 from inferref.alignment.schema import Evidence, utc_now
 from inferref.alignment.store import AlignmentStore
 from inferref.alignment.testcase_cache import TestcaseCache
+from inferref.alignment.two_d import (
+    build_minimal_testcase_plan,
+    session_is_v0_2,
+    step_boundary_id,
+)
 from inferref.compare.compare import compare_testcase
 from inferref.compare.tolerance import DEFAULT_TOLERANCES
 from inferref.comparison.resolution import (
@@ -136,6 +142,8 @@ class PreparedCandidate:
     run_id: str
     output_dir: Path
     unsupported: tuple[str, ...] = ()
+    extensions: Mapping[str, Any] = field(default_factory=dict)
+    boundary_metadata: Mapping[str, Any] = field(default_factory=dict)
 
 
 def resolve_engine_identity(
@@ -254,6 +262,22 @@ class AlignmentRunner:
         comparator_overrides: Mapping[str, Any] | None = None,
     ) -> RunResult:
         """Execute one boundary, record immutable Evidence, and update session."""
+        if (
+            isinstance(boundary_or_id, str)
+            and boundary_or_id.startswith("step:")
+            and session_is_v0_2(self.store.snapshot)
+        ):
+            if "|" in boundary_or_id:
+                raise ValueError(
+                    f"scenario-backed runner cannot execute spatial boundary {boundary_or_id!r} directly"
+                )
+            return self.run_step_boundary(
+                boundary_or_id,
+                fixture_kind=fixture_kind,
+                fixture_tags=fixture_tags,
+                engine_revision=engine_revision,
+                comparator_overrides=comparator_overrides,
+            )
         prepared = self._prepare_candidate(
             boundary_or_id,
             fixture_kind=fixture_kind,
@@ -477,6 +501,7 @@ class AlignmentRunner:
         evidence = build_comparison_evidence(
             subject={"boundary": boundary.id, "name": boundary.name},
             fixture={"kind": prepared.fixture_kind, "tags": list(prepared.fixture_tags)},
+            extensions=dict(prepared.extensions) or None,
             provenance={
                 "trace_metadata_sha256": self.store.snapshot.source["trace"]["metadata_sha256"],
                 "testcase": {
@@ -528,6 +553,8 @@ class AlignmentRunner:
                 "name": boundary.name,
                 "boundary_states": dict(matrix.boundary_states),
             }
+        if prepared.boundary_metadata:
+            event_data["boundary_metadata"] = dict(prepared.boundary_metadata)
 
         self.store.commit_evidence(
             evidence,
@@ -543,6 +570,154 @@ class AlignmentRunner:
             boundary=boundary.id,
             evidence=evidence,
             execution=execution_result.get("execution"),
+        )
+
+    def _scenario(self) -> Any:
+        """Load and verify the scenario referenced by a v0.2 session."""
+
+        from inferref.scenario.schema import load_scenario
+
+        scenario_ref = self.store.snapshot.scenario
+        if not isinstance(scenario_ref, Mapping):
+            raise ValueError("session is not scenario-backed")
+        path = Path(str(scenario_ref.get("path", ""))).expanduser().resolve()
+        if not path.is_dir():
+            raise ValueError(f"scenario path is not a directory: {path}")
+        expected = scenario_ref.get("tree_sha256")
+        if expected and tree_sha256(path) != expected:
+            raise ValueError(
+                f"scenario digest mismatch: session expects {expected}"
+            )
+        return load_scenario(path)
+
+    def run_step_boundary(
+        self,
+        step_id_or_boundary: str,
+        *,
+        fixture_kind: str = "reference_derived",
+        fixture_tags: Sequence[str] = (),
+        engine_revision: str | None = None,
+        comparator_overrides: Mapping[str, Any] | None = None,
+    ) -> RunResult:
+        """Execute one scenario step as a 2D temporal boundary."""
+
+        boundary_id = step_id_or_boundary
+        step_id = boundary_id.removeprefix("step:")
+        boundary_id = step_boundary_id(step_id)
+        if not session_is_v0_2(self.store.snapshot):
+            raise ValueError("step boundaries require an alignment session v0.2")
+        try:
+            scenario = self._scenario()
+        except Exception as exc:
+            diagnostic = {
+                "code": "alignment_scenario_invalid",
+                "message": str(exc),
+                "step": step_id,
+            }
+            self.store.commit_event(
+                {
+                    "event": "execution_error",
+                    "data": {
+                        "boundary": boundary_id,
+                        "name": boundary_id,
+                        "message": str(exc),
+                        "diagnostic": diagnostic,
+                        "boundary_metadata": {"step": step_id},
+                    },
+                }
+            )
+            return RunResult(
+                status="error",
+                boundary=boundary_id,
+                error_message=str(exc),
+                execution={"diagnostic": diagnostic},
+            )
+        if not any(step.id == step_id for step in scenario.steps):
+            raise ValueError(f"unknown scenario step: {step_id}")
+        plan = build_minimal_testcase_plan(
+            scenario,
+            step_id,
+            "step",
+            session_root=self.store.root,
+            boundary=boundary_id,
+        )
+        if plan.diagnostic is not None or not plan.materialized or plan.testcase_path is None:
+            diagnostic = plan.diagnostic or {
+                "code": "alignment_materialization_failed",
+                "message": "scenario step testcase was not materialized",
+                "step": step_id,
+            }
+            self.store.commit_event(
+                {
+                    "event": "execution_error",
+                    "data": {
+                        "boundary": boundary_id,
+                        "name": boundary_id,
+                        "message": diagnostic.get("message", "materialization failed"),
+                        "diagnostic": diagnostic,
+                        "boundary_metadata": {"step": step_id},
+                    },
+                }
+            )
+            return RunResult(
+                status="error",
+                boundary=boundary_id,
+                error_message=str(diagnostic.get("message", "materialization failed")),
+                execution={"diagnostic": diagnostic},
+            )
+
+        testcase_path = self.store.root / plan.testcase_path
+        testcase_tree_sha = tree_sha256(testcase_path)
+        engine_identity = resolve_engine_identity(self.adapter, engine_revision)
+        self.store.commit_event(
+            {
+                "event": "testcase_extracted",
+                "data": {
+                    "boundary": boundary_id,
+                    "testcase": plan.testcase_path,
+                    "tree_sha256": testcase_tree_sha,
+                },
+            }
+        )
+        runs_dir = self.store.root / "runs"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        stamp = utc_now().replace(":", "").replace("-", "")
+        import uuid
+
+        run_id = f"{stamp}-{uuid.uuid4().hex[:8]}"
+        output_dir = runs_dir / run_id
+        pseudo_boundary = Boundary(
+            id=boundary_id,
+            kind="region",
+            name=boundary_id,
+            metadata={"step": step_id, "source": "scenario"},
+        )
+        boundary_metadata: dict[str, Any] = {"step": step_id}
+        if plan.state_sha256 is not None:
+            boundary_metadata["state_sha256"] = plan.state_sha256
+        extensions = {
+            "two_d": {
+                "step": step_id,
+                "state_sha256": plan.state_sha256,
+                "state_inputs": plan.state_inputs,
+            }
+        }
+        prepared = PreparedCandidate(
+            boundary=pseudo_boundary,
+            fixture_kind=fixture_kind,
+            fixture_tags=tuple(fixture_tags),
+            engine_identity=engine_identity,
+            testcase_path=testcase_path,
+            testcase_tree_sha256=testcase_tree_sha,
+            testcase_rel_path=plan.testcase_path,
+            run_id=run_id,
+            output_dir=output_dir,
+            unsupported=(),
+            extensions=extensions,
+            boundary_metadata=boundary_metadata,
+        )
+        return self._execute_prepared(
+            prepared, comparator_overrides=comparator_overrides
         )
 
     def _refresh_diagnostics(self, active_engine: dict[str, Any] | None = None) -> None:
@@ -666,7 +841,12 @@ class AlignmentRunner:
         if boundary_ids:
             selected_ids = list(boundary_ids)[:limit]
         else:
-            plan = plan_alignment(self.package, session=self.store.snapshot, adapter=self.adapter)
+            plan = plan_alignment(
+                self.package,
+                session=self.store.snapshot,
+                adapter=self.adapter,
+                session_root=self.store.root,
+            )
             selected_ids = [c.boundary for c in plan.candidates if c.runnability.eligible][:limit]
 
         if limit > 1 and self.adapter.supports_batch_execution and external_testcase is None:

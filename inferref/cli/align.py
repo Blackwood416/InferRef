@@ -58,12 +58,16 @@ def cmd_align_init(args: argparse.Namespace) -> int:
     trace_path = Path(args.trace).resolve()
     adapter_path = Path(args.adapter).resolve()
     session_dir = Path(args.dir).resolve() if args.dir else Path.cwd() / "alignment"
+    scenario_path = Path(args.scenario).resolve() if getattr(args, "scenario", None) else None
 
     if not trace_path.exists():
         print(f"error: trace path does not exist: {trace_path}", file=sys.stderr)
         return EXIT_USAGE
     if not adapter_path.is_file():
         print(f"error: adapter path does not exist: {adapter_path}", file=sys.stderr)
+        return EXIT_USAGE
+    if scenario_path is not None and not scenario_path.is_dir():
+        print(f"error: scenario path is not a directory: {scenario_path}", file=sys.stderr)
         return EXIT_USAGE
 
     try:
@@ -88,6 +92,7 @@ def cmd_align_init(args: argparse.Namespace) -> int:
             trace_metadata_digest=trace_digest,
             adapter_digest=adapter_digest,
             session_id=session_id,
+            scenario_path=scenario_path,
         )
     except Exception as exc:
         print(f"error: failed to initialize alignment session: {exc}", file=sys.stderr)
@@ -137,6 +142,7 @@ def cmd_align_plan(args: argparse.Namespace) -> int:
         pkg,
         session=store.snapshot if store else None,
         adapter=adapter,
+        session_root=session_dir if store else None,
     )
 
     recommended = plan.candidates[0].boundary if plan.candidates else None
@@ -385,10 +391,14 @@ def cmd_align_narrow(args: argparse.Namespace) -> int:
     pkg = TracePackage.load(t_path)
     inventory = inventory_boundaries(pkg)
 
+    is_two_d = store.snapshot.session_version == "0.2"
     narrowing = compute_narrowing(
         inventory,
         evidence_by_b,
         current_failure=args.boundary,
+        package_or_graph=pkg if is_two_d else None,
+        session=store.snapshot if is_two_d else None,
+        session_root=session_dir if is_two_d else None,
     )
     candidates: list[Any] = []
     if narrowing.smallest_confirmed_failure:
@@ -401,10 +411,12 @@ def cmd_align_narrow(args: argparse.Namespace) -> int:
             events=store.events,
         )
 
-    payload = {
+    payload: dict[str, Any] = {
         "narrowing": narrowing.to_dict(),
         "classification": [c.to_dict() for c in candidates],
     }
+    if narrowing.two_d is not None:
+        payload["two_d"] = narrowing.two_d
 
     lines = [
         "Narrowing Analysis:",
@@ -524,6 +536,7 @@ def register_align_subparsers(subparsers: argparse._SubParsersAction[Any], name:
     p_init.add_argument("adapter", help="path to engine adapter definition")
     p_init.add_argument("--dir", help="session directory (default: ./alignment)")
     p_init.add_argument("--name", help="optional friendly session name")
+    p_init.add_argument("--scenario", help="optional scenario directory for 2D alignment session v0.2")
     p_init.add_argument("--force", action="store_true", help="overwrite existing session")
     p_init.add_argument("--json", action="store_true", help="emit json")
     p_init.set_defaults(func=cmd_align_init)

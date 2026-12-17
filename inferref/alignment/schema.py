@@ -21,7 +21,8 @@ from typing import Any
 
 ALIGNMENT_FORMAT = "inferref-alignment"
 ALIGNMENT_FORMAT_VERSION = "0.1"
-ALIGNMENT_READ_VERSIONS = (ALIGNMENT_FORMAT_VERSION,)
+ALIGNMENT_SESSION_VERSION_V0_2 = "0.2"
+ALIGNMENT_READ_VERSIONS = (ALIGNMENT_FORMAT_VERSION, ALIGNMENT_SESSION_VERSION_V0_2)
 
 EVIDENCE_FORMAT = "inferref-evidence"
 EVIDENCE_FORMAT_VERSION = "0.1"
@@ -236,6 +237,16 @@ def _validate_adapter_ref(value: Any, where: str) -> dict[str, Any]:
     }
 
 
+def _validate_scenario_ref(value: Any, where: str = "alignment snapshot.scenario") -> dict[str, Any]:
+    raw = _strict_object(value, {"path", "tree_sha256"}, where)
+    return {
+        "path": _string(_required(raw, "path", where), f"{where}.path"),
+        "tree_sha256": _digest(
+            _required(raw, "tree_sha256", where), f"{where}.tree_sha256"
+        ),
+    }
+
+
 def _validate_source(value: Any, where: str = "source") -> dict[str, Any]:
     raw = _strict_object(value, {"trace"}, where)
     return {"trace": _validate_trace_ref(_required(raw, "trace", where), f"{where}.trace")}
@@ -272,10 +283,12 @@ class AlignmentSnapshot:
     extensions: dict[str, Any] = field(default_factory=dict)
     format: str = ALIGNMENT_FORMAT
     format_version: str = ALIGNMENT_FORMAT_VERSION
+    session_version: str | None = None
+    scenario: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         self.validate()
-        return {
+        result = {
             "format": self.format,
             "format_version": self.format_version,
             "session_id": self.session_id,
@@ -293,9 +306,14 @@ class AlignmentSnapshot:
             "metrics": _copy_json(self.metrics),
             "extensions": _copy_json(self.extensions),
         }
+        if self.session_version is not None:
+            result["session_version"] = self.session_version
+        if self.scenario is not None:
+            result["scenario"] = _copy_json(self.scenario)
+        return result
 
     def validate(self) -> None:
-        _validate_snapshot_dict(self.to_dict() if False else {
+        raw = {
             "format": self.format,
             "format_version": self.format_version,
             "session_id": self.session_id,
@@ -312,7 +330,12 @@ class AlignmentSnapshot:
             "classification": self.classification,
             "metrics": self.metrics,
             "extensions": self.extensions,
-        })
+        }
+        if self.session_version is not None:
+            raw["session_version"] = self.session_version
+        if self.scenario is not None:
+            raw["scenario"] = self.scenario
+        _validate_snapshot_dict(raw)
 
     @classmethod
     def from_dict(cls, data: Any) -> AlignmentSnapshot:
@@ -347,6 +370,8 @@ def _validate_snapshot_dict(data: Any) -> dict[str, Any]:
         "classification",
         "metrics",
         "extensions",
+        "session_version",
+        "scenario",
     }
     raw = _strict_object(data, allowed, "alignment snapshot")
     fmt = _string(_required(raw, "format", "alignment snapshot"), "format")
@@ -357,6 +382,29 @@ def _validate_snapshot_dict(data: Any) -> dict[str, Any]:
     )
     if version not in ALIGNMENT_READ_VERSIONS:
         raise AlignmentSchemaError(f"unsupported alignment format_version {version!r}")
+    if version == ALIGNMENT_FORMAT_VERSION:
+        if raw.get("scenario") is not None:
+            raise AlignmentSchemaError(
+                "scenario is only valid for alignment format_version 0.2"
+            )
+        if raw.get("session_version") is not None:
+            raise AlignmentSchemaError(
+                "session_version is only valid for alignment format_version 0.2"
+            )
+        session_version = None
+        scenario = None
+    else:
+        session_version = _string(
+            _required(raw, "session_version", "alignment snapshot"),
+            "alignment snapshot.session_version",
+        )
+        if session_version != ALIGNMENT_SESSION_VERSION_V0_2:
+            raise AlignmentSchemaError(
+                f"unsupported alignment session_version {session_version!r}"
+            )
+        scenario = _validate_scenario_ref(
+            _required(raw, "scenario", "alignment snapshot")
+        )
     session_id = _id(_required(raw, "session_id", "alignment snapshot"), "session_id", "al-")
     created_at = _timestamp(_required(raw, "created_at", "alignment snapshot"), "created_at")
     updated_at = _timestamp(_required(raw, "updated_at", "alignment snapshot"), "updated_at")
@@ -404,6 +452,8 @@ def _validate_snapshot_dict(data: Any) -> dict[str, Any]:
         "classification": aggregate["classification"],
         "metrics": aggregate["metrics"],
         "extensions": extensions,
+        "session_version": session_version,
+        "scenario": scenario,
     }
 
 
@@ -850,6 +900,7 @@ __all__ = [
     "ALIGNMENT_FORMAT",
     "ALIGNMENT_FORMAT_VERSION",
     "ALIGNMENT_READ_VERSIONS",
+    "ALIGNMENT_SESSION_VERSION_V0_2",
     "ALIGNMENT_VERSION",
     "BOUNDARY_STATES",
     "EVENT_FORMAT",

@@ -228,6 +228,7 @@ def create_server(
         session_dir: str | None = None,
         name: str | None = None,
         force: bool = False,
+        scenario: str | None = None,
     ) -> dict[str, Any]:
         """Initialize an InferRef alignment session."""
         try:
@@ -235,6 +236,9 @@ def create_server(
             allowed_adapter = policy.read(adapter, kind="adapter")
             s_target = session_dir or (str(Path.cwd() / "alignment"))
             allowed_session = policy.write(s_target, kind="alignment session")
+            allowed_scenario = (
+                policy.read(scenario, kind="scenario input") if scenario else None
+            )
         except ValueError as exc:
             return AgentResponse.error("alignment_init", str(exc), code="path_not_allowed").to_dict()
 
@@ -245,6 +249,7 @@ def create_server(
             name=name,
             force=force,
             access_policy=policy.read,
+            scenario=allowed_scenario,
         ).to_dict()
 
     @server.tool()

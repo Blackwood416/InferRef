@@ -239,6 +239,54 @@ def _same_or_stale_digest(actual: str, expected: str, *, what: str) -> None:
         )
 
 
+def _resolve_scenario_record(
+    scenario: str | Path | Mapping[str, Any] | None,
+    scenario_path: str | Path | None,
+    scenario_digest: str | None,
+) -> dict[str, str] | None:
+    """Normalize scenario initialization inputs into a v0.2 scenario reference."""
+
+    raw = scenario
+    path_value: str | Path | None = scenario_path
+    digest = scenario_digest
+    if raw is not None:
+        if isinstance(raw, Mapping):
+            if scenario_path is not None:
+                raise AlignmentStoreError(
+                    "scenario mapping and scenario_path cannot both be supplied"
+                )
+            if "path" not in raw:
+                raise AlignmentStoreError("scenario mapping requires a path")
+            path_value = raw.get("path")
+            if "tree_sha256" in raw:
+                digest = raw.get("tree_sha256")
+            elif "digest" in raw:
+                digest = raw.get("digest")
+        else:
+            if scenario_path is not None:
+                raise AlignmentStoreError(
+                    "scenario and scenario_path cannot both be supplied"
+                )
+            path_value = raw
+    if path_value is None:
+        if digest is not None:
+            raise AlignmentStoreError("scenario_path is required with scenario_digest")
+        return None
+    if not isinstance(path_value, (str, Path)) or not str(path_value).strip():
+        raise AlignmentStoreError("scenario path must be a non-empty path")
+    resolved = Path(path_value).expanduser().resolve()
+    if digest is None:
+        if not resolved.is_dir():
+            raise AlignmentStoreError(f"scenario path is not a directory: {resolved}")
+        try:
+            digest = tree_sha256(resolved)
+        except HashingError as exc:
+            raise AlignmentStoreError(str(exc)) from exc
+    if not isinstance(digest, str) or not digest.strip():
+        raise AlignmentStoreError("scenario tree_sha256 must be a non-empty digest")
+    return {"path": str(resolved), "tree_sha256": digest}
+
+
 class _SessionLock:
     """Re-entrant context manager around :class:`AlignmentStore` locking."""
 
@@ -462,6 +510,9 @@ class AlignmentStore:
         session_id: str | None = None,
         created_at: str | None = None,
         extensions: Mapping[str, Any] | None = None,
+        scenario_path: str | Path | None = None,
+        scenario_digest: str | None = None,
+        scenario: str | Path | Mapping[str, Any] | None = None,
     ) -> AlignmentStore:
         """Create a new session under a staging directory and publish atomically.
 
@@ -530,6 +581,10 @@ class AlignmentStore:
                 "adapter": dict(adapter_record),
             }
 
+        scenario_record = _resolve_scenario_record(
+            scenario, scenario_path, scenario_digest
+        )
+        is_two_d = scenario_record is not None
         session = AlignmentSnapshot(
             session_id=session_id or make_session_id(),
             created_at=created_at or utc_now(),
@@ -547,6 +602,9 @@ class AlignmentStore:
             classification={},
             metrics={},
             extensions=dict(extensions or {}),
+            format_version="0.2" if is_two_d else "0.1",
+            session_version="0.2" if is_two_d else None,
+            scenario=scenario_record,
         )
         try:
             session.validate()
@@ -827,6 +885,14 @@ class AlignmentStore:
                 stale = True
         except (AlignmentIntegrityError, HashingError, OSError):
             stale = True
+        scenario = self.snapshot.scenario
+        if isinstance(scenario, Mapping):
+            try:
+                scenario_path = _external_path(scenario["path"], kind="scenario path")
+                if not scenario_path.is_dir() or tree_sha256(scenario_path) != scenario["tree_sha256"]:
+                    stale = True
+            except (AlignmentIntegrityError, HashingError, OSError, KeyError):
+                stale = True
         if stale:
             self.snapshot.status = "stale"
             for key, value in list(self.snapshot.boundaries.items()):
@@ -1060,6 +1126,12 @@ class AlignmentStore:
                 updated["evidence_ids"] = list(dict.fromkeys(existing + list(event.evidence_ids)))
             if isinstance(data.get("name"), str) and data["name"]:
                 updated["name"] = data["name"]
+            for key in ("step", "region", "state_sha256", "testcase_path", "phase"):
+                if key in data and data[key] is not None:
+                    updated[key] = data[key]
+            metadata = data.get("boundary_metadata")
+            if isinstance(metadata, Mapping):
+                updated.update(copy.deepcopy(dict(metadata)))
             result.boundaries[boundary] = updated
             result.status = str(data.get("session_status", "aligning"))
         elif event.event == "execution_error":
@@ -1073,6 +1145,9 @@ class AlignmentStore:
                 updated["last_event_seq"] = event.seq
                 if event.evidence_ids:
                     updated["evidence_ids"] = list(event.evidence_ids)
+                metadata = data.get("boundary_metadata")
+                if isinstance(metadata, Mapping):
+                    updated.update(copy.deepcopy(dict(metadata)))
                 result.boundaries[boundary] = updated
             result.status = str(data.get("session_status", "blocked"))
         elif event.event == "session_verified":
