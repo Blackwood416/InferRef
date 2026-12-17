@@ -205,6 +205,45 @@ def test_group_size_two_residue_detection() -> None:
     assert "group_boundary_periodic" in {
         item["pattern_id"] for item in results
     }
+    uniform = classify_failure(
+        np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32),
+        np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32) * 1.5,
+        group_size=2,
+    )
+    assert "group_boundary_periodic" not in {
+        item["pattern_id"] for item in uniform
+    }
+    assert "uniform_scale_drift" in {
+        item["pattern_id"] for item in uniform
+    }
+
+
+def test_evidence_lists_are_capped() -> None:
+    reference = np.arange(1, 201, dtype=np.float32)
+    actual = reference * np.where(
+        (np.arange(200) // 4) % 2 == 0, 2.0, 0.5
+    ).astype(np.float32)
+    results = classify_failure(reference, actual, group_size=4)
+    group = next(
+        item for item in results if item["pattern_id"] == "group_boundary_periodic"
+    )
+    evidence = group["evidence"]
+    assert evidence["change_count"] > 32
+    assert len(evidence["change_indices"]) == 32
+    assert len(evidence["aligned_indices"]) == 32
+    assert len(evidence["boundary_kinds"]) == 32
+
+    reference = np.ones(512, dtype=np.float32)
+    actual = reference.copy()
+    actual[0] = 2.0
+    actual[256] = 2.0
+    results = classify_failure(reference, actual, group_size=256)
+    group = next(
+        item for item in results if item["pattern_id"] == "group_boundary_periodic"
+    )
+    assert group["evidence"]["signal"] == "residue_concentration"
+    assert len(group["evidence"]["residues"]) <= 32
+    assert len(group["evidence"]["residue_means"]) <= 32
 
 
 def test_edge_cases_and_input_validation() -> None:

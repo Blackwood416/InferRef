@@ -420,7 +420,7 @@ def _evaluate_group_residues(
     means = np.divide(
         sums, counts, out=np.zeros(group_size, dtype=np.float64), where=counts > 0
     )
-    top_count = max(1, min(group_size, max(2, group_size // 4)))
+    top_count = max(1, min(group_size - 1, max(2, group_size // 4)))
     order = sorted(range(group_size), key=lambda item: (-float(sums[item]), item))[
         :top_count
     ]
@@ -449,8 +449,10 @@ def _evaluate_group_residues(
             "group_size": int(group_size),
             "signal": "residue_concentration",
             "basis": basis,
-            "residues": [int(item) for item in order],
-            "residue_means": [_round(float(means[item])) for item in order],
+            "residues": [int(item) for item in order[:_MAX_EVIDENCE_SLICES]],
+            "residue_means": [
+                _round(float(means[item])) for item in order[:_MAX_EVIDENCE_SLICES]
+            ],
             "concentration": _round(concentration),
             "mismatch_count": int(mismatch_count),
             "element_count": int(element_count),
