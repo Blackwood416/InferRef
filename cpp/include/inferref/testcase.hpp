@@ -421,11 +421,12 @@ private:
                     ? DataType::kFloat32
                     : dependency == spec.codebook_value_id
                         ? DataType::kFloat32
-                        : (spec.storage_dtype == "uint4" ? DataType::kUInt8
-                                                         : DataType::kInt8);
+                        : (spec.ZeroPointDtype() == "uint8"
+                               ? DataType::kUInt8
+                               : DataType::kInt8);
                 const std::vector<std::int64_t> expected_shape =
                     dependency == spec.codebook_value_id
-                        ? std::vector<std::int64_t>({16})
+                        ? std::vector<std::int64_t>({spec.CodebookLength()})
                         : spec.ParameterShape();
                 if (record.dtype != DataTypeName(expected_dtype) ||
                     record.shape != expected_shape)
@@ -654,9 +655,7 @@ private:
         const IRTensor &tensor, const QuantizationSpec &spec,
         const ValueRecord &record, const std::string &context)
     {
-        const DataType expected_dtype = spec.storage_dtype == "int8"
-            ? DataType::kInt8
-            : spec.storage_dtype == "int4" ? DataType::kInt4 : DataType::kUInt4;
+        const DataType expected_dtype = StorageDataType(spec);
         if (tensor.dtype != expected_dtype || tensor.shape != spec.logical_shape)
         {
             throw QuantizationError(

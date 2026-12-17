@@ -4,14 +4,17 @@
 // referenced scale, zero-point, and codebook tensors as ordinary immutable
 // parameters.  This header parses that descriptor strictly (mirroring
 // inferref/quantization/spec.py) and reconstructs logical float32 values for
-// affine-int8/v1, affine-int4/v1, affine-uint4/v1, and nf4/v1.
+// affine-int8/v1, affine-int4/v1, affine-uint4/v1, nf4/v1, lut-q2/v1,
+// lut-q4/v1, and scaled-fp8-e4m3fn/v1.
 //
-// The arithmetic order matches inferref/quantization/reference.py and
-// inferref/quantization/nf4.py exactly: affine is
-// ``(float32(code) - zero_point) * scale`` and NF4 is
-// ``codebook[index] * scale[flat_index / group_size]``, both in float32.
-// Unrepresentable (infinite) results are rejected rather than returned, like
-// the Python reference's ``errstate(over="raise")``.
+// The arithmetic order matches inferref/quantization/reference.py,
+// inferref/quantization/nf4.py, inferref/quantization/lut.py, and
+// inferref/quantization/kv_cache.py exactly: affine is
+// ``(float32(code) - zero_point) * scale``, codebook schemes are
+// ``codebook[index] * scale[flat_index / group_size]``, and scaled FP8 is
+// ``DecodeFloat8(code) * scale``; all in float32. Unrepresentable (infinite)
+// results are rejected rather than returned, like the Python reference's
+// ``errstate(over="raise")``.
 //
 // Header-only and dependency-free: only the C++ standard library and the
 // InferRef JSON/IRTensor headers are used.
@@ -23,6 +26,7 @@
 #include <inferref/json.hpp>
 
 #include <cmath>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -81,28 +85,52 @@ struct QuantizationSpec
     std::string saturation;
 
     bool IsNf4() const { return scheme == "nf4/v1"; }
+    bool IsLut() const
+    {
+        return scheme == "lut-q2/v1" || scheme == "lut-q4/v1";
+    }
+    bool IsCodebookScheme() const { return IsNf4() || IsLut(); }
+    bool IsScaledFp8() const { return scheme == "scaled-fp8-e4m3fn/v1"; }
+
+    // Fixed codebook length for codebook schemes; throws for other schemes.
+    std::int64_t CodebookLength() const
+    {
+        if (scheme == "nf4/v1" || scheme == "lut-q4/v1") return 16;
+        if (scheme == "lut-q2/v1") return 4;
+        throw QuantizationError("scheme '" + scheme + "' has no codebook");
+    }
 
     // Inclusive range of legal storage codes.
     std::pair<std::int64_t, std::int64_t> CodeRange() const
     {
         if (storage_dtype == "int8") return {-128, 127};
         if (storage_dtype == "int4") return {-8, 7};
-        return {0, 15};
+        if (storage_dtype == "uint4") return {0, 15};
+        if (storage_dtype == "int2") return {-2, 1};
+        if (storage_dtype == "uint2") return {0, 3};
+        if (storage_dtype == "float8_e4m3fn") return {0, 255};
+        throw QuantizationError("unsupported storage_dtype '" + storage_dtype +
+                                "'");
     }
 
     // Dtype of the referenced zero-point tensor (uint8 for unsigned storage).
     std::string ZeroPointDtype() const
     {
-        return storage_dtype == "uint4" ? "uint8" : "int8";
+        return storage_dtype == "uint4" || storage_dtype == "uint2"
+            ? "uint8"
+            : "int8";
     }
 
     // Exact required shape of both scale and (when present) zero point.
-    // NF4 blocks cover the flattened logical tensor, not each row.
+    // Codebook schemes use flattened row-major blocks.
     std::vector<std::int64_t> ParameterShape() const
     {
-        if (IsNf4())
+        if (IsCodebookScheme())
         {
-            return {(LogicalNumel() + group_size - 1) / group_size};
+            if (!has_group_size || group_size < 1)
+                throw QuantizationError("group_size must be an integer >= 1");
+            const std::int64_t numel = LogicalNumel();
+            return {numel / group_size + (numel % group_size != 0 ? 1 : 0)};
         }
         if (granularity == "per_tensor")
         {
@@ -142,6 +170,19 @@ private:
         return total;
     }
 };
+
+// Native storage dtype corresponding to a validated descriptor.
+inline DataType StorageDataType(const QuantizationSpec &spec)
+{
+    if (spec.storage_dtype == "int8") return DataType::kInt8;
+    if (spec.storage_dtype == "int4") return DataType::kInt4;
+    if (spec.storage_dtype == "uint4") return DataType::kUInt4;
+    if (spec.storage_dtype == "int2") return DataType::kInt2;
+    if (spec.storage_dtype == "uint2") return DataType::kUInt2;
+    if (spec.storage_dtype == "float8_e4m3fn") return DataType::kFloat8E4M3FN;
+    throw QuantizationError("unsupported storage_dtype '" + spec.storage_dtype +
+                            "'");
+}
 
 // Field-wise equality for cross-checking a boundary descriptor against the
 // value registry entry it was projected from.
@@ -189,6 +230,15 @@ inline bool IsIntegerValue(const json::Value &value)
 {
     return value.IsNumber() && std::floor(value.number) == value.number &&
            std::fabs(value.number) <= 9007199254740992.0;
+}
+
+inline bool IsBlank(const std::string &text)
+{
+    for (const unsigned char ch : text)
+    {
+        if (!std::isspace(ch)) return false;
+    }
+    return true;
 }
 
 inline std::int64_t IntegerValue(const json::Value &value, const std::string &what,
@@ -288,7 +338,10 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
         "group_size", "compute_dtype", "rounding", "saturation",
     };
     const bool nf4 = scheme == "nf4/v1";
-    if (nf4)
+    const bool lut = scheme == "lut-q2/v1" || scheme == "lut-q4/v1";
+    const bool fp8 = scheme == "scaled-fp8-e4m3fn/v1";
+    const bool codebook_scheme = nf4 || lut;
+    if (codebook_scheme)
     {
         expected.push_back("codebook_value_id");
         expected.push_back("codebook");
@@ -308,6 +361,9 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
     spec.scheme = scheme;
     spec.storage_dtype = detail::RequiredString(value, "storage_dtype", context);
     const std::string expected_dtype = nf4 ? "uint4"
+        : scheme == "lut-q2/v1" ? "uint2"
+        : scheme == "lut-q4/v1" ? "uint4"
+        : scheme == "scaled-fp8-e4m3fn/v1" ? "float8_e4m3fn"
         : scheme == "affine-int8/v1" ? "int8"
         : scheme == "affine-int4/v1" ? "int4"
         : scheme == "affine-uint4/v1" ? "uint4"
@@ -323,8 +379,8 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
     spec.compute_dtype = detail::RequiredString(value, "compute_dtype", context);
     spec.rounding = detail::RequiredString(value, "rounding", context);
     spec.saturation = detail::RequiredString(value, "saturation", context);
-    const std::string supported_rounding = nf4 ? "none" : "nearest_even";
-    const std::string supported_saturation = nf4 ? "none" : "clamp";
+    const std::string supported_rounding = codebook_scheme ? "none" : "nearest_even";
+    const std::string supported_saturation = codebook_scheme ? "none" : "clamp";
     if (spec.compute_dtype != "float32" || spec.rounding != supported_rounding ||
         spec.saturation != supported_saturation)
     {
@@ -376,6 +432,67 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
             throw QuantizationError(
                 "NF4 requires per_block granularity, null axis and null zero point");
         }
+        if (!spec.has_group_size)
+            throw QuantizationError("group_size must be an integer >= 1");
+        return spec;
+    }
+
+    if (lut)
+    {
+        spec.has_codebook = true;
+        spec.codebook_value_id = detail::IntegerValue(
+            detail::RequiredField(value, "codebook_value_id", context),
+            context + ".codebook_value_id", 0);
+        spec.codebook = detail::RequiredString(value, "codebook", context);
+        if (spec.codebook_value_id == spec.scale_value_id)
+            throw QuantizationError(
+                "LUT quantization requires distinct scale and codebook IDs");
+        if (detail::IsBlank(spec.codebook))
+            throw QuantizationError(
+                "LUT quantization requires a non-empty codebook identity");
+        if (spec.has_zero_point)
+            throw QuantizationError("LUT quantization requires a null zero point");
+        if (spec.granularity != "per_block" && spec.granularity != "per_group")
+            throw QuantizationError("unsupported granularity '" + spec.granularity + "'");
+        if (spec.has_axis)
+            throw QuantizationError("LUT quantization requires axis=null");
+        if (!spec.has_group_size)
+            throw QuantizationError("group_size must be an integer >= 1");
+        return spec;
+    }
+
+    if (fp8)
+    {
+        if (spec.has_zero_point)
+            throw QuantizationError("scaled FP8 requires a null zero point");
+        if (spec.has_codebook)
+            throw QuantizationError("scaled FP8 cannot declare a codebook");
+        if (spec.granularity != "per_tensor" && spec.granularity != "per_axis" &&
+            spec.granularity != "per_group")
+        {
+            throw QuantizationError("unsupported granularity '" + spec.granularity + "'");
+        }
+        if (spec.granularity == "per_tensor")
+        {
+            if (spec.has_axis || spec.has_group_size)
+                throw QuantizationError(
+                    "per_tensor requires axis=null and group_size=null");
+            return spec;
+        }
+        if (spec.granularity == "per_axis")
+        {
+            if (!spec.has_axis || (spec.axis != 1 && spec.axis != 2))
+                throw QuantizationError("scaled FP8 per_axis requires axis 1 or 2");
+            if (spec.has_group_size)
+                throw QuantizationError("per_axis requires group_size=null");
+            if (static_cast<std::size_t>(spec.axis) >= spec.logical_shape.size())
+                throw QuantizationError("axis must be less than the logical rank");
+            return spec;
+        }
+        if (!spec.has_axis || spec.axis != 3)
+            throw QuantizationError("scaled FP8 per_group requires axis 3");
+        if (static_cast<std::size_t>(spec.axis) >= spec.logical_shape.size())
+            throw QuantizationError("axis must be less than the logical rank");
         if (!spec.has_group_size)
             throw QuantizationError("group_size must be an integer >= 1");
         return spec;
@@ -437,7 +554,7 @@ inline void RequireParameterShape(const IRTensor &tensor, DataType dtype,
     }
 }
 
-// Decode signed/unsigned 8-bit or packed 4-bit storage codes to int32.
+// Decode signed/unsigned 8-bit or packed 2/4-bit storage codes to int32.
 inline std::vector<std::int32_t> DecodeCodes(const IRTensor &codes)
 {
     const std::int64_t count = codes.Numel();
@@ -464,26 +581,43 @@ inline std::vector<std::int32_t> DecodeCodes(const IRTensor &codes)
     }
     case DataType::kInt4:
     case DataType::kUInt4:
+    case DataType::kInt2:
+    case DataType::kUInt2:
     {
         if (codes.data.size() !=
             PayloadSize(codes.dtype, static_cast<std::uint64_t>(count)))
         {
             throw QuantizationError("packed code payload size mismatch");
         }
+        if (const auto tail_mask = PackedTailMask(
+                codes.dtype, static_cast<std::uint64_t>(count));
+            tail_mask != 0 &&
+            (static_cast<std::uint8_t>(codes.data.back()) & tail_mask))
+        {
+            throw QuantizationError(PackedTailError(codes.dtype));
+        }
+        const bool two_bit =
+            codes.dtype == DataType::kInt2 || codes.dtype == DataType::kUInt2;
+        const int bits = two_bit ? 2 : 4;
+        const int per_byte = 8 / bits;
+        const int mask = (1 << bits) - 1;
         for (std::int64_t i = 0; i < count; ++i)
         {
             const auto byte = static_cast<std::uint8_t>(
-                codes.data[static_cast<std::size_t>(i / 2)]);
-            std::int32_t code = (byte >> (4 * (i % 2))) & 0x0F;
-            if (codes.dtype == DataType::kInt4 && code >= 8)
-                code -= 16;
+                codes.data[static_cast<std::size_t>(i / per_byte)]);
+            std::int32_t code = (byte >> (bits * (i % per_byte))) & mask;
+            if ((codes.dtype == DataType::kInt4 && code >= 8) ||
+                (codes.dtype == DataType::kInt2 && code >= 2))
+            {
+                code -= 1 << bits;
+            }
             out[static_cast<std::size_t>(i)] = code;
         }
         return out;
     }
     default:
-        throw QuantizationError(std::string("codes must use int8, int4, or uint4 "
-                                            "storage, not ") +
+        throw QuantizationError(std::string("codes must use int8, int4, uint4, "
+                                            "int2, or uint2 storage, not ") +
                                 DataTypeName(codes.dtype));
     }
 }
@@ -509,6 +643,16 @@ inline void RequireFinitePositiveScale(const std::vector<float> &scale, bool all
                     ? "NF4 block scales must be finite and nonnegative"
                     : "scale values must be finite and strictly positive");
         }
+    }
+}
+
+inline void RequireAllFinite(const std::vector<float> &values,
+                             const std::string &message)
+{
+    for (const float value : values)
+    {
+        if (!std::isfinite(value))
+            throw QuantizationError(message);
     }
 }
 
@@ -543,6 +687,28 @@ inline std::int64_t FlatIndex(const std::vector<std::int64_t> &coordinates,
     return flat;
 }
 
+inline std::size_t ParameterIndexForFlatIndex(
+    const QuantizationSpec &spec, std::int64_t flat,
+    const std::vector<std::int64_t> &parameter_shape,
+    std::vector<std::int64_t> &coordinates)
+{
+    if (spec.granularity == "per_axis")
+    {
+        CoordinatesForFlatIndex(flat, spec.logical_shape, coordinates);
+        return static_cast<std::size_t>(
+            coordinates[static_cast<std::size_t>(spec.axis)]);
+    }
+    if (spec.granularity == "per_group")
+    {
+        CoordinatesForFlatIndex(flat, spec.logical_shape, coordinates);
+        const std::size_t axis = static_cast<std::size_t>(spec.axis);
+        coordinates[axis] /= spec.group_size;
+        return static_cast<std::size_t>(
+            FlatIndex(coordinates, parameter_shape));
+    }
+    return 0;
+}
+
 inline void RequireFiniteResult(float value)
 {
     if (!std::isfinite(value))
@@ -557,9 +723,7 @@ inline std::vector<float> DequantizeQuantizationFloat32(
     const QuantizationSpec &spec, const IRTensor &codes,
     const std::map<std::int64_t, IRTensor> &parameters)
 {
-    const DataType expected_codes_dtype = spec.storage_dtype == "int8"
-        ? DataType::kInt8
-        : spec.storage_dtype == "int4" ? DataType::kInt4 : DataType::kUInt4;
+    const DataType expected_codes_dtype = StorageDataType(spec);
     if (codes.dtype != expected_codes_dtype ||
         codes.shape != spec.logical_shape)
     {
@@ -567,8 +731,44 @@ inline std::vector<float> DequantizeQuantizationFloat32(
                                 " and shape " + codes.ShapeString() +
                                 " matching the descriptor");
     }
+    const std::int64_t count = codes.Numel();
+
+    if (spec.IsScaledFp8())
+    {
+        if (spec.has_zero_point || spec.has_codebook)
+            throw QuantizationError(
+                "scaled FP8 supports only symmetric scale multiplication");
+        if (codes.data.size() != static_cast<std::size_t>(count))
+            throw QuantizationError("FP8 codes payload size mismatch");
+        const IRTensor &scale_tensor =
+            detail::Parameter(parameters, spec.scale_value_id, "scale");
+        detail::RequireParameterShape(scale_tensor, DataType::kFloat32,
+                                      spec.ParameterShape(), "scale");
+        const std::vector<float> scale = scale_tensor.AsFloat32();
+        detail::RequireFinitePositiveScale(scale, false);
+        const std::vector<std::int64_t> scale_shape = spec.ParameterShape();
+        std::vector<std::int64_t> coordinates;
+        std::vector<float> out(static_cast<std::size_t>(count));
+        for (std::int64_t i = 0; i < count; ++i)
+        {
+            const auto bits = static_cast<std::uint8_t>(
+                codes.data[static_cast<std::size_t>(i)]);
+            const float decoded = DecodeFloat8(bits, DataType::kFloat8E4M3FN);
+            if (!std::isfinite(decoded))
+                throw QuantizationError(
+                    "FP8 codes must decode to finite values");
+            const std::size_t parameter_index = detail::ParameterIndexForFlatIndex(
+                spec, i, scale_shape, coordinates);
+            const float value = decoded * scale[parameter_index];
+            if (!std::isfinite(value))
+                throw QuantizationError(
+                    "FP8 dequantization overflow in float32");
+            out[static_cast<std::size_t>(i)] = value;
+        }
+        return out;
+    }
+
     const std::vector<std::int32_t> raw = detail::DecodeCodes(codes);
-    const std::int64_t count = static_cast<std::int64_t>(raw.size());
     const auto [low, high] = spec.CodeRange();
 
     if (spec.IsNf4())
@@ -600,6 +800,46 @@ inline std::vector<float> DequantizeQuantizationFloat32(
         return out;
     }
 
+    if (spec.IsLut())
+    {
+        if (!spec.has_codebook || spec.has_zero_point)
+            throw QuantizationError(
+                "LUT quantization requires a codebook and no zero point");
+        const IRTensor &scale_tensor = detail::Parameter(
+            parameters, spec.scale_value_id, "block scale");
+        detail::RequireParameterShape(scale_tensor, DataType::kFloat32,
+                                      spec.ParameterShape(), "block scale");
+        const std::vector<float> scale = scale_tensor.AsFloat32();
+        detail::RequireAllFinite(scale, "LUT block scales must be finite");
+        const IRTensor &codebook = detail::Parameter(
+            parameters, spec.codebook_value_id, "codebook");
+        detail::RequireParameterShape(
+            codebook, DataType::kFloat32, {spec.CodebookLength()}, "codebook");
+        const std::vector<float> book = codebook.AsFloat32();
+        detail::RequireAllFinite(
+            book, "LUT codebook must contain only finite values");
+        if (!spec.has_group_size || spec.group_size < 1)
+            throw QuantizationError("group_size must be an integer >= 1");
+        std::vector<float> out(static_cast<std::size_t>(count));
+        for (std::int64_t i = 0; i < count; ++i)
+        {
+            const std::int32_t code = raw[static_cast<std::size_t>(i)];
+            if (code < low || code > high)
+                throw QuantizationError("LUT codes outside storage range");
+            const std::int64_t block = i / spec.group_size;
+            if (block < 0 ||
+                static_cast<std::size_t>(block) >= scale.size())
+                throw QuantizationError("LUT block scale index out of range");
+            const float value = book[static_cast<std::size_t>(code)] *
+                                scale[static_cast<std::size_t>(block)];
+            if (!std::isfinite(value))
+                throw QuantizationError(
+                    "LUT dequantization overflow in float32");
+            out[static_cast<std::size_t>(i)] = value;
+        }
+        return out;
+    }
+
     const IRTensor &scale_tensor =
         detail::Parameter(parameters, spec.scale_value_id, "scale");
     detail::RequireParameterShape(scale_tensor, DataType::kFloat32,
@@ -612,8 +852,9 @@ inline std::vector<float> DequantizeQuantizationFloat32(
     {
         const IRTensor &zero_tensor = detail::Parameter(
             parameters, spec.zero_point_value_id, "zero point");
-        const DataType zero_dtype =
-            spec.storage_dtype == "uint4" ? DataType::kUInt8 : DataType::kInt8;
+        const DataType zero_dtype = spec.ZeroPointDtype() == "uint8"
+            ? DataType::kUInt8
+            : DataType::kInt8;
         detail::RequireParameterShape(zero_tensor, zero_dtype,
                                       spec.ParameterShape(), "zero point");
         zero = zero_tensor.AsFloat32();
@@ -633,21 +874,8 @@ inline std::vector<float> DequantizeQuantizationFloat32(
         const std::int32_t code = raw[static_cast<std::size_t>(i)];
         if (code < low || code > high)
             throw QuantizationError("codes outside storage range");
-        std::size_t parameter_index = 0;
-        if (spec.granularity == "per_axis")
-        {
-            detail::CoordinatesForFlatIndex(i, spec.logical_shape, coordinates);
-            parameter_index = static_cast<std::size_t>(
-                coordinates[static_cast<std::size_t>(spec.axis)]);
-        }
-        else if (spec.granularity == "per_group")
-        {
-            detail::CoordinatesForFlatIndex(i, spec.logical_shape, coordinates);
-            const std::size_t axis = static_cast<std::size_t>(spec.axis);
-            coordinates[axis] /= spec.group_size;
-            parameter_index = static_cast<std::size_t>(
-                detail::FlatIndex(coordinates, scale_shape));
-        }
+        const std::size_t parameter_index = detail::ParameterIndexForFlatIndex(
+            spec, i, scale_shape, coordinates);
         const float value = (static_cast<float>(code) -
                              zero[parameter_index]) * scale[parameter_index];
         detail::RequireFiniteResult(value);

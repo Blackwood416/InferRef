@@ -81,26 +81,52 @@ def _golden_cases() -> list[dict]:
     return json.loads((FIXTURE_ROOT / "goldens.json").read_text(encoding="utf-8"))["cases"]
 
 
+def _assert_input_bits(
+    case_name: str,
+    case_dir: Path,
+    manifest: dict,
+    values: dict,
+    role_name: str,
+    expected_bits: list[str],
+) -> None:
+    input_role = next(
+        item for item in manifest["inputs"] if item["name"] == role_name
+    )
+    codes = codec.read(case_dir / input_role["payload"])
+    spec = QuantizationSpec.from_dict(input_role["quantization"])
+    expected = dequantize(codes, spec, values=values)
+    actual_bits = [
+        int(bits)
+        for bits in np.ascontiguousarray(expected).reshape(-1).view(np.uint32)
+    ]
+    assert actual_bits == [int(bits, 16) for bits in expected_bits], (
+        case_name,
+        role_name,
+    )
+
+
 def test_goldens_match_python_reference() -> None:
     cases = _golden_cases()
-    assert len(cases) >= 12
+    assert len(cases) >= 26
     for case in cases:
         case_dir = FIXTURE_ROOT / case["testcase"]
         manifest = json.loads((case_dir / "testcase.json").read_text(encoding="utf-8"))
-        input_role = next(
-            item for item in manifest["inputs"] if item["name"] == case["input"]
-        )
-        codes = codec.read(case_dir / input_role["payload"])
-        spec = QuantizationSpec.from_dict(input_role["quantization"])
         values = {
             item["value_id"]: codec.read(case_dir / item["payload"])
             for item in manifest["quantization_parameters"]
         }
-        expected = dequantize(codes, spec, values=values)
-        actual_bits = [
-            int(bits) for bits in np.ascontiguousarray(expected).reshape(-1).view(np.uint32)
-        ]
-        assert actual_bits == [int(bits, 16) for bits in case["bits"]], case["name"]
+        _assert_input_bits(
+            case["name"], case_dir, manifest, values, case["input"], case["bits"]
+        )
+        for extra in case.get("extra_inputs", []):
+            _assert_input_bits(
+                case["name"],
+                case_dir,
+                manifest,
+                values,
+                extra["input"],
+                extra["bits"],
+            )
 
         reference = codec.read(case_dir / "reference" / "y.irtensor")
         assert reference.dtype == "float32"

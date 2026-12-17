@@ -1,0 +1,523 @@
+{
+  "format": "inferref-testcase",
+  "format_version": "0.4",
+  "name": "kv-affine-int8-per-head",
+  "origin": {
+    "region": "quantization/reference/v1"
+  },
+  "reproducible": true,
+  "inputs": [
+    {
+      "name": "cache_k_in",
+      "value_id": 100,
+      "payload": "inputs/cache_k_in.irtensor",
+      "role": "parameter",
+      "qualified_name": "cache_k_in",
+      "dtype": "int8",
+      "shape": [
+        1,
+        2,
+        4,
+        4
+      ],
+      "stride": [
+        32,
+        16,
+        4,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 100,
+      "storage_version": 0,
+      "quantization": {
+        "format": "inferref-quantization",
+        "format_version": "1.0",
+        "scheme": "affine-int8/v1",
+        "storage_dtype": "int8",
+        "logical_shape": [
+          1,
+          2,
+          4,
+          4
+        ],
+        "scale_value_id": 10,
+        "zero_point_value_id": 11,
+        "granularity": "per_axis",
+        "axis": 1,
+        "group_size": null,
+        "compute_dtype": "float32",
+        "rounding": "nearest_even",
+        "saturation": "clamp"
+      }
+    },
+    {
+      "name": "cache_v_in",
+      "value_id": 102,
+      "payload": "inputs/cache_v_in.irtensor",
+      "role": "parameter",
+      "qualified_name": "cache_v_in",
+      "dtype": "int8",
+      "shape": [
+        1,
+        2,
+        4,
+        4
+      ],
+      "stride": [
+        32,
+        16,
+        4,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 102,
+      "storage_version": 0,
+      "quantization": {
+        "format": "inferref-quantization",
+        "format_version": "1.0",
+        "scheme": "affine-int8/v1",
+        "storage_dtype": "int8",
+        "logical_shape": [
+          1,
+          2,
+          4,
+          4
+        ],
+        "scale_value_id": 20,
+        "zero_point_value_id": 21,
+        "granularity": "per_axis",
+        "axis": 1,
+        "group_size": null,
+        "compute_dtype": "float32",
+        "rounding": "nearest_even",
+        "saturation": "clamp"
+      }
+    },
+    {
+      "name": "new_k",
+      "value_id": 200,
+      "payload": "inputs/new_k.irtensor",
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        1,
+        4
+      ],
+      "stride": [
+        8,
+        4,
+        4,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 200,
+      "storage_version": 0
+    },
+    {
+      "name": "new_v",
+      "value_id": 201,
+      "payload": "inputs/new_v.irtensor",
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        1,
+        4
+      ],
+      "stride": [
+        8,
+        4,
+        4,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 201,
+      "storage_version": 0
+    },
+    {
+      "name": "position",
+      "value_id": 202,
+      "payload": "inputs/position.irtensor",
+      "dtype": "int32",
+      "shape": [
+        1
+      ],
+      "stride": [
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 202,
+      "storage_version": 0
+    }
+  ],
+  "outputs": [
+    {
+      "name": "y",
+      "value_id": 101,
+      "payload": "reference/y.irtensor",
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        4,
+        4
+      ],
+      "stride": [
+        32,
+        16,
+        4,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 101,
+      "storage_version": 0
+    }
+  ],
+  "nodes": [],
+  "values": [
+    {
+      "id": 100,
+      "dtype": "int8",
+      "shape": [
+        1,
+        2,
+        4,
+        4
+      ],
+      "stride": [
+        32,
+        16,
+        4,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 100,
+      "storage_version": 0,
+      "quantization": {
+        "format": "inferref-quantization",
+        "format_version": "1.0",
+        "scheme": "affine-int8/v1",
+        "storage_dtype": "int8",
+        "logical_shape": [
+          1,
+          2,
+          4,
+          4
+        ],
+        "scale_value_id": 10,
+        "zero_point_value_id": 11,
+        "granularity": "per_axis",
+        "axis": 1,
+        "group_size": null,
+        "compute_dtype": "float32",
+        "rounding": "nearest_even",
+        "saturation": "clamp"
+      },
+      "role": "parameter",
+      "qualified_name": "cache_k_in",
+      "producer": null
+    },
+    {
+      "id": 102,
+      "dtype": "int8",
+      "shape": [
+        1,
+        2,
+        4,
+        4
+      ],
+      "stride": [
+        32,
+        16,
+        4,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 102,
+      "storage_version": 0,
+      "quantization": {
+        "format": "inferref-quantization",
+        "format_version": "1.0",
+        "scheme": "affine-int8/v1",
+        "storage_dtype": "int8",
+        "logical_shape": [
+          1,
+          2,
+          4,
+          4
+        ],
+        "scale_value_id": 20,
+        "zero_point_value_id": 21,
+        "granularity": "per_axis",
+        "axis": 1,
+        "group_size": null,
+        "compute_dtype": "float32",
+        "rounding": "nearest_even",
+        "saturation": "clamp"
+      },
+      "role": "parameter",
+      "qualified_name": "cache_v_in",
+      "producer": null
+    },
+    {
+      "id": 200,
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        1,
+        4
+      ],
+      "stride": [
+        8,
+        4,
+        4,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 200,
+      "storage_version": 0,
+      "role": "input",
+      "qualified_name": "new_k",
+      "producer": null
+    },
+    {
+      "id": 201,
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        1,
+        4
+      ],
+      "stride": [
+        8,
+        4,
+        4,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 201,
+      "storage_version": 0,
+      "role": "input",
+      "qualified_name": "new_v",
+      "producer": null
+    },
+    {
+      "id": 202,
+      "dtype": "int32",
+      "shape": [
+        1
+      ],
+      "stride": [
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 202,
+      "storage_version": 0,
+      "role": "input",
+      "qualified_name": "position",
+      "producer": null
+    },
+    {
+      "id": 101,
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        4,
+        4
+      ],
+      "stride": [
+        32,
+        16,
+        4,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 101,
+      "storage_version": 0,
+      "role": "output",
+      "qualified_name": "y",
+      "producer": null
+    },
+    {
+      "id": 10,
+      "dtype": "float32",
+      "shape": [
+        2
+      ],
+      "stride": [
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 10,
+      "storage_version": 0,
+      "role": "parameter",
+      "qualified_name": "v10",
+      "producer": null
+    },
+    {
+      "id": 11,
+      "dtype": "int8",
+      "shape": [
+        2
+      ],
+      "stride": [
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 11,
+      "storage_version": 0,
+      "role": "parameter",
+      "qualified_name": "v11",
+      "producer": null
+    },
+    {
+      "id": 20,
+      "dtype": "float32",
+      "shape": [
+        2
+      ],
+      "stride": [
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 20,
+      "storage_version": 0,
+      "role": "parameter",
+      "qualified_name": "v20",
+      "producer": null
+    },
+    {
+      "id": 21,
+      "dtype": "int8",
+      "shape": [
+        2
+      ],
+      "stride": [
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 21,
+      "storage_version": 0,
+      "role": "parameter",
+      "qualified_name": "v21",
+      "producer": null
+    }
+  ],
+  "quantization_parameters": [
+    {
+      "value_id": 10,
+      "name": "v10",
+      "payload": "quantization_parameters/v10.irtensor",
+      "dtype": "float32",
+      "shape": [
+        2
+      ],
+      "stride": [
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 10,
+      "storage_version": 0
+    },
+    {
+      "value_id": 11,
+      "name": "v11",
+      "payload": "quantization_parameters/v11.irtensor",
+      "dtype": "int8",
+      "shape": [
+        2
+      ],
+      "stride": [
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 11,
+      "storage_version": 0
+    },
+    {
+      "value_id": 20,
+      "name": "v20",
+      "payload": "quantization_parameters/v20.irtensor",
+      "dtype": "float32",
+      "shape": [
+        2
+      ],
+      "stride": [
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 20,
+      "storage_version": 0
+    },
+    {
+      "value_id": 21,
+      "name": "v21",
+      "payload": "quantization_parameters/v21.irtensor",
+      "dtype": "int8",
+      "shape": [
+        2
+      ],
+      "stride": [
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 21,
+      "storage_version": 0
+    }
+  ],
+  "requirements": {
+    "dtypes": [
+      "float32",
+      "int32",
+      "int8"
+    ],
+    "max_rank": 4,
+    "features": [
+      "quantization/affine-int8/v1/per_axis"
+    ]
+  }
+}

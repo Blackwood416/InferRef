@@ -143,6 +143,55 @@ inferref::IRTensor MakePacked4(inferref::DataType dtype,
     return tensor;
 }
 
+// Pack signed/unsigned 2-bit codes LSB-first, four codes per byte, like the
+// .irtensor v2 wire format (non-zero tails leave the high bits zero).
+inferref::IRTensor MakePacked2(inferref::DataType dtype,
+                               const std::vector<std::int64_t> &shape,
+                               const std::vector<int> &codes)
+{
+    inferref::IRTensor tensor;
+    tensor.dtype = dtype;
+    tensor.shape = shape;
+    tensor.stride.assign(shape.size(), 1);
+    std::int64_t running = 1;
+    for (std::size_t i = shape.size(); i-- > 0;)
+    {
+        tensor.stride[i] = running;
+        running *= shape[i] == 0 ? 1 : shape[i];
+    }
+    tensor.data.assign((codes.size() + 3) / 4, std::byte{0});
+    for (std::size_t i = 0; i < codes.size(); ++i)
+    {
+        const int code = codes[i] & 0x03;
+        const auto current = static_cast<std::uint8_t>(tensor.data[i / 4]);
+        tensor.data[i / 4] = static_cast<std::byte>(
+            static_cast<std::uint8_t>(current | (code << (2 * (i % 4)))));
+    }
+    return tensor;
+}
+
+inferref::IRTensor MakeFloat8E4M3(const std::vector<std::int64_t> &shape,
+                                  const std::vector<int> &bits)
+{
+    inferref::IRTensor tensor;
+    tensor.dtype = inferref::DataType::kFloat8E4M3FN;
+    tensor.shape = shape;
+    tensor.stride.assign(shape.size(), 1);
+    std::int64_t running = 1;
+    for (std::size_t i = shape.size(); i-- > 0;)
+    {
+        tensor.stride[i] = running;
+        running *= shape[i] == 0 ? 1 : shape[i];
+    }
+    tensor.data.resize(bits.size());
+    for (std::size_t i = 0; i < bits.size(); ++i)
+    {
+        tensor.data[i] = static_cast<std::byte>(
+            static_cast<std::uint8_t>(bits[i] & 0xFF));
+    }
+    return tensor;
+}
+
 inferref::IRTensor MakeNf4Codebook()
 {
     const float table[16] = {
@@ -204,12 +253,23 @@ struct DescriptorFields
     std::string group_size = "null";
     std::int64_t codebook_value_id = 12;
     std::string codebook = "bitsandbytes-nf4/v1";
+    std::string compute_dtype = "float32";
+    std::string rounding;
+    std::string saturation;
     std::string extra_fields;
 };
 
 std::string Descriptor(const DescriptorFields &fields)
 {
-    const bool nf4 = fields.scheme == "nf4/v1";
+    const bool codebook_scheme =
+        fields.scheme == "nf4/v1" || fields.scheme == "lut-q2/v1" ||
+        fields.scheme == "lut-q4/v1";
+    const std::string rounding = fields.rounding.empty()
+        ? (codebook_scheme ? "none" : "nearest_even")
+        : fields.rounding;
+    const std::string saturation = fields.saturation.empty()
+        ? (codebook_scheme ? "none" : "clamp")
+        : fields.saturation;
     std::string text =
         "{\"format\": \"inferref-quantization\", \"format_version\": \"" +
         fields.format_version + "\", \"scheme\": \"" + fields.scheme +
@@ -219,10 +279,10 @@ std::string Descriptor(const DescriptorFields &fields)
         ", \"zero_point_value_id\": " + fields.zero_point_value_id +
         ", \"granularity\": \"" + fields.granularity + "\", \"axis\": " +
         fields.axis + ", \"group_size\": " + fields.group_size +
-        ", \"compute_dtype\": \"float32\", \"rounding\": \"" +
-        (nf4 ? "none" : "nearest_even") + "\", \"saturation\": \"" +
-        (nf4 ? "none" : "clamp") + "\"";
-    if (nf4)
+        ", \"compute_dtype\": \"" + fields.compute_dtype +
+        "\", \"rounding\": \"" + rounding + "\", \"saturation\": \"" +
+        saturation + "\"";
+    if (codebook_scheme)
     {
         text += ", \"codebook_value_id\": " +
                 std::to_string(fields.codebook_value_id) + ", \"codebook\": \"" +
@@ -527,6 +587,565 @@ void TestAffineUInt4PerGroup(const std::string &base)
                     {0x00000000u, 0x40200000u, 0x40000000u, 0xbf200000u,
                      0x00000000u, 0x40100000u}),
           "float32 bits for per_group uint4");
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1: 2-bit wire format, LUT-Q2/Q4, and scaled FP8.
+// ---------------------------------------------------------------------------
+
+void TestTwoBitPackedWire(const std::string &base)
+{
+    std::printf("2-bit wire codes, LSB-first decoding, and tail masks\n");
+    using inferref::DataType;
+    Check(inferref::DataTypeName(DataType::kInt2) == std::string("int2"),
+          "DataTypeName(int2)");
+    Check(inferref::DataTypeName(DataType::kUInt2) == std::string("uint2"),
+          "DataTypeName(uint2)");
+    for (const DataType dtype : {DataType::kInt2, DataType::kUInt2,
+                                 DataType::kInt4, DataType::kUInt4})
+    {
+        Check(inferref::IsPacked(dtype),
+              std::string("IsPacked(") + inferref::DataTypeName(dtype) + ")");
+        Check(inferref::DataTypeSize(dtype) == 0,
+              std::string("DataTypeSize(") + inferref::DataTypeName(dtype) + ") is 0");
+    }
+    Check(inferref::DataTypeBits(DataType::kInt2) == 2 &&
+              inferref::DataTypeBits(DataType::kUInt2) == 2,
+          "DataTypeBits(int2/uint2) is 2");
+    Check(inferref::DataTypeBits(DataType::kInt4) == 4 &&
+              inferref::DataTypeBits(DataType::kUInt4) == 4,
+          "DataTypeBits(int4/uint4) is 4");
+    for (std::uint64_t numel = 0; numel < 10; ++numel)
+    {
+        Check(inferref::PayloadSize(DataType::kInt2, numel) == (numel + 3) / 4 &&
+                  inferref::PayloadSize(DataType::kUInt2, numel) == (numel + 3) / 4,
+              "PayloadSize 2-bit ceil(numel/4) for " + std::to_string(numel));
+    }
+
+    for (const DataType dtype : {DataType::kInt2, DataType::kUInt2})
+    {
+        const bool signed_two = dtype == DataType::kInt2;
+        const std::vector<int> pattern = signed_two
+            ? std::vector<int>({-2, -1, 0, 1})
+            : std::vector<int>({0, 1, 2, 3});
+        for (int tail = 0; tail < 4; ++tail)
+        {
+            const int count = 4 + tail;
+            std::vector<int> codes;
+            for (int i = 0; i < count; ++i)
+                codes.push_back(pattern[static_cast<std::size_t>(i % 4)]);
+            const std::string label =
+                std::string(inferref::DataTypeName(dtype)) + "-tail" +
+                std::to_string(tail);
+            const inferref::IRTensor tensor =
+                MakePacked2(dtype, {count}, codes);
+            const std::string path = base + "/two-bit/" + label + ".irtensor";
+            WriteTensor(path, tensor);
+            const inferref::IRTensor loaded = inferref::ReadIRTensor(path);
+            Check(loaded.dtype == dtype && loaded.shape == std::vector<std::int64_t>({count}) &&
+                      loaded.data == tensor.data,
+                  label + ": wire round-trip preserves dtype/shape/payload");
+            const std::vector<float> actual = loaded.AsFloat32();
+            bool values_match = actual.size() == static_cast<std::size_t>(count);
+            for (int i = 0; values_match && i < count; ++i)
+                values_match = actual[static_cast<std::size_t>(i)] ==
+                               static_cast<float>(pattern[static_cast<std::size_t>(i % 4)]);
+            Check(values_match, label + ": LSB-first decoding");
+
+            const auto tail_mask = inferref::PackedTailMask(
+                dtype, static_cast<std::uint64_t>(count));
+            if (tail == 0)
+            {
+                Check(tail_mask == 0, label + ": full byte has zero tail mask");
+                continue;
+            }
+            Check(tail_mask != 0, label + ": partial byte has a nonzero tail mask");
+            inferref::IRTensor bad = tensor;
+            bad.data.back() = static_cast<std::byte>(
+                static_cast<std::uint8_t>(bad.data.back()) | tail_mask);
+            bool write_rejected = false;
+            try
+            {
+                inferref::WriteIRTensor(base + "/two-bit/bad-" + label + ".irtensor", bad);
+            }
+            catch (const inferref::IRTensorError &error)
+            {
+                write_rejected =
+                    std::string(error.what()).find("tail bits") != std::string::npos;
+            }
+            Check(write_rejected, label + ": WriteIRTensor rejects non-zero tail bits");
+
+            const std::string bytes = ReadFile(path);
+            std::vector<std::byte> blob(bytes.size());
+            std::memcpy(blob.data(), bytes.data(), bytes.size());
+            blob.back() = static_cast<std::byte>(
+                static_cast<std::uint8_t>(blob.back()) | tail_mask);
+            bool decode_rejected = false;
+            try
+            {
+                (void)inferref::DecodeIRTensor(blob.data(), blob.size());
+            }
+            catch (const inferref::IRTensorError &error)
+            {
+                decode_rejected =
+                    std::string(error.what()).find("tail bits") != std::string::npos;
+            }
+            Check(decode_rejected, label + ": DecodeIRTensor rejects non-zero tail bits");
+        }
+    }
+
+    inferref::IRTensor int4 = MakePacked4(DataType::kInt4, {1}, {0});
+    int4.data[0] = std::byte{0x10};
+    bool int4_rejected = false;
+    try
+    {
+        inferref::WriteIRTensor(base + "/two-bit/bad-int4-tail.irtensor", int4);
+    }
+    catch (const inferref::IRTensorError &error)
+    {
+        int4_rejected = std::string(error.what()) ==
+                        "unused high nibble must be zero";
+    }
+    Check(int4_rejected, "int4 odd tail still uses the high-nibble message");
+}
+
+void TestLutQ2PerBlock(const std::string &base)
+{
+    std::printf("lut-q2/v1 per_block with flattened cross-row blocks\n");
+    const std::string dir = BeginCase(base, "positive-lut-q2-per-block");
+    WriteTensor(dir + "/inputs/weight.irtensor",
+                MakePacked2(inferref::DataType::kUInt2, {2, 3},
+                            {0, 1, 2, 3, 2, 1}));
+    WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                MakeFloat32({2}, {0.25f, 2.0f}));
+    WriteTensor(dir + "/quantization_parameters/v12.irtensor",
+                MakeFloat32({4}, {0.5f, -1.25f, 2.0f, 3.5f}));
+
+    DescriptorFields fields;
+    fields.scheme = "lut-q2/v1";
+    fields.storage_dtype = "uint2";
+    fields.logical_shape = {2, 3};
+    fields.zero_point_value_id = "null";
+    fields.granularity = "per_block";
+    fields.axis = "null";
+    fields.group_size = "4";
+    fields.codebook_value_id = 12;
+    fields.codebook = "custom-q2/v1";
+    const std::string descriptor = Descriptor(fields);
+    WriteManifest(dir, Manifest(
+        InputRole("weight", 100, "inputs/weight.irtensor", "uint2", {2, 3},
+                  descriptor),
+        ValueRecord(100, "uint2", {2, 3}, descriptor) + ", " +
+            ValueRecord(10, "float32", {2}) + ", " +
+            ValueRecord(12, "float32", {4}),
+        ParameterEntry(10, "quantization_parameters/v10.irtensor", "float32", {2}) +
+            ", " + ParameterEntry(12, "quantization_parameters/v12.irtensor",
+                                  "float32", {4})));
+
+    const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+    const inferref::QuantizationSpec &spec =
+        testcase.InputQuantization("weight");
+    Check(spec.IsLut() && spec.IsCodebookScheme(), "descriptor is a LUT codebook scheme");
+    Check(spec.CodebookLength() == 4, "LUT-Q2 codebook length is 4");
+    Check(spec.ParameterShape() == std::vector<std::int64_t>({2}),
+          "flattened per_block scale shape is [2]");
+    Check(spec.CodeRange() == std::pair<std::int64_t, std::int64_t>({0, 3}),
+          "uint2 code range is [0, 3]");
+    Check(spec.ZeroPointDtype() == "uint8", "uint2 zero-point dtype is uint8");
+    Check(spec.Dependencies() == std::vector<std::int64_t>({10, 12}),
+          "LUT dependencies are scale and codebook");
+    Check(testcase.QuantizationParameterIds() ==
+              std::vector<std::int64_t>({10, 12}),
+          "parameter IDs are [10, 12]");
+    Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"),
+                    {0x3e000000u, 0xbea00000u, 0x3f000000u, 0x3f600000u,
+                     0x40800000u, 0xc0200000u}),
+          "float32 bits for LUT-Q2 cross-row blocks");
+}
+
+void TestLutQ4PerGroup(const std::string &base)
+{
+    std::printf("lut-q4/v1 per_group with a 16-entry codebook and odd tail\n");
+    const std::string dir = BeginCase(base, "positive-lut-q4-per-group");
+    WriteTensor(dir + "/inputs/weight.irtensor",
+                MakePacked4(inferref::DataType::kUInt4, {3, 3},
+                            {0, 1, 2, 3, 4, 5, 6, 7, 8}));
+    WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                MakeFloat32({3}, {0.5f, 2.0f, 1.0f}));
+    std::vector<float> codebook;
+    for (int i = 0; i < 16; ++i)
+        codebook.push_back((static_cast<float>(i) - 8.0f) * 0.25f);
+    WriteTensor(dir + "/quantization_parameters/v12.irtensor",
+                MakeFloat32({16}, codebook));
+
+    DescriptorFields fields;
+    fields.scheme = "lut-q4/v1";
+    fields.storage_dtype = "uint4";
+    fields.logical_shape = {3, 3};
+    fields.zero_point_value_id = "null";
+    fields.granularity = "per_group";
+    fields.axis = "null";
+    fields.group_size = "4";
+    fields.codebook_value_id = 12;
+    fields.codebook = "custom-q4/v1";
+    const std::string descriptor = Descriptor(fields);
+    WriteManifest(dir, Manifest(
+        InputRole("weight", 100, "inputs/weight.irtensor", "uint4", {3, 3},
+                  descriptor),
+        ValueRecord(100, "uint4", {3, 3}, descriptor) + ", " +
+            ValueRecord(10, "float32", {3}) + ", " +
+            ValueRecord(12, "float32", {16}),
+        ParameterEntry(10, "quantization_parameters/v10.irtensor", "float32", {3}) +
+            ", " + ParameterEntry(12, "quantization_parameters/v12.irtensor",
+                                  "float32", {16})));
+
+    const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+    const inferref::QuantizationSpec &spec =
+        testcase.InputQuantization("weight");
+    Check(spec.IsLut() && spec.CodebookLength() == 16,
+          "LUT-Q4 codebook length is 16");
+    Check(spec.ParameterShape() == std::vector<std::int64_t>({3}),
+          "flattened per_group scale shape is [3]");
+    Check(spec.CodeRange() == std::pair<std::int64_t, std::int64_t>({0, 15}),
+          "uint4 code range is [0, 15]");
+    Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"),
+                    {0xbf800000u, 0xbf600000u, 0xbf400000u, 0xbf200000u,
+                     0xc0000000u, 0xbfc00000u, 0xbf800000u, 0xbf000000u,
+                     0x00000000u}),
+          "float32 bits for LUT-Q4 flattened blocks");
+}
+
+void TestScaledFp8(const std::string &base)
+{
+    std::printf("scaled-fp8-e4m3fn/v1 per_tensor and per_axis\n");
+    {
+        const std::string dir = BeginCase(base, "positive-fp8-per-tensor");
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeFloat8E4M3({2, 3}, {0x38, 0xB8, 0x30, 0x40, 0x00, 0x80}));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat32({}, {0.5f}));
+
+        DescriptorFields fields;
+        fields.scheme = "scaled-fp8-e4m3fn/v1";
+        fields.storage_dtype = "float8_e4m3fn";
+        fields.logical_shape = {2, 3};
+        fields.zero_point_value_id = "null";
+        fields.granularity = "per_tensor";
+        fields.axis = "null";
+        fields.group_size = "null";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "float8_e4m3fn",
+                      {2, 3}, descriptor),
+            ValueRecord(100, "float8_e4m3fn", {2, 3}, descriptor) + ", " +
+                ValueRecord(10, "float32", {}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor", "float32", {})));
+
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        const inferref::QuantizationSpec &spec =
+            testcase.InputQuantization("weight");
+        Check(spec.IsScaledFp8() && !spec.has_zero_point && !spec.has_codebook,
+              "FP8 descriptor has no zero point or codebook");
+        Check(spec.ParameterShape().empty(), "per_tensor scale shape is []");
+        Check(spec.Dependencies() == std::vector<std::int64_t>({10}),
+              "FP8 dependencies are the scale only");
+        Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"),
+                        {0x3f000000u, 0xbf000000u, 0x3e800000u, 0x3f800000u,
+                         0x00000000u, 0x80000000u}),
+              "float32 bits for FP8 per_tensor including signed zero");
+    }
+    {
+        const std::string dir = BeginCase(base, "positive-fp8-per-axis");
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeFloat8E4M3({1, 2, 2, 4},
+                                   {0x38, 0x30, 0x40, 0xB8, 0x38, 0x30, 0x40, 0xB8,
+                                    0x38, 0x30, 0x40, 0xB8, 0x38, 0x30, 0x40, 0xB8}));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat32({2}, {0.5f, 2.0f}));
+
+        DescriptorFields fields;
+        fields.scheme = "scaled-fp8-e4m3fn/v1";
+        fields.storage_dtype = "float8_e4m3fn";
+        fields.logical_shape = {1, 2, 2, 4};
+        fields.zero_point_value_id = "null";
+        fields.granularity = "per_axis";
+        fields.axis = "1";
+        fields.group_size = "null";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "float8_e4m3fn",
+                      {1, 2, 2, 4}, descriptor),
+            ValueRecord(100, "float8_e4m3fn", {1, 2, 2, 4}, descriptor) + ", " +
+                ValueRecord(10, "float32", {2}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor", "float32", {2})));
+
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        Check(testcase.InputQuantization("weight").ParameterShape() ==
+                  std::vector<std::int64_t>({2}),
+              "per_axis scale shape is [2]");
+        Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"),
+                        {0x3f000000u, 0x3e800000u, 0x3f800000u, 0xbf000000u,
+                         0x3f000000u, 0x3e800000u, 0x3f800000u, 0xbf000000u,
+                         0x40000000u, 0x3f800000u, 0x40800000u, 0xc0000000u,
+                         0x40000000u, 0x3f800000u, 0x40800000u, 0xc0000000u}),
+              "float32 bits for FP8 per_axis broadcast");
+    }
+}
+
+void TestWave1FailClosedRules(const std::string &base)
+{
+    std::printf("LUT and scaled FP8 fail-closed validation\n");
+
+    auto reject_descriptor = [&](const std::string &name,
+                                 const DescriptorFields &fields,
+                                 const std::string &expected) {
+        const std::string dir = BeginCase(base, name);
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor",
+                      fields.storage_dtype, fields.logical_shape, descriptor),
+            ValueRecord(100, fields.storage_dtype, fields.logical_shape,
+                        descriptor),
+            ""));
+        ExpectLoadRejected(dir, name + " is rejected", expected);
+    };
+
+    DescriptorFields lut;
+    lut.scheme = "lut-q2/v1";
+    lut.storage_dtype = "uint2";
+    lut.logical_shape = {2, 3};
+    lut.zero_point_value_id = "null";
+    lut.granularity = "per_block";
+    lut.axis = "null";
+    lut.group_size = "4";
+    lut.codebook_value_id = 12;
+    lut.codebook = "custom-q2/v1";
+
+    {
+        DescriptorFields fields = lut;
+        fields.codebook = "   ";
+        reject_descriptor("lut-blank-codebook", fields,
+                          "non-empty codebook identity");
+    }
+    {
+        DescriptorFields fields = lut;
+        fields.zero_point_value_id = "11";
+        reject_descriptor("lut-zero-point", fields, "null zero point");
+    }
+    {
+        DescriptorFields fields = lut;
+        fields.storage_dtype = "uint4";
+        reject_descriptor("lut-wrong-storage", fields, "unsupported storage_dtype");
+    }
+    {
+        DescriptorFields fields = lut;
+        fields.rounding = "nearest_even";
+        reject_descriptor("lut-wrong-rounding", fields,
+                          "unsupported compute_dtype, rounding, or saturation policy");
+    }
+    {
+        DescriptorFields fields = lut;
+        fields.granularity = "per_tensor";
+        fields.group_size = "null";
+        reject_descriptor("lut-wrong-granularity", fields, "unsupported granularity");
+    }
+    {
+        DescriptorFields fields = lut;
+        fields.axis = "0";
+        reject_descriptor("lut-axis", fields, "axis=null");
+    }
+    {
+        DescriptorFields fields = lut;
+        fields.group_size = "null";
+        reject_descriptor("lut-missing-group-size", fields,
+                          "group_size must be an integer >= 1");
+    }
+    {
+        DescriptorFields fields = lut;
+        fields.codebook_value_id = 10;
+        reject_descriptor("lut-codebook-id-collision", fields,
+                          "distinct scale and codebook IDs");
+    }
+    {
+        DescriptorFields fields = lut;
+        fields.extra_fields = "\"block_shape\": [1, 128]";
+        reject_descriptor("lut-unknown-field", fields,
+                          "has unknown field 'block_shape'");
+    }
+
+    auto write_lut_q2 = [&](const std::string &name,
+                            const std::vector<float> &scale,
+                            const std::vector<float> &codebook,
+                            const std::vector<int> &codes) {
+        const std::string dir = BeginCase(base, name);
+        const std::vector<std::int64_t> shape = {
+            static_cast<std::int64_t>(codes.size())};
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakePacked2(inferref::DataType::kUInt2, shape, codes));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat32({static_cast<std::int64_t>(scale.size())}, scale));
+        WriteTensor(dir + "/quantization_parameters/v12.irtensor",
+                    MakeFloat32({static_cast<std::int64_t>(codebook.size())}, codebook));
+        DescriptorFields fields = lut;
+        fields.logical_shape = shape;
+        fields.group_size = std::to_string(shape[0]);
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "uint2", shape,
+                      descriptor),
+            ValueRecord(100, "uint2", shape, descriptor) + ", " +
+                ValueRecord(10, "float32", {static_cast<std::int64_t>(scale.size())}) + ", " +
+                ValueRecord(12, "float32", {static_cast<std::int64_t>(codebook.size())}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor", "float32",
+                           {static_cast<std::int64_t>(scale.size())}) +
+                ", " + ParameterEntry(12, "quantization_parameters/v12.irtensor",
+                                      "float32",
+                                      {static_cast<std::int64_t>(codebook.size())})));
+        return dir;
+    };
+
+    {
+        const std::string dir = write_lut_q2(
+            "lut-wrong-codebook-length", {1.0f}, {0.5f, -1.25f, 2.0f},
+            {0, 1, 2, 3});
+        ExpectLoadRejected(dir, "LUT-Q2 rejects a length-3 codebook", "shape [4]");
+    }
+    {
+        const std::string dir = write_lut_q2(
+            "lut-nonfinite-scale", {std::numeric_limits<float>::quiet_NaN()},
+            {0.5f, -1.25f, 2.0f, 3.5f}, {0, 1, 2, 3});
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "LUT non-finite scale is rejected",
+                                 "LUT block scales must be finite");
+    }
+    {
+        const std::string dir = write_lut_q2(
+            "lut-nonfinite-codebook", {1.0f},
+            {0.5f, std::numeric_limits<float>::infinity(), 2.0f, 3.5f},
+            {0, 1, 2, 3});
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "LUT non-finite codebook is rejected",
+                                 "LUT codebook must contain only finite values");
+    }
+    {
+        const std::string dir = write_lut_q2(
+            "lut-overflow", {std::numeric_limits<float>::max()},
+            {2.0f, 0.0f, 0.0f, 0.0f}, {0, 0, 0, 0});
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "LUT float32 overflow is rejected", "overflow");
+    }
+
+    DescriptorFields fp8;
+    fp8.scheme = "scaled-fp8-e4m3fn/v1";
+    fp8.storage_dtype = "float8_e4m3fn";
+    fp8.logical_shape = {1, 2, 4, 8};
+    fp8.zero_point_value_id = "null";
+    fp8.granularity = "per_tensor";
+    fp8.axis = "null";
+    fp8.group_size = "null";
+
+    {
+        DescriptorFields fields = fp8;
+        fields.zero_point_value_id = "11";
+        reject_descriptor("fp8-zero-point", fields, "null zero point");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.extra_fields = "\"codebook_value_id\": 12, \"codebook\": \"custom\"";
+        reject_descriptor("fp8-codebook-fields", fields,
+                          "has unknown field 'codebook");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.granularity = "per_axis";
+        fields.axis = "0";
+        reject_descriptor("fp8-per-axis-zero", fields,
+                          "scaled FP8 per_axis requires axis 1 or 2");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.granularity = "per_group";
+        fields.axis = "2";
+        fields.group_size = "2";
+        reject_descriptor("fp8-per-group-wrong-axis", fields,
+                          "scaled FP8 per_group requires axis 3");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.granularity = "per_block";
+        fields.axis = "3";
+        fields.group_size = "4";
+        reject_descriptor("fp8-per-block", fields, "unsupported granularity");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.granularity = "per_group";
+        fields.axis = "3";
+        fields.group_size = "null";
+        reject_descriptor("fp8-missing-group-size", fields,
+                          "group_size must be an integer >= 1");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.storage_dtype = "int8";
+        reject_descriptor("fp8-wrong-storage", fields, "unsupported storage_dtype");
+    }
+    {
+        DescriptorFields fields = fp8;
+        fields.scheme = "scaled-fp8-e5m2/v1";
+        fields.storage_dtype = "float8_e5m2";
+        reject_descriptor("fp8-e5m2", fields, "unsupported quantization scheme");
+    }
+
+    auto write_fp8 = [&](const std::string &name, const std::vector<int> &bits,
+                         const std::vector<float> &scale) {
+        const std::string dir = BeginCase(base, name);
+        const std::vector<std::int64_t> shape = {
+            static_cast<std::int64_t>(bits.size())};
+        WriteTensor(dir + "/inputs/weight.irtensor", MakeFloat8E4M3(shape, bits));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat32({}, scale));
+        DescriptorFields fields = fp8;
+        fields.logical_shape = shape;
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "float8_e4m3fn",
+                      shape, descriptor),
+            ValueRecord(100, "float8_e4m3fn", shape, descriptor) + ", " +
+                ValueRecord(10, "float32", {}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor", "float32", {})));
+        return dir;
+    };
+
+    {
+        const std::string dir = write_fp8("fp8-nonfinite-code", {0x38, 0x7F},
+                                          {0.5f});
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "FP8 NaN code is rejected", "finite");
+    }
+    {
+        const std::string dir = write_fp8("fp8-zero-scale", {0x38}, {0.0f});
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "FP8 zero scale is rejected", "strictly positive");
+    }
+    {
+        const std::string dir = write_fp8("fp8-negative-scale", {0x38}, {-1.0f});
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "FP8 negative scale is rejected", "strictly positive");
+    }
+    {
+        const std::string dir = write_fp8("fp8-overflow", {0x7E},
+                                          {std::numeric_limits<float>::max()});
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "FP8 float32 overflow is rejected", "overflow");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1127,7 +1746,7 @@ void TestGoldenDirectory(const std::string &directory)
               root.At("format").string == "inferref-cpp-quantization-goldens",
           "goldens.json format");
     const auto &cases = root.At("cases").array;
-    Check(cases.size() >= 12, "goldens.json has at least 12 cases");
+    Check(cases.size() >= 26, "goldens.json has at least 26 cases");
     for (const inferref::json::Value &entry : cases)
     {
         const std::string name = entry.At("name").string;
@@ -1154,6 +1773,25 @@ void TestGoldenDirectory(const std::string &directory)
             testcase.DequantizeInputToFloat32(input);
         Check(BitsEqual(actual, expected), name + ": C++ float32 bits match Python");
 
+        if (entry.Has("extra_inputs"))
+        {
+            for (const inferref::json::Value &extra : entry.At("extra_inputs").array)
+            {
+                const std::string extra_input = extra.At("input").string;
+                Check(testcase.HasInputQuantization(extra_input),
+                      name + ": quantized extra input " + extra_input);
+                std::vector<std::uint32_t> extra_expected;
+                extra_expected.reserve(extra.At("bits").array.size());
+                for (const inferref::json::Value &bits : extra.At("bits").array)
+                    extra_expected.push_back(ParseHexBits(bits.string));
+                Check(BitsEqual(
+                          testcase.DequantizeInputToFloat32(extra_input),
+                          extra_expected),
+                      name + ": C++ float32 bits match Python for " +
+                          extra_input);
+            }
+        }
+
         const inferref::IRTensor reference =
             inferref::ReadIRTensor(case_dir + "/reference/y.irtensor");
         Check(BitsEqual(reference.AsFloat32(), expected),
@@ -1176,6 +1814,11 @@ int main(int argc, char **argv)
         TestNf4PerBlock(base);
         TestAffineInt4PerAxis(base);
         TestAffineUInt4PerGroup(base);
+        TestTwoBitPackedWire(base);
+        TestLutQ2PerBlock(base);
+        TestLutQ4PerGroup(base);
+        TestScaledFp8(base);
+        TestWave1FailClosedRules(base);
         TestFailClosedRules(base);
         if (argc > 1)
             TestGoldenDirectory(argv[1]);

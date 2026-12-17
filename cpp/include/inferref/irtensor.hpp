@@ -72,6 +72,8 @@ enum class DataType : std::uint16_t
     kFloat8E5M2 = 17,
     kInt4 = 18,
     kUInt4 = 19,
+    kInt2 = 20,
+    kUInt2 = 21,
 };
 
 inline const char *DataTypeName(DataType dtype)
@@ -97,6 +99,8 @@ inline const char *DataTypeName(DataType dtype)
     case DataType::kFloat8E5M2: return "float8_e5m2";
     case DataType::kInt4: return "int4";
     case DataType::kUInt4: return "uint4";
+    case DataType::kInt2: return "int2";
+    case DataType::kUInt2: return "uint2";
     default: return "invalid";
     }
 }
@@ -134,23 +138,50 @@ inline constexpr std::uint16_t kPackedTensorFormatVersion = 2;
 
 inline bool IsPacked(DataType dtype)
 {
-    return dtype == DataType::kInt4 || dtype == DataType::kUInt4;
+    return dtype == DataType::kInt4 || dtype == DataType::kUInt4 ||
+           dtype == DataType::kInt2 || dtype == DataType::kUInt2;
 }
 
 // DataTypeSize deliberately returns zero for sub-byte types: no fractional
 // byte size or misleading one-byte physical size is exposed.
 inline std::size_t DataTypeBits(DataType dtype)
 {
-    return IsPacked(dtype) ? 4 : 8 * DataTypeSize(dtype);
+    if (dtype == DataType::kInt2 || dtype == DataType::kUInt2) return 2;
+    if (dtype == DataType::kInt4 || dtype == DataType::kUInt4) return 4;
+    return 8 * DataTypeSize(dtype);
 }
 
 inline std::uint64_t PayloadSize(DataType dtype, std::uint64_t numel)
 {
-    if (IsPacked(dtype)) return numel / 2 + numel % 2;
+    if (IsPacked(dtype))
+    {
+        const std::size_t bits = DataTypeBits(dtype);
+        if (numel > (std::numeric_limits<std::uint64_t>::max() - 7) / bits)
+            throw std::runtime_error("unknown dtype or payload size overflow");
+        return (numel * bits + 7) / 8;
+    }
     const auto size = DataTypeSize(dtype);
     if (!size || numel > std::numeric_limits<std::uint64_t>::max() / size)
         throw std::runtime_error("unknown dtype or payload size overflow");
     return numel * size;
+}
+
+// Mask of unused high bits in the final packed byte (0 for a full byte).
+// Mirrors packed_tail_mask in inferref/ir/dtypes.py.
+inline std::uint8_t PackedTailMask(DataType dtype, std::uint64_t numel)
+{
+    if (!IsPacked(dtype)) return 0;
+    const std::uint64_t bits = DataTypeBits(dtype);
+    const std::uint64_t per_byte = 8 / bits;
+    const std::uint64_t remainder = numel % per_byte;
+    if (remainder == 0) return 0;
+    return static_cast<std::uint8_t>((0xFFu << (bits * remainder)) & 0xFFu);
+}
+
+inline const char *PackedTailError(DataType dtype)
+{
+    return DataTypeBits(dtype) == 4 ? "unused high nibble must be zero"
+                                    : "unused high tail bits must be zero";
 }
 
 // IEEE-754 round-to-nearest-even encoders shared by native engines and tests.
@@ -291,14 +322,26 @@ public:
         {
         case DataType::kInt4:
         case DataType::kUInt4:
+        case DataType::kInt2:
+        case DataType::kUInt2:
         {
             if (data.size() != PayloadSize(dtype, static_cast<std::uint64_t>(count)))
                 throw IRTensorError("packed payload size mismatch");
+            const bool two_bit =
+                dtype == DataType::kInt2 || dtype == DataType::kUInt2;
+            const int bits = two_bit ? 2 : 4;
+            const int per_byte = 8 / bits;
+            const int mask = (1 << bits) - 1;
             for (std::int64_t i = 0; i < count; ++i)
             {
-                const auto byte = static_cast<std::uint8_t>(data[static_cast<std::size_t>(i / 2)]);
-                int code = (byte >> (4 * (i % 2))) & 15;
-                if (dtype == DataType::kInt4 && code >= 8) code -= 16;
+                const auto byte = static_cast<std::uint8_t>(
+                    data[static_cast<std::size_t>(i / per_byte)]);
+                int code = (byte >> (bits * (i % per_byte))) & mask;
+                if ((dtype == DataType::kInt4 && code >= 8) ||
+                    (dtype == DataType::kInt2 && code >= 2))
+                {
+                    code -= 1 << bits;
+                }
                 out[static_cast<std::size_t>(i)] = static_cast<float>(code);
             }
             break;
@@ -561,9 +604,10 @@ inline IRTensor DecodeIRTensor(const std::byte *buffer, std::size_t size)
         shape_numel *= static_cast<std::uint64_t>(dim);
     }
     if (shape_numel != numel) throw IRTensorError("shape product differs from logical numel");
-    if (IsPacked(tensor.dtype) && numel % 2 &&
-        (static_cast<std::uint8_t>(buffer[header_size + payload_nbytes - 1]) & 0xf0))
-        throw IRTensorError("unused high nibble must be zero");
+    if (const auto tail_mask = PackedTailMask(tensor.dtype, numel);
+        tail_mask != 0 &&
+        (static_cast<std::uint8_t>(buffer[header_size + payload_nbytes - 1]) & tail_mask))
+        throw IRTensorError(PackedTailError(tensor.dtype));
 
     tensor.data.resize(static_cast<std::size_t>(payload_nbytes));
     if (payload_nbytes != 0)
@@ -629,9 +673,10 @@ inline void WriteIRTensor(const std::string &path, const IRTensor &tensor)
     }
     if (tensor.data.size() != PayloadSize(tensor.dtype, numel))
         throw IRTensorError("payload size differs from shape and dtype");
-    if (IsPacked(tensor.dtype) && numel % 2 &&
-        (static_cast<std::uint8_t>(tensor.data.back()) & 0xf0))
-        throw IRTensorError("unused high nibble must be zero");
+    if (const auto tail_mask = PackedTailMask(tensor.dtype, numel);
+        tail_mask != 0 &&
+        (static_cast<std::uint8_t>(tensor.data.back()) & tail_mask))
+        throw IRTensorError(PackedTailError(tensor.dtype));
     write_le(18, numel, 8);
     write_le(26, tensor.data.size(), 8);
 

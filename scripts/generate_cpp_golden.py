@@ -47,6 +47,34 @@ _AFFINE_STORAGE = {
     "affine-uint4/v1": "uint4",
 }
 
+_SCHEME_STORAGE = {
+    **_AFFINE_STORAGE,
+    "nf4/v1": "uint4",
+    "lut-q2/v1": "uint2",
+    "lut-q4/v1": "uint4",
+    "scaled-fp8-e4m3fn/v1": "float8_e4m3fn",
+}
+
+_FP8_FINITE_CODES = np.asarray(
+    [0x00, 0x38, 0xB8, 0x30, 0x40, 0x7E, 0xFE, 0x80, 0x01, 0x08, 0xC0, 0x34, 0x7D, 0xFD],
+    dtype=np.uint8,
+)
+
+
+@dataclass(frozen=True)
+class ExtraQuantizationInput:
+    """Another quantized input sharing the case scheme, granularity, and shape."""
+
+    name: str
+    value_id: int
+    codes: np.ndarray
+    scale: np.ndarray
+    zero: np.ndarray | None = None
+    scale_id: int = 20
+    zero_id: int = 21
+    codebook: np.ndarray | None = None
+    codebook_id: int = 22
+
 
 @dataclass(frozen=True)
 class QuantizationCase:
@@ -62,6 +90,10 @@ class QuantizationCase:
     axis: int | None = None
     group_size: int | None = None
     codebook: np.ndarray | None = None
+    codebook_identity: str | None = None
+    input_name: str = "weight"
+    extra_inputs: tuple[ExtraQuantizationInput, ...] = ()
+    plain_inputs: tuple[tuple[str, np.ndarray, str], ...] = ()
 
 
 def _canonical_stride(shape: tuple[int, ...]) -> list[int]:
@@ -116,6 +148,18 @@ def _uint4_codes(shape: tuple[int, ...]) -> np.ndarray:
     values[0] = 0
     values[-1] = 15
     return values.astype(np.uint8).reshape(shape)
+
+
+def _uint2_codes(shape: tuple[int, ...]) -> np.ndarray:
+    count = int(np.prod(shape))
+    values = (np.arange(count, dtype=np.int64) * 3 + 1) % 4
+    return values.astype(np.uint8).reshape(shape)
+
+
+def _fp8_codes(shape: tuple[int, ...], roll: int = 0) -> np.ndarray:
+    count = int(np.prod(shape))
+    indices = (np.arange(count, dtype=np.int64) + roll) % len(_FP8_FINITE_CODES)
+    return _FP8_FINITE_CODES[indices].astype(np.uint8).reshape(shape)
 
 
 def _nf4_indices(shape: tuple[int, ...]) -> np.ndarray:
@@ -199,51 +243,236 @@ def _quantization_cases() -> list[QuantizationCase]:
             np.asarray([0.125, 0.5, 0.0, 0.25, 0.75, 0.5, 0.25], dtype=np.float32),
             group_size=5, codebook=np.asarray(NF4_CODEBOOK, dtype=np.float32),
         ),
+        QuantizationCase(
+            "lut-q2-per-block-cross-row", "lut-q2/v1", "per_block", (2, 3),
+            _uint2_codes((2, 3)),
+            np.asarray([0.25, 2.0], dtype=np.float32),
+            group_size=4,
+            codebook=np.asarray([0.5, -1.25, 2.0, 3.5], dtype=np.float32),
+            codebook_identity="custom-q2/v1",
+        ),
+        QuantizationCase(
+            "lut-q2-per-group-odd-tail", "lut-q2/v1", "per_group", (2, 5),
+            _uint2_codes((2, 5)),
+            np.asarray([0.5, 2.0, 4.0], dtype=np.float32),
+            group_size=4,
+            codebook=np.asarray([1.0, 2.0, -0.5, 4.0], dtype=np.float32),
+            codebook_identity="dflash2-q2/v1",
+        ),
+        QuantizationCase(
+            "lut-q2-tail0", "lut-q2/v1", "per_block", (4,),
+            _uint2_codes((4,)),
+            np.asarray([0.5, 1.5], dtype=np.float32),
+            group_size=2,
+            codebook=np.asarray([0.5, -1.25, 2.0, 3.5], dtype=np.float32),
+            codebook_identity="custom-q2/v1",
+        ),
+        QuantizationCase(
+            "lut-q2-tail1", "lut-q2/v1", "per_group", (5,),
+            _uint2_codes((5,)),
+            np.asarray([0.25, 2.0], dtype=np.float32),
+            group_size=3,
+            codebook=np.asarray([1.0, 2.0, -0.5, 4.0], dtype=np.float32),
+            codebook_identity="dflash2-q2/v1",
+        ),
+        QuantizationCase(
+            "lut-q2-tail2", "lut-q2/v1", "per_block", (6,),
+            _uint2_codes((6,)),
+            np.asarray([0.5, 0.75], dtype=np.float32),
+            group_size=4,
+            codebook=np.asarray([0.5, -1.25, 2.0, 3.5], dtype=np.float32),
+            codebook_identity="custom-q2/v1",
+        ),
+        QuantizationCase(
+            "lut-q2-tail3", "lut-q2/v1", "per_group", (7,),
+            _uint2_codes((7,)),
+            np.asarray([0.5, 0.25, 1.0], dtype=np.float32),
+            group_size=3,
+            codebook=np.asarray([1.0, 2.0, -0.5, 4.0], dtype=np.float32),
+            codebook_identity="custom-q2/v1",
+        ),
+        QuantizationCase(
+            "lut-q4-per-block-cross-row", "lut-q4/v1", "per_block", (3, 3),
+            _uint4_codes((3, 3)),
+            np.asarray([0.5, 2.0, 0.75], dtype=np.float32),
+            group_size=4,
+            codebook=np.asarray([(i - 8) * 0.25 for i in range(16)], dtype=np.float32),
+            codebook_identity="custom-q4/v1",
+        ),
+        QuantizationCase(
+            "lut-q4-per-group-odd-tail", "lut-q4/v1", "per_group", (2, 5),
+            _uint4_codes((2, 5)),
+            np.asarray([0.25, 1.5, 0.5], dtype=np.float32),
+            group_size=4,
+            codebook=np.asarray([(i - 7) * 0.125 for i in range(16)], dtype=np.float32),
+            codebook_identity="dflash2-q4/v1",
+        ),
+        QuantizationCase(
+            "scaled-fp8-per-tensor", "scaled-fp8-e4m3fn/v1", "per_tensor", (2, 3),
+            _fp8_codes((2, 3)), np.float32(0.5),
+        ),
+        QuantizationCase(
+            "scaled-fp8-per-axis-head", "scaled-fp8-e4m3fn/v1", "per_axis", (1, 2, 4, 8),
+            _fp8_codes((1, 2, 4, 8)),
+            np.asarray([0.5, 2.0], dtype=np.float32),
+            axis=1,
+        ),
+        QuantizationCase(
+            "scaled-fp8-per-axis-token", "scaled-fp8-e4m3fn/v1", "per_axis", (1, 2, 4, 8),
+            _fp8_codes((1, 2, 4, 8), roll=5),
+            np.asarray([0.5, 0.25, 1.0, 2.0], dtype=np.float32),
+            axis=2,
+        ),
+        QuantizationCase(
+            "scaled-fp8-per-group", "scaled-fp8-e4m3fn/v1", "per_group", (1, 2, 3, 5),
+            _fp8_codes((1, 2, 3, 5)),
+            _cycle([0.5, 0.25, 1.0, 2.0, 0.75, 1.5, 0.125, 0.375, 0.625], (1, 2, 3, 3)),
+            axis=3, group_size=2,
+        ),
+        QuantizationCase(
+            "kv-affine-int8-per-head", "affine-int8/v1", "per_axis", (1, 2, 4, 4),
+            _int8_codes((1, 2, 4, 4)),
+            np.asarray([0.25, 0.5], dtype=np.float32),
+            np.asarray([-3, 5], dtype=np.int8),
+            axis=1,
+            input_name="cache_k_in",
+            extra_inputs=(
+                ExtraQuantizationInput(
+                    "cache_v_in", 102, np.roll(_int8_codes((1, 2, 4, 4)), 3, axis=-1),
+                    np.asarray([0.75, 0.125], dtype=np.float32),
+                    np.asarray([-7, 2], dtype=np.int8),
+                    scale_id=20, zero_id=21,
+                ),
+            ),
+            plain_inputs=(
+                ("new_k", _cycle([0.5, -0.25, 1.0, -0.75], (1, 2, 1, 4)), "float32"),
+                ("new_v", _cycle([-0.5, 0.25, -1.0, 0.75], (1, 2, 1, 4)), "float32"),
+                ("position", np.asarray([1], dtype=np.int32), "int32"),
+            ),
+        ),
+        QuantizationCase(
+            "kv-scaled-fp8-per-group", "scaled-fp8-e4m3fn/v1", "per_group", (1, 2, 4, 5),
+            _fp8_codes((1, 2, 4, 5)),
+            _cycle([0.5, 0.25, 1.0, 2.0, 0.75, 1.5], (1, 2, 4, 3)),
+            axis=3, group_size=2,
+            input_name="cache_k_in",
+            extra_inputs=(
+                ExtraQuantizationInput(
+                    "cache_v_in", 102, _fp8_codes((1, 2, 4, 5), roll=7),
+                    _cycle([1.5, 0.5, 0.75, 0.25, 2.0, 1.0], (1, 2, 4, 3)),
+                    scale_id=20,
+                ),
+            ),
+            plain_inputs=(
+                ("new_k", _cycle([0.5, -0.25, 1.0, -0.75, 0.25], (1, 2, 1, 5)), "float32"),
+                ("new_v", _cycle([-0.5, 0.25, -1.0, 0.75, -0.25], (1, 2, 1, 5)), "float32"),
+                ("position", np.asarray([1], dtype=np.int32), "int32"),
+            ),
+        ),
     ]
 
 
-def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
-    nf4 = case.scheme == "nf4/v1"
-    storage = _AFFINE_STORAGE.get(case.scheme, "uint4")
-    zero_id = _ZERO_ID if case.zero is not None else None
-    spec = QuantizationSpec(
+def _codebook_identity(case: QuantizationCase) -> str | None:
+    if case.scheme == "nf4/v1":
+        return "bitsandbytes-nf4/v1"
+    if case.scheme in ("lut-q2/v1", "lut-q4/v1"):
+        return case.codebook_identity or (
+            "custom-q2/v1" if case.scheme == "lut-q2/v1" else "custom-q4/v1"
+        )
+    return None
+
+
+def _spec_for(
+    case: QuantizationCase,
+    storage: str,
+    *,
+    scale_id: int,
+    zero_id: int | None,
+    codebook_id: int | None,
+    codebook_identity: str | None,
+) -> QuantizationSpec:
+    codebook_scheme = case.scheme in ("nf4/v1", "lut-q2/v1", "lut-q4/v1")
+    return QuantizationSpec(
         logical_shape=case.shape,
-        scale_value_id=_SCALE_ID,
+        scale_value_id=scale_id,
         zero_point_value_id=zero_id,
         granularity=case.granularity,
         axis=case.axis,
         group_size=case.group_size,
         scheme=case.scheme,
         storage_dtype=storage,
-        rounding="none" if nf4 else "nearest_even",
-        saturation="none" if nf4 else "clamp",
-        codebook_value_id=_CODEBOOK_ID if nf4 else None,
-        codebook="bitsandbytes-nf4/v1" if nf4 else None,
+        rounding="none" if codebook_scheme else "nearest_even",
+        saturation="none" if codebook_scheme else "clamp",
+        codebook_value_id=codebook_id if codebook_scheme else None,
+        codebook=codebook_identity if codebook_scheme else None,
+    )
+
+
+def _write_parameter(
+    directory: Path,
+    value_id: int,
+    value,
+    dtype: str,
+    parameter_records: list[tuple[int, Path, str, tuple[int, ...]]],
+    parameter_values: dict[int, object],
+) -> None:
+    path = directory / "quantization_parameters" / f"v{value_id}.irtensor"
+    array = np.asarray(value, dtype=dtype)
+    codec.write_array(path, array)
+    parameter_values[value_id] = codec.read(path)
+    parameter_records.append((value_id, path, dtype, array.shape))
+
+
+def _expected_bits(expected: np.ndarray) -> list[str]:
+    return [
+        f"0x{int(value):08x}"
+        for value in np.ascontiguousarray(expected, dtype=np.float32).reshape(-1).view(np.uint32)
+    ]
+
+
+def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
+    codebook_scheme = case.scheme in ("nf4/v1", "lut-q2/v1", "lut-q4/v1")
+    storage = _SCHEME_STORAGE[case.scheme]
+    identity = _codebook_identity(case)
+    primary_zero_id = _ZERO_ID if case.zero is not None else None
+    primary_codebook_id = _CODEBOOK_ID if codebook_scheme else None
+    spec = _spec_for(
+        case,
+        storage,
+        scale_id=_SCALE_ID,
+        zero_id=primary_zero_id,
+        codebook_id=primary_codebook_id,
+        codebook_identity=identity,
     )
     descriptor = spec.to_dict()
     directory = root / "cases" / case.name
-    weight_path = directory / "inputs" / "weight.irtensor"
+    weight_path = directory / "inputs" / f"{case.input_name}.irtensor"
     codec.write_array(weight_path, case.codes, dtype=storage)
 
-    parameter_values = {}
-    scale_path = directory / "quantization_parameters" / f"v{_SCALE_ID}.irtensor"
-    codec.write_array(scale_path, np.asarray(case.scale, dtype=np.float32))
-    parameter_values[_SCALE_ID] = codec.read(scale_path)
-    parameter_records = [
-        (_SCALE_ID, scale_path, "float32", case.scale.shape),
-    ]
+    parameter_values: dict[int, object] = {}
+    parameter_records: list[tuple[int, Path, str, tuple[int, ...]]] = []
+    _write_parameter(
+        directory, _SCALE_ID, case.scale, "float32", parameter_records, parameter_values
+    )
     if case.zero is not None:
-        zero_dtype = spec.zero_point_dtype
-        zero_path = directory / "quantization_parameters" / f"v{_ZERO_ID}.irtensor"
-        codec.write_array(zero_path, np.asarray(case.zero, dtype=zero_dtype))
-        parameter_values[_ZERO_ID] = codec.read(zero_path)
-        parameter_records.append((_ZERO_ID, zero_path, zero_dtype, case.zero.shape))
-    if nf4:
+        _write_parameter(
+            directory,
+            _ZERO_ID,
+            case.zero,
+            spec.zero_point_dtype,
+            parameter_records,
+            parameter_values,
+        )
+    if codebook_scheme:
         assert case.codebook is not None
-        codebook_path = directory / "quantization_parameters" / f"v{_CODEBOOK_ID}.irtensor"
-        codec.write_array(codebook_path, np.asarray(case.codebook, dtype=np.float32))
-        parameter_values[_CODEBOOK_ID] = codec.read(codebook_path)
-        parameter_records.append((_CODEBOOK_ID, codebook_path, "float32", (16,)))
+        _write_parameter(
+            directory,
+            _CODEBOOK_ID,
+            case.codebook,
+            "float32",
+            parameter_records,
+            parameter_values,
+        )
 
     expected = np.asarray(
         dequantize(codec.read(weight_path), spec, values=parameter_values),
@@ -254,13 +483,111 @@ def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
     codec.write_array(reference_path, expected)
 
     input_entry = {
-        "name": "weight",
+        "name": case.input_name,
         "value_id": _WEIGHT_ID,
-        "payload": "inputs/weight.irtensor",
+        "payload": f"inputs/{case.input_name}.irtensor",
         "role": "parameter",
-        "qualified_name": "weight",
+        "qualified_name": case.input_name,
         **_tensor_metadata(storage, case.shape, _WEIGHT_ID, descriptor),
     }
+
+    extra_input_entries = []
+    extra_value_records = []
+    extra_golden = []
+    for extra in case.extra_inputs:
+        extra_zero_id = extra.zero_id if extra.zero is not None else None
+        extra_codebook_id = extra.codebook_id if codebook_scheme else None
+        extra_spec = _spec_for(
+            case,
+            storage,
+            scale_id=extra.scale_id,
+            zero_id=extra_zero_id,
+            codebook_id=extra_codebook_id,
+            codebook_identity=identity,
+        )
+        extra_descriptor = extra_spec.to_dict()
+        extra_path = directory / "inputs" / f"{extra.name}.irtensor"
+        codec.write_array(extra_path, extra.codes, dtype=storage)
+        _write_parameter(
+            directory,
+            extra.scale_id,
+            extra.scale,
+            "float32",
+            parameter_records,
+            parameter_values,
+        )
+        if extra.zero is not None:
+            _write_parameter(
+                directory,
+                extra.zero_id,
+                extra.zero,
+                extra_spec.zero_point_dtype,
+                parameter_records,
+                parameter_values,
+            )
+        if codebook_scheme:
+            codebook = extra.codebook if extra.codebook is not None else case.codebook
+            assert codebook is not None
+            _write_parameter(
+                directory,
+                extra.codebook_id,
+                codebook,
+                "float32",
+                parameter_records,
+                parameter_values,
+            )
+        extra_expected = np.asarray(
+            dequantize(codec.read(extra_path), extra_spec, values=parameter_values),
+            dtype=np.float32,
+        )
+        assert extra_expected.shape == case.shape, (case.name, extra.name, extra_expected.shape)
+        extra_input_entries.append(
+            {
+                "name": extra.name,
+                "value_id": extra.value_id,
+                "payload": f"inputs/{extra.name}.irtensor",
+                "role": "parameter",
+                "qualified_name": extra.name,
+                **_tensor_metadata(storage, case.shape, extra.value_id, extra_descriptor),
+            }
+        )
+        extra_value_records.append(
+            {
+                "id": extra.value_id,
+                **_tensor_metadata(storage, case.shape, extra.value_id, extra_descriptor),
+                "role": "parameter",
+                "qualified_name": extra.name,
+                "producer": None,
+            }
+        )
+        extra_golden.append({"input": extra.name, "bits": _expected_bits(extra_expected)})
+
+    plain_input_entries = []
+    plain_value_records = []
+    for index, (name, array, dtype) in enumerate(case.plain_inputs):
+        plain_path = directory / "inputs" / f"{name}.irtensor"
+        plain_array = np.asarray(array)
+        codec.write_array(plain_path, plain_array, dtype=dtype)
+        value_id = 200 + index
+        metadata = _tensor_metadata(dtype, tuple(plain_array.shape), value_id)
+        plain_input_entries.append(
+            {
+                "name": name,
+                "value_id": value_id,
+                "payload": f"inputs/{name}.irtensor",
+                **metadata,
+            }
+        )
+        plain_value_records.append(
+            {
+                "id": value_id,
+                **metadata,
+                "role": "input",
+                "qualified_name": name,
+                "producer": None,
+            }
+        )
+
     output_metadata = _tensor_metadata("float32", case.shape, _OUTPUT_ID)
     output_entry = {
         "name": "y",
@@ -273,9 +600,11 @@ def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
             "id": _WEIGHT_ID,
             **_tensor_metadata(storage, case.shape, _WEIGHT_ID, descriptor),
             "role": "parameter",
-            "qualified_name": "weight",
+            "qualified_name": case.input_name,
             "producer": None,
         },
+        *extra_value_records,
+        *plain_value_records,
         {
             "id": _OUTPUT_ID,
             **output_metadata,
@@ -311,7 +640,7 @@ def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
         "name": case.name,
         "origin": {"region": "quantization/reference/v1"},
         "reproducible": True,
-        "inputs": [input_entry],
+        "inputs": [input_entry, *extra_input_entries, *plain_input_entries],
         "outputs": [output_entry],
         "nodes": [],
         "values": value_records,
@@ -323,19 +652,18 @@ def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
     )
     validate_testcase(directory).raise_for_errors()
 
-    bits = [
-        f"0x{int(value):08x}"
-        for value in np.ascontiguousarray(expected).reshape(-1).view(np.uint32)
-    ]
-    return {
+    result = {
         "name": case.name,
         "testcase": f"cases/{case.name}",
-        "input": "weight",
+        "input": case.input_name,
         "scheme": case.scheme,
         "granularity": case.granularity,
         "shape": list(case.shape),
-        "bits": bits,
+        "bits": _expected_bits(expected),
     }
+    if extra_golden:
+        result["extra_inputs"] = extra_golden
+    return result
 
 
 def generate_quantization_goldens(root: Path) -> Path:
