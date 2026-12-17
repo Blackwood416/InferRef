@@ -169,4 +169,10 @@ class SourceFunctionDetector:
             if not common:
                 return ""
         module = package.module(common[-1])
-        return module.path if module else ""
+        path = module.path if module else ""
+        # Transformers latest wraps some source-function calls in nested
+        # torch.func-style ``Func`` modules; they are implementation wrappers,
+        # not distinct logical scopes.
+        while path.endswith(".Func"):
+            path = path[: -len(".Func")]
+        return path
