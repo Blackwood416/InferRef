@@ -147,7 +147,11 @@ W1a merged (shared `quantization` and `contracts` files).
 Exclusive files:
 
 - `inferref/ir/dtypes.py`
+- `inferref/ir/validate.py` (approved deviation: generalized packed tail
+  validation)
 - `inferref/tensor/packed.py`
+- `inferref/tensor/dtype_numpy.py` (approved deviation: int2/uint2 carrier
+  mappings)
 - `inferref/tensor/__init__.py` (export generalized sub-byte helpers)
 - `inferref/tensor/codec.py` (only if packed payload dispatch needs changes)
 - `inferref/quantization/spec.py`
@@ -161,6 +165,8 @@ Exclusive files:
 - `tests/core/test_contracts.py` (M2 cases only)
 - `tests/core/test_contract_registry.py` (approved deviation: hard-coded
   built-in contract ID expectations only)
+- `tests/core/test_irtensor_codec.py` (approved deviation: packed sample and
+  stable dtype-code expectations only)
 - `tests/core/test_quantization_artifacts.py`
 - `tests/core/test_quantization_lut.py` (new)
 

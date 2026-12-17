@@ -168,6 +168,56 @@ def test_two_bit_lsb_first_layout(dtype, values, expected):
     assert pack_subbyte(np.array(values[:3], dtype=carrier), dtype)[0] == (expected[0] & 0x3F)
 
 
+def test_two_bit_nonzero_tail_bits_rejected_by_validate_package(tmp_path):
+    from inferref.ir.graph import Graph, GraphIO
+    from inferref.ir.manifest import Manifest
+    from inferref.ir.operator import OperatorRecord
+    from inferref.ir.package import TracePackage
+    from inferref.ir.tensor_value import CaptureInfo, TensorValueRecord
+    from inferref.ir.validate import validate_package
+    from inferref.ir.values import TensorRef
+
+    root = tmp_path / "trace"
+    value = TensorValueRecord(
+        id=1,
+        dtype="uint2",
+        shape=(3,),
+        stride=(1,),
+        storage_id=1,
+        storage_version=0,
+        capture=CaptureInfo(mode="full", payload="tensors/v1.irtensor"),
+    )
+    graph = Graph(
+        operators=[
+            OperatorRecord(
+                id=1,
+                execution_index=0,
+                namespace="aten",
+                op="empty",
+                overload="default",
+                result=TensorRef(1),
+            )
+        ],
+        values=[value],
+        inputs=[],
+        outputs=[GraphIO("out", TensorRef(1))],
+    )
+    graph.recompute_links()
+    package = TracePackage(manifest=Manifest(), graph=graph)
+    package.save(root)
+    payload_path = root / "tensors" / "v1.irtensor"
+    codec.write_array(payload_path, np.array([0, 1, 2], dtype=np.uint8), dtype="uint2")
+    payload = bytearray(payload_path.read_bytes())
+    payload[-1] |= 0x40
+    payload_path.write_bytes(payload)
+    errors = [
+        str(issue)
+        for issue in validate_package(TracePackage.load(root))
+        if issue.severity == "error"
+    ]
+    assert any("unused high tail bits must be zero" in error for error in errors)
+
+
 @pytest.mark.parametrize("dtype", ["int2", "uint2"])
 @pytest.mark.parametrize("tail", [1, 2, 3])
 def test_two_bit_nonzero_tail_bits_rejected_everywhere(dtype, tail, tmp_path):

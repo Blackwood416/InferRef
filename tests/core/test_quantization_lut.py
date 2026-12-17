@@ -217,6 +217,20 @@ def test_lut_q2_dequantizes_per_block_with_cross_row_scales():
     np.testing.assert_array_equal(actual, expected)
 
 
+def test_lut_q2_per_block_scale_crosses_row_boundary():
+    spec = lut_spec((2, 3), granularity="per_block", group_size=4)
+    assert spec.parameter_shape == (2,)
+    codes = packed_tensor([[0, 1, 2], [3, 0, 1]], "uint2")
+    codebook = np.array([1.0, 2.0, -0.5, 4.0], dtype=np.float32)
+    scales = np.array([0.5, 2.0], dtype=np.float32)
+    params = {10: tensor(scales), 11: tensor(codebook)}
+    actual = dequantize(codes, spec, values=params)
+    expected = np.array(
+        [[0.5, 1.0, -0.25], [2.0, 2.0, 4.0]], dtype=np.float32
+    )
+    np.testing.assert_array_equal(actual, expected)
+
+
 def test_lut_q2_dequantizes_per_group_flattened_odd_tail():
     spec = lut_spec((2, 5), granularity="per_group", group_size=4)
     assert spec.parameter_shape == (3,)
