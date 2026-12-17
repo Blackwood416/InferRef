@@ -602,6 +602,434 @@ def _sdpa_relation(
     return issues
 
 
+_KV_CACHE_SCHEMES = {
+    "affine-int8/v1": "int8",
+    "scaled-fp8-e4m3fn/v1": "float8_e4m3fn",
+}
+_KV_FLOAT_DTYPES = ("float16", "bfloat16", "float32")
+
+
+def _kv_spec(record: Any) -> Any:
+    from inferref.quantization.spec import QuantizationError, QuantizationSpec
+
+    if not isinstance(record, dict):
+        return None
+    try:
+        return QuantizationSpec.from_dict(record.get("quantization"))
+    except QuantizationError:
+        return None
+
+
+def _kv_quantized_operand(
+    record: Any, label: str
+) -> tuple[Any, list[str]]:
+    """Validate one quantized KV cache operand from testcase role metadata."""
+
+    from inferref.quantization.spec import QuantizationError, QuantizationSpec
+
+    if not isinstance(record, dict):
+        return None, [f"{label} must be a tensor"]
+    shape = _shape(record)
+    if shape is None:
+        return None, [f"{label} must be a tensor with a valid shape"]
+    issues: list[str] = []
+    if "quantization" not in record:
+        return None, [f"{label} must declare a quantization descriptor"]
+    try:
+        spec = QuantizationSpec.from_dict(record.get("quantization"))
+    except QuantizationError as exc:
+        return None, [f"{label} has an invalid quantization descriptor: {exc}"]
+    if spec.scheme not in _KV_CACHE_SCHEMES:
+        issues.append(f"{label} must use affine-int8/v1 or scaled-fp8-e4m3fn/v1")
+    if len(spec.logical_shape) != 4:
+        issues.append(
+            f"{label} must be rank 4 [batch, kv_heads, capacity, head_dim]"
+        )
+    if shape != list(spec.logical_shape):
+        issues.append(f"{label} shape must equal its quantization logical_shape")
+    dtype = record.get("dtype")
+    if not isinstance(dtype, str) or not dtype:
+        issues.append(f"{label} must declare a non-empty dtype")
+    elif dtype != spec.storage_dtype:
+        issues.append(f"{label} dtype must equal its quantization storage_dtype")
+    if len(shape) == 4 and any(dim <= 0 for dim in shape):
+        issues.append(
+            f"{label} must have positive batch, kv_heads, capacity, and head_dim"
+        )
+    if spec.scheme in _KV_CACHE_SCHEMES:
+        if spec.granularity == "per_axis":
+            if spec.axis not in (1, 2):
+                issues.append(
+                    f"{label} per_axis must use axis 1 (per_head) or axis 2 (per_token)"
+                )
+        elif spec.granularity == "per_group":
+            if spec.axis != 3 or spec.group_size is None or spec.group_size < 1:
+                issues.append(
+                    f"{label} per_group must use axis 3 with group_size >= 1"
+                )
+        elif spec.granularity != "per_tensor":
+            issues.append(
+                f"{label} has unsupported KV granularity {spec.granularity!r}"
+            )
+    return spec, issues
+
+
+def _kv_descriptor_structure(spec: Any) -> tuple[Any, ...]:
+    """Descriptor identity ignoring parameter value IDs (dynamic updates)."""
+
+    return (
+        spec.scheme,
+        spec.storage_dtype,
+        spec.compute_dtype,
+        spec.rounding,
+        spec.saturation,
+        spec.logical_shape,
+        spec.granularity,
+        spec.axis,
+        spec.group_size,
+        spec.zero_point_value_id is not None,
+        spec.codebook_value_id is not None,
+        spec.codebook,
+    )
+
+
+def _kv_float_operand(
+    record: Any, label: str, description: str
+) -> tuple[list[int] | None, str | None, list[str]]:
+    if not isinstance(record, dict):
+        return None, None, [f"{label} must be a tensor"]
+    shape = _shape(record)
+    if shape is None:
+        return None, None, [f"{label} must be a tensor with a valid shape"]
+    issues: list[str] = []
+    if "quantization" in record:
+        issues.append(f"{label} must be an ordinary tensor without quantization")
+    dtype = record.get("dtype")
+    if not isinstance(dtype, str) or not dtype:
+        issues.append(f"{label} must declare a non-empty dtype")
+        dtype_value = None
+    else:
+        dtype_value = dtype
+        if dtype not in _KV_FLOAT_DTYPES:
+            issues.append(
+                f"{label} dtype must be float16, bfloat16, or float32"
+            )
+    if len(shape) != 4:
+        issues.append(f"{label} must be rank 4 {description}")
+    elif any(dim <= 0 for dim in shape):
+        issues.append(
+            f"{label} must have positive batch, heads, sequence, and head_dim"
+        )
+    return shape, dtype_value, issues
+
+
+def _kv_mask_issues(record: Any, target: tuple[int, ...] | None) -> list[str]:
+    if not isinstance(record, dict):
+        return ["attention_mask must be a tensor"]
+    shape = _shape(record)
+    if shape is None:
+        return ["attention_mask must be a tensor with a valid shape"]
+    issues: list[str] = []
+    if "quantization" in record:
+        issues.append("attention_mask must be an ordinary bool tensor")
+    dtype = record.get("dtype")
+    if not isinstance(dtype, str) or not dtype:
+        issues.append("attention_mask must declare a non-empty dtype")
+    elif dtype != "bool":
+        issues.append("attention_mask must have dtype bool")
+    if target is not None and not _broadcastable_shape(tuple(shape), target):
+        issues.append(
+            "attention_mask must be broadcastable to [batch, query_heads, query_seq, capacity]"
+        )
+    return issues
+
+
+def _broadcastable_shape(shape: tuple[int, ...], target: tuple[int, ...]) -> bool:
+    if len(shape) > len(target):
+        return False
+    offset = len(target) - len(shape)
+    for index, dim in enumerate(shape):
+        target_dim = target[offset + index]
+        if dim != 1 and dim != target_dim:
+            return False
+    return True
+
+
+def _kv_scale_issues(record: Any) -> list[str]:
+    if not isinstance(record, dict):
+        return ["scale must be a tensor"]
+    shape = _shape(record)
+    if shape is None:
+        return ["scale must be a tensor with a valid shape"]
+    issues: list[str] = []
+    if _numel(shape) != 1:
+        issues.append("scale must be a scalar tensor containing one value")
+    if "quantization" in record:
+        issues.append("scale must be an ordinary floating tensor")
+    dtype = record.get("dtype")
+    if not isinstance(dtype, str) or not dtype:
+        issues.append("scale must declare a non-empty dtype")
+    elif dtype not in (*_KV_FLOAT_DTYPES, "float64"):
+        issues.append("scale dtype must be float16, bfloat16, float32, or float64")
+    return issues
+
+
+def _quantized_kv_append_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
+    required = ("cache_k_in", "cache_v_in", "new_k", "new_v", "position")
+    missing = [
+        f"{name} must be a tensor"
+        for name in required
+        if not isinstance(inputs.get(name), dict)
+    ]
+    if missing:
+        return missing
+    issues: list[str] = []
+    cache_k_shape = _shape(inputs.get("cache_k_in"))
+    cache_v_shape = _shape(inputs.get("cache_v_in"))
+    _, cache_k_issues = _kv_quantized_operand(inputs.get("cache_k_in"), "cache_k_in")
+    _, cache_v_issues = _kv_quantized_operand(inputs.get("cache_v_in"), "cache_v_in")
+    issues.extend(cache_k_issues)
+    issues.extend(cache_v_issues)
+    if (
+        cache_k_shape is not None
+        and cache_v_shape is not None
+        and len(cache_k_shape) == 4
+        and len(cache_v_shape) == 4
+        and cache_k_shape != cache_v_shape
+    ):
+        issues.append("cache_k_in and cache_v_in shapes must match")
+
+    new_k_shape, new_k_dtype, new_k_issues = _kv_float_operand(
+        inputs.get("new_k"), "new_k", "[batch, kv_heads, new_tokens, head_dim]"
+    )
+    new_v_shape, new_v_dtype, new_v_issues = _kv_float_operand(
+        inputs.get("new_v"), "new_v", "[batch, kv_heads, new_tokens, head_dim]"
+    )
+    issues.extend(new_k_issues)
+    issues.extend(new_v_issues)
+    if (
+        new_k_shape is not None
+        and new_v_shape is not None
+        and len(new_k_shape) == 4
+        and len(new_v_shape) == 4
+        and new_k_shape != new_v_shape
+    ):
+        issues.append("new_k and new_v shapes must match")
+    if new_k_dtype is not None and new_v_dtype is not None and new_k_dtype != new_v_dtype:
+        issues.append("new_k and new_v dtypes must match")
+    if (
+        cache_k_shape is not None
+        and len(cache_k_shape) == 4
+        and new_k_shape is not None
+        and len(new_k_shape) == 4
+    ):
+        if (
+            new_k_shape[0] != cache_k_shape[0]
+            or new_k_shape[1] != cache_k_shape[1]
+            or new_k_shape[3] != cache_k_shape[3]
+        ):
+            issues.append(
+                "new_k and new_v batch, kv_heads, and head_dim must match cache"
+            )
+        if new_k_shape[2] > cache_k_shape[2]:
+            issues.append("new_tokens must not exceed cache capacity")
+
+    position = inputs.get("position")
+    if not isinstance(position, dict):
+        issues.append("position must be a tensor")
+    else:
+        position_shape = _shape(position)
+        if position_shape is None:
+            issues.append("position must be a tensor with a valid shape")
+        elif _numel(position_shape) != 1:
+            issues.append("position must be a scalar tensor containing one value")
+        dtype = position.get("dtype")
+        if not isinstance(dtype, str) or not dtype:
+            issues.append("position must declare a non-empty dtype")
+        elif dtype not in ("int32", "int64"):
+            issues.append("position must have dtype int32 or int64")
+        if "quantization" in position:
+            issues.append("position must be an ordinary integer tensor")
+    return issues
+
+
+_quantized_kv_append_inputs._inferref_dtype_checked = True  # type: ignore[attr-defined]
+
+
+def _quantized_kv_append_outputs(outputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
+    missing = [
+        f"{name} must be a tensor"
+        for name in ("cache_k_out", "cache_v_out")
+        if not isinstance(outputs.get(name), dict)
+    ]
+    if missing:
+        return missing
+    issues: list[str] = []
+    for label in ("cache_k_out", "cache_v_out"):
+        _, operand_issues = _kv_quantized_operand(outputs.get(label), label)
+        issues.extend(operand_issues)
+    shape_k = _shape(outputs.get("cache_k_out"))
+    shape_v = _shape(outputs.get("cache_v_out"))
+    if (
+        shape_k is not None
+        and shape_v is not None
+        and len(shape_k) == 4
+        and len(shape_v) == 4
+        and shape_k != shape_v
+    ):
+        issues.append("cache_k_out and cache_v_out shapes must match")
+    return issues
+
+
+_quantized_kv_append_outputs._inferref_dtype_checked = True  # type: ignore[attr-defined]
+
+
+def _quantized_kv_append_relation(
+    inputs: Mapping[str, dict[str, Any]], outputs: Mapping[str, dict[str, Any]]
+) -> Sequence[str]:
+    issues: list[str] = []
+    pairs = (
+        ("cache_k_in", "cache_k_out"),
+        ("cache_v_in", "cache_v_out"),
+    )
+    for input_name, output_name in pairs:
+        input_record = inputs.get(input_name)
+        output_record = outputs.get(output_name)
+        input_shape = _shape(input_record)
+        output_shape = _shape(output_record)
+        if (
+            input_shape is not None
+            and output_shape is not None
+            and output_shape != input_shape
+        ):
+            issues.append(f"{output_name}.shape must equal {input_name}.shape")
+        input_dtype = input_record.get("dtype") if isinstance(input_record, dict) else None
+        output_dtype = output_record.get("dtype") if isinstance(output_record, dict) else None
+        if input_dtype is not None and output_dtype != input_dtype:
+            issues.append(f"{output_name}.dtype must equal {input_name}.dtype")
+        input_spec = _kv_spec(input_record)
+        output_spec = _kv_spec(output_record)
+        if (
+            input_spec is not None
+            and output_spec is not None
+            and _kv_descriptor_structure(output_spec)
+            != _kv_descriptor_structure(input_spec)
+        ):
+            issues.append(
+                f"{output_name} quantization descriptor must match {input_name} except parameter value IDs"
+            )
+    return issues
+
+
+def _sdpa_quant_kv_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
+    required = ("query", "cache_k", "cache_v")
+    missing = [
+        f"{name} must be a tensor"
+        for name in required
+        if not isinstance(inputs.get(name), dict)
+    ]
+    if missing:
+        return missing
+    issues: list[str] = []
+    query_shape, _, query_issues = _kv_float_operand(
+        inputs.get("query"),
+        "query",
+        "[batch, query_heads, query_seq, head_dim]",
+    )
+    issues.extend(query_issues)
+    cache_k_shape = _shape(inputs.get("cache_k"))
+    cache_v_shape = _shape(inputs.get("cache_v"))
+    _, cache_k_issues = _kv_quantized_operand(inputs.get("cache_k"), "cache_k")
+    _, cache_v_issues = _kv_quantized_operand(inputs.get("cache_v"), "cache_v")
+    issues.extend(cache_k_issues)
+    issues.extend(cache_v_issues)
+    if (
+        cache_k_shape is not None
+        and cache_v_shape is not None
+        and len(cache_k_shape) == 4
+        and len(cache_v_shape) == 4
+        and cache_k_shape != cache_v_shape
+    ):
+        issues.append("cache_k and cache_v shapes must match")
+    if (
+        query_shape is not None
+        and len(query_shape) == 4
+        and cache_k_shape is not None
+        and len(cache_k_shape) == 4
+    ):
+        if query_shape[0] != cache_k_shape[0]:
+            issues.append("query and cache batch dimensions must match")
+        if query_shape[3] != cache_k_shape[3]:
+            issues.append("query and cache head dimensions must match")
+        if cache_k_shape[1] > 0 and query_shape[1] % cache_k_shape[1]:
+            issues.append(
+                "query heads must be a multiple of cache kv_heads (MHA, GQA, or MQA)"
+            )
+    if "attention_mask" in inputs:
+        target = None
+        if (
+            query_shape is not None
+            and len(query_shape) == 4
+            and cache_k_shape is not None
+            and len(cache_k_shape) == 4
+        ):
+            target = (
+                query_shape[0],
+                query_shape[1],
+                query_shape[2],
+                cache_k_shape[2],
+            )
+        issues.extend(_kv_mask_issues(inputs.get("attention_mask"), target))
+    if "scale" in inputs:
+        issues.extend(_kv_scale_issues(inputs.get("scale")))
+    return issues
+
+
+_sdpa_quant_kv_inputs._inferref_dtype_checked = True  # type: ignore[attr-defined]
+
+
+def _sdpa_quant_kv_outputs(outputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
+    record = outputs.get("attn_output")
+    if not isinstance(record, dict):
+        return ["attn_output must be a tensor"]
+    shape = _shape(record)
+    if shape is None:
+        return ["attn_output must be a tensor with a valid shape"]
+    issues: list[str] = []
+    if len(shape) != 4 or any(dim <= 0 for dim in shape):
+        issues.append(
+            "attn_output must be a non-empty rank-4 [batch, heads, seq, head_dim] tensor"
+        )
+    if "quantization" in record:
+        issues.append("attn_output must be an ordinary tensor without quantization")
+    dtype = record.get("dtype")
+    if not isinstance(dtype, str) or not dtype:
+        issues.append("attn_output must declare a non-empty dtype")
+    elif dtype not in _KV_FLOAT_DTYPES:
+        issues.append("attn_output dtype must be float16, bfloat16, or float32")
+    return issues
+
+
+_sdpa_quant_kv_outputs._inferref_dtype_checked = True  # type: ignore[attr-defined]
+
+
+def _sdpa_quant_kv_relation(
+    inputs: Mapping[str, dict[str, Any]], outputs: Mapping[str, dict[str, Any]]
+) -> Sequence[str]:
+    query = inputs.get("query")
+    attn_output = outputs.get("attn_output")
+    issues: list[str] = []
+    query_shape = _shape(query)
+    output_shape = _shape(attn_output)
+    if query_shape and output_shape and output_shape != query_shape:
+        issues.append("attn_output.shape must equal query.shape")
+    query_dtype = query.get("dtype") if isinstance(query, dict) else None
+    output_dtype = attn_output.get("dtype") if isinstance(attn_output, dict) else None
+    if query_dtype is not None and output_dtype != query_dtype:
+        issues.append("attn_output.dtype must equal query.dtype")
+    return issues
+
+
 def _build_builtin_contracts() -> tuple[ExecutableContract, ...]:
     return tuple(
         sorted(
@@ -670,6 +1098,16 @@ def _build_builtin_contracts() -> tuple[ExecutableContract, ...]:
                     description="Scaled dot-product attention over rank-4 tensors with MHA, GQA, or MQA head grouping",
                 ),
                 ExecutableContract(
+                    id="attention/sdpa-gqa-quant-kv/v1",
+                    inputs=("query", "cache_k", "cache_v"),
+                    outputs=("attn_output",),
+                    validate_inputs=_sdpa_quant_kv_inputs,
+                    validate_outputs=_sdpa_quant_kv_outputs,
+                    validate_relation=_sdpa_quant_kv_relation,
+                    features=("quantization/kv-cache/v1",),
+                    description="Float32 SDPA over quantized rank-4 KV caches with GQA head expansion and single output cast",
+                ),
+                ExecutableContract(
                     id="rope/rotate-half/v1",
                     inputs=("query", "key", "cos", "sin"),
                     outputs=("q_embed", "k_embed"),
@@ -695,6 +1133,16 @@ def _build_builtin_contracts() -> tuple[ExecutableContract, ...]:
                     validate_outputs=_kv_outputs,
                     validate_relation=_kv_indexed_relation,
                     description="overwrite one contiguous sequence block of the cache",
+                ),
+                ExecutableContract(
+                    id="kv-cache/quantized-append/v1",
+                    inputs=("cache_k_in", "cache_v_in", "new_k", "new_v", "position"),
+                    outputs=("cache_k_out", "cache_v_out"),
+                    validate_inputs=_quantized_kv_append_inputs,
+                    validate_outputs=_quantized_kv_append_outputs,
+                    validate_relation=_quantized_kv_append_relation,
+                    features=("quantization/kv-cache/v1",),
+                    description="quantize new K/V tokens and overwrite a position slice of quantized rank-4 caches",
                 ),
             ),
             key=lambda contract: contract.id,

@@ -317,3 +317,192 @@ def test_engine_manifest_cannot_hide_quantization(tmp_path):
         {"name": "y", "payload": "y.irtensor", "quantization": {}}]}), encoding="utf-8")
     with pytest.raises(ValueError, match="trace-vs-trace"):
         compare_testcase(root, output)
+
+
+def _quantized_sdpa_testcase(root: Path) -> Path:
+    """Minimal valid 0.4 testcase bound to the M1 quantized SDPA contract."""
+
+    from inferref.quantization.spec import QuantizationSpec
+    from inferref.testcase.requirements import derive_requirements
+
+    shape = (1, 1, 2, 2)
+    spec_k = QuantizationSpec(logical_shape=shape, scale_value_id=4)
+    spec_v = QuantizationSpec(logical_shape=shape, scale_value_id=5)
+    query = np.array([[[[1.0, 2.0]]]], dtype=np.float32)
+    cache_k = np.zeros(shape, dtype=np.int8)
+    cache_v = np.ones(shape, dtype=np.int8)
+    scale_k = np.array(0.5, dtype=np.float32)
+    scale_v = np.array(0.25, dtype=np.float32)
+    attn_output = np.zeros(query.shape, dtype=np.float32)
+    arrays = {
+        1: ("inputs/query.irtensor", query, None),
+        2: ("inputs/cache_k.irtensor", cache_k, spec_k),
+        3: ("inputs/cache_v.irtensor", cache_v, spec_v),
+        4: ("quantization_parameters/v4.irtensor", scale_k, None),
+        5: ("quantization_parameters/v5.irtensor", scale_v, None),
+        6: ("reference/attn_output.irtensor", attn_output, None),
+    }
+    metadata = {}
+    for value_id, (relative, array, _) in arrays.items():
+        path = codec.write_array(root / relative, array)
+        metadata[value_id] = (relative, codec.read(path).to_metadata())
+
+    def record(name, value_id, *, payload_key="payload"):
+        relative, meta = metadata[value_id]
+        result = {"name": name, "value_id": value_id, payload_key: relative, **meta}
+        spec = arrays[value_id][2]
+        if spec is not None:
+            result["quantization"] = spec.to_dict()
+        return result
+
+    inputs = [
+        record("query", 1),
+        record("cache_k", 2),
+        record("cache_v", 3),
+    ]
+    outputs = [record("attn_output", 6)]
+    parameters = []
+    for value_id in (4, 5):
+        relative, meta = metadata[value_id]
+        parameters.append(
+            {"name": f"scale_{value_id}", "value_id": value_id, "payload": relative, **meta}
+        )
+    values = []
+    for value_id, (_, meta) in metadata.items():
+        entry = {"id": value_id, **meta}
+        spec = arrays[value_id][2]
+        if spec is not None:
+            entry["quantization"] = spec.to_dict()
+        values.append(entry)
+    manifest = {
+        "format": "inferref-testcase",
+        "format_version": "0.4",
+        "name": "quantized-sdpa",
+        "reproducible": True,
+        "inputs": inputs,
+        "outputs": outputs,
+        "nodes": [],
+        "values": values,
+        "quantization_parameters": parameters,
+        "contracts": ["attention/sdpa-gqa-quant-kv/v1"],
+    }
+    manifest["requirements"] = derive_requirements(manifest)
+    (root / "testcase.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    return root
+
+
+def _kv_adapter(tmp_path: Path, features: list[str]) -> EngineAdapter:
+    payload = {
+        "format": "inferref-engine-adapter",
+        "format_version": "0.2",
+        "name": "kv-preflight",
+        "target_device": "cpu",
+        "capabilities": {
+            "device_types": ["cpu"],
+            "dtypes": ["float32", "int8"],
+            "max_rank": 8,
+            "features": features,
+        },
+        "command": [
+            "{python}",
+            str(ROOT / "tests" / "fixtures" / "adapters" / "copy_engine.py"),
+            "{testcase}",
+            "{output}",
+        ],
+    }
+    path = tmp_path / "kv-adapter.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return EngineAdapter.load(path)
+
+
+def test_quantization_features_register_fp8_and_kv_cache_tokens() -> None:
+    from inferref.contracts.schema import FEATURE_VOCABULARY
+    from inferref.quantization.artifacts import QUANTIZATION_FEATURES, feature
+    from inferref.quantization.spec import QuantizationSpec
+
+    for token in (
+        "quantization/kv-cache/v1",
+        "quantization/scaled-fp8-e4m3fn/v1/per_tensor",
+        "quantization/scaled-fp8-e4m3fn/v1/per_axis",
+        "quantization/scaled-fp8-e4m3fn/v1/per_group",
+    ):
+        assert token in QUANTIZATION_FEATURES
+        assert token in FEATURE_VOCABULARY
+    assert "quantization/scaled-fp8-e5m2/v1/per_tensor" not in QUANTIZATION_FEATURES
+    spec = QuantizationSpec(
+        logical_shape=(1, 2, 4, 8),
+        scale_value_id=1,
+        scheme="scaled-fp8-e4m3fn/v1",
+        storage_dtype="float8_e4m3fn",
+    )
+    assert feature(spec) == "quantization/scaled-fp8-e4m3fn/v1/per_tensor"
+    # Existing affine derived tokens remain registered.
+    assert "quantization/affine-int8/v1/per_axis" in QUANTIZATION_FEATURES
+
+
+def test_missing_kv_cache_feature_fails_preflight_without_launch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from inferref.contracts import contract_requirements
+
+    root = _quantized_sdpa_testcase(tmp_path / "case")
+    validation = validate_testcase(root)
+    assert validation.valid, validation.to_dict()
+    manifest = validation.manifest
+    requirements = contract_requirements(manifest, "attention/sdpa-gqa-quant-kv/v1")
+    assert requirements["features"] == [
+        "quantization/affine-int8/v1/per_tensor",
+        "quantization/kv-cache/v1",
+    ]
+    assert requirements["dtypes"] == ["float32", "int8"]
+
+    engine = _kv_adapter(
+        tmp_path, ["quantization/affine-int8/v1/per_tensor"]
+    )
+    assert engine.capabilities is not None
+    issues = engine.capabilities.contract_incompatibilities(
+        "attention/sdpa-gqa-quant-kv/v1", requirements
+    )
+    assert {"kind": "contract_feature", "contract": "attention/sdpa-gqa-quant-kv/v1",
+            "required": "quantization/kv-cache/v1"} in issues
+
+    monkeypatch.setattr(
+        "inferref.agent.executor.subprocess.Popen",
+        lambda *a, **k: pytest.fail("preflight must not launch the engine"),
+    )
+    result = execute_adapter(root, engine, tmp_path / "runs")
+    assert result["status"] == "unsupported"
+    assert result["capability_status"] == "unsupported"
+    assert any(
+        item.get("required") == "quantization/kv-cache/v1"
+        for item in result["unsupported"]
+    )
+    assert not (tmp_path / "runs").exists()
+
+    derived_missing = _kv_adapter(tmp_path, ["quantization/kv-cache/v1"])
+    assert derived_missing.capabilities is not None
+    derived_issues = derived_missing.capabilities.contract_incompatibilities(
+        "attention/sdpa-gqa-quant-kv/v1", requirements
+    )
+    assert {
+        "kind": "contract_feature",
+        "contract": "attention/sdpa-gqa-quant-kv/v1",
+        "required": "quantization/affine-int8/v1/per_tensor",
+    } in derived_issues
+    derived_result = execute_adapter(root, derived_missing, tmp_path / "runs-derived")
+    assert derived_result["status"] == "unsupported"
+    assert not (tmp_path / "runs-derived").exists()
+
+    full = _kv_adapter(
+        tmp_path,
+        [
+            "quantization/affine-int8/v1/per_tensor",
+            "quantization/kv-cache/v1",
+        ],
+    )
+    assert full.capabilities is not None
+    assert full.capabilities.contract_incompatibilities(
+        "attention/sdpa-gqa-quant-kv/v1", requirements
+    ) == []

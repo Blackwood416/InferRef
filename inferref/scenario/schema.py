@@ -101,6 +101,17 @@ class ScenarioStep:
 
 
 @dataclass(frozen=True)
+class ScenarioDrift:
+    """Optional reference-vs-engine drift tracking configuration."""
+
+    reference: str
+    states: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"reference": self.reference, "states": list(self.states)}
+
+
+@dataclass(frozen=True)
 class Scenario:
     #: Scenario root directory as the caller supplied it (used in reports).
     id: str
@@ -110,6 +121,7 @@ class Scenario:
     state: tuple[ScenarioState, ...] = ()
     outputs: tuple[ScenarioOutput, ...] = ()
     steps: tuple[ScenarioStep, ...] = ()
+    drift: ScenarioDrift | None = None
 
     @property
     def root(self) -> Path:
@@ -128,6 +140,8 @@ class Scenario:
             manifest["state"] = {item.name: item.to_dict() for item in self.state}
         if self.outputs:
             manifest["outputs"] = {item.name: item.to_dict() for item in self.outputs}
+        if self.drift is not None:
+            manifest["drift"] = self.drift.to_dict()
         manifest["steps"] = [step.to_dict(self.root) for step in self.steps]
         return manifest
 
@@ -216,6 +230,7 @@ def load_scenario(path: str | Path) -> Scenario:
                     f"state.{slot.name}.init",
                 )
             )
+    drift = _drift(data, root, state, issues)
     steps = _steps(data, root, inputs, state, outputs, issues)
     if issues:
         raise ScenarioError(issues)
@@ -227,6 +242,7 @@ def load_scenario(path: str | Path) -> Scenario:
         state=state,
         outputs=outputs,
         steps=steps,
+        drift=drift,
     )
 
 
@@ -377,6 +393,93 @@ def _value_map(
         else:
             records.append(cls(name=name, kind=kind))
     return tuple(records)
+
+
+def _drift(
+    data: dict[str, Any],
+    root: Path,
+    state: tuple[ScenarioState, ...],
+    issues: list[dict[str, Any]],
+) -> ScenarioDrift | None:
+    raw = data.get("drift")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        issues.append(_issue("scenario_invalid_manifest", "drift must be an object", "drift"))
+        return None
+    unknown = sorted(set(raw) - {"reference", "states"}, key=str)
+    if unknown:
+        issues.append(
+            _issue(
+                "scenario_invalid_manifest",
+                f"drift has unknown field(s): {', '.join(unknown)}",
+                "drift",
+            )
+        )
+    reference = raw.get("reference")
+    if not isinstance(reference, str) or not reference:
+        issues.append(
+            _issue(
+                "scenario_invalid_manifest",
+                "drift.reference must be a non-empty relative string",
+                "drift.reference",
+            )
+        )
+        reference = None
+    else:
+        try:
+            resolve_contained_path(root, reference, kind="scenario drift reference")
+        except PathBoundaryError as exc:
+            issues.append(_issue("scenario_path_escape", str(exc), "drift.reference"))
+            reference = None
+    state_names = {item.name for item in state}
+    raw_states = raw.get("states")
+    states: tuple[str, ...] = ()
+    if raw_states is None:
+        states = tuple(item.name for item in state)
+    elif not isinstance(raw_states, list) or not all(
+        isinstance(item, str) for item in raw_states
+    ):
+        issues.append(
+            _issue(
+                "scenario_invalid_manifest",
+                "drift.states must be a string array",
+                "drift.states",
+            )
+        )
+    elif not raw_states:
+        issues.append(
+            _issue(
+                "scenario_invalid_manifest",
+                "drift.states must not be empty when present",
+                "drift.states",
+            )
+        )
+    else:
+        seen: set[str] = set()
+        for index, name in enumerate(raw_states):
+            where = f"drift.states[{index}]"
+            if name not in state_names:
+                issues.append(
+                    _issue(
+                        "scenario_invalid_manifest",
+                        f"drift state {name!r} is not a declared state slot",
+                        where,
+                    )
+                )
+            elif name in seen:
+                issues.append(
+                    _issue(
+                        "scenario_invalid_manifest",
+                        f"duplicate drift state {name!r}",
+                        where,
+                    )
+                )
+            seen.add(name)
+        states = tuple(raw_states)
+    if reference is None:
+        return None
+    return ScenarioDrift(reference=reference, states=states)
 
 
 def _steps(
@@ -767,6 +870,7 @@ __all__ = [
     "SCENARIO_FORMAT_VERSION",
     "SCENARIO_MANIFEST",
     "Scenario",
+    "ScenarioDrift",
     "ScenarioError",
     "ScenarioInput",
     "ScenarioOutput",

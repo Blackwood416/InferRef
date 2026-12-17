@@ -378,3 +378,123 @@ print("scenario-without-torch: ok")
     )
     assert result.returncode == 0, result.stderr
     assert "scenario-without-torch: ok" in result.stdout
+
+
+def _drift_scenario(
+    tmp_path: Path,
+    *,
+    transform=None,
+    missing_step: str | None = None,
+    states: list[str] | None = None,
+) -> Path:
+    import shutil
+
+    import numpy as np
+
+    scenario = tmp_path / "drift-scenario"
+    shutil.copytree(SCENARIO_FIXTURE, scenario)
+    manifest = json.loads((scenario / "scenario.json").read_text(encoding="utf-8"))
+    drift: dict = {"reference": "drift_reference"}
+    if states is not None:
+        drift["states"] = states
+    manifest["drift"] = drift
+    (scenario / "scenario.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    reference_root = scenario / "drift_reference" / "steps"
+    for step in manifest["steps"]:
+        outputs = step.get("bindings", {}).get("outputs", {})
+        for role, target in outputs.items():
+            if not target.startswith("state."):
+                continue
+            state = target[len("state.") :]
+            if states is not None and state not in states:
+                continue
+            source = scenario / step["testcase"] / "reference" / f"{role}.irtensor"
+            array = codec.read(source).as_float32().astype(np.float32)
+            if transform is not None:
+                array = transform(step["id"], state, array)
+            codec.write_array(reference_root / step["id"] / f"{state}.irtensor", array)
+    if missing_step is not None:
+        (reference_root / missing_step / "kv.irtensor").unlink()
+    return scenario
+
+
+def test_scenario_drift_metrics_match_float64_oracle(tmp_path: Path) -> None:
+    import numpy as np
+
+    offsets = {"prefill": 1.0, "decode-0": 2.0, "decode-1": 3.0}
+    scenario = _drift_scenario(
+        tmp_path,
+        transform=lambda step_id, _state, array: array + np.float32(offsets[step_id]),
+    )
+    report = run_scenario(scenario, _adapter(tmp_path), tmp_path / "runs")
+    assert report["status"] == "pass"
+    assert len(report["steps"]) == 3
+    for step in report["steps"]:
+        state = step["drift"]["kv"]
+        assert set(state) == {"cosine_similarity", "max_abs_error", "l2_drift"}
+        reference = codec.read(
+            scenario / "drift_reference" / "steps" / step["id"] / "kv.irtensor"
+        ).as_float32()
+        # The state slot after each step is the testcase reference output.
+        engine = codec.read(
+            scenario / "cases" / step["id"] / "reference" / "cache_out.irtensor"
+        ).as_float32()
+        left = engine.astype(np.float64).reshape(-1)
+        right = reference.astype(np.float64).reshape(-1)
+        expected_cos = float(
+            np.dot(left, right)
+            / (np.linalg.norm(left) * np.linalg.norm(right))
+        )
+        expected_max = float(np.max(np.abs(engine - reference)))
+        expected_l2 = float(np.sqrt(np.sum((left - right) ** 2)))
+        assert state["cosine_similarity"] == pytest.approx(expected_cos)
+        assert state["max_abs_error"] == pytest.approx(expected_max)
+        assert state["l2_drift"] == pytest.approx(expected_l2)
+        assert "diagnostic" not in state
+
+
+def test_scenario_drift_nonfinite_reports_null_metrics_and_diagnostic(
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+
+    def corrupt(step_id, _state, array):
+        if step_id == "decode-0":
+            array = array.copy()
+            array.reshape(-1)[0] = np.nan
+        return array
+
+    scenario = _drift_scenario(tmp_path, transform=corrupt)
+    report = run_scenario(scenario, _adapter(tmp_path), tmp_path / "runs")
+    assert report["status"] == "pass"
+    by_id = {step["id"]: step for step in report["steps"]}
+    broken = by_id["decode-0"]["drift"]["kv"]
+    assert broken["cosine_similarity"] is None
+    assert broken["max_abs_error"] is None
+    assert broken["l2_drift"] is None
+    assert broken["diagnostic"]["code"] == "scenario_drift_nonfinite"
+    assert by_id["prefill"]["drift"]["kv"]["cosine_similarity"] == pytest.approx(1.0)
+    assert by_id["prefill"]["drift"]["kv"]["max_abs_error"] == 0.0
+
+
+def test_scenario_drift_missing_reference_fails_closed(tmp_path: Path) -> None:
+    from inferref.scenario import ScenarioError
+
+    scenario = _drift_scenario(tmp_path, missing_step="decode-0")
+    report = run_scenario(scenario, _adapter(tmp_path), tmp_path / "runs")
+    assert report["status"] == "error"
+    assert report["accepted"] is False
+    assert [step["id"] for step in report["steps"]] == ["prefill", "decode-0"]
+    error = report["steps"][-1]["run"]["scenario_error"]
+    assert error["code"] == "scenario_drift_reference_missing"
+    with pytest.raises(ScenarioError) as excinfo:
+        run_scenario(
+            scenario, _adapter(tmp_path), tmp_path / "runs-fail-fast", fail_fast=True
+        )
+    assert excinfo.value.issues[0]["code"] == "scenario_drift_reference_missing"
+
+
+def test_scenario_without_drift_has_no_drift_fields(tmp_path: Path) -> None:
+    report = run_scenario(SCENARIO_FIXTURE, _adapter(tmp_path), tmp_path / "runs")
+    assert report["status"] == "pass"
+    assert all("drift" not in step for step in report["steps"])

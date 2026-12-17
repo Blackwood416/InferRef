@@ -69,10 +69,12 @@ def _nf4() -> QuantizationSpec:
 def test_registry_covers_builtin_engine_contracts() -> None:
     assert {contract.id for contract in EXECUTABLE_CONTRACTS} == {
         "attention/sdpa-gqa/v1",
+        "attention/sdpa-gqa-quant-kv/v1",
         "rmsnorm/last-dim/v1",
         "rope/rotate-half/v1",
         "kv-cache/append/v1",
         "kv-cache/indexed-update/v1",
+        "kv-cache/quantized-append/v1",
         "linear/affine-int8/v1",
         "linear/affine-int8-bias/v1",
         "linear/affine-w4a16/v1",
@@ -109,6 +111,23 @@ def test_registry_covers_builtin_engine_contracts() -> None:
     assert get_contract("swiglu/mlp/v1").outputs == ("y",)
     assert get_contract("attention/sdpa-gqa/v1").inputs == ("query", "key", "value")
     assert get_contract("attention/sdpa-gqa/v1").outputs == ("attn_output",)
+    assert get_contract("kv-cache/quantized-append/v1").inputs == (
+        "cache_k_in",
+        "cache_v_in",
+        "new_k",
+        "new_v",
+        "position",
+    )
+    assert get_contract("kv-cache/quantized-append/v1").outputs == (
+        "cache_k_out",
+        "cache_v_out",
+    )
+    assert get_contract("attention/sdpa-gqa-quant-kv/v1").inputs == (
+        "query",
+        "cache_k",
+        "cache_v",
+    )
+    assert get_contract("attention/sdpa-gqa-quant-kv/v1").outputs == ("attn_output",)
     assert get_contract("softmax/last-dim/v1") is None
 
 
@@ -743,3 +762,248 @@ def test_sdpa_validator_rejects_bad_grouping_ranks_and_dtypes() -> None:
     ):
         issues = contract_boundary_issues("attention/sdpa-gqa/v1", inputs, outputs)
         assert any(message in issue for issue in issues), (outputs, issues)
+
+
+def _kv_spec(
+    logical_shape: tuple[int, ...] = (1, 2, 4, 8),
+    *,
+    scheme: str = "affine-int8/v1",
+    granularity: str = "per_tensor",
+    axis: int | None = None,
+    group_size: int | None = None,
+    zero_point_value_id: int | None = None,
+) -> QuantizationSpec:
+    storage = "float8_e4m3fn" if scheme == "scaled-fp8-e4m3fn/v1" else "int8"
+    return QuantizationSpec(
+        logical_shape=logical_shape,
+        scale_value_id=1,
+        zero_point_value_id=zero_point_value_id,
+        scheme=scheme,
+        storage_dtype=storage,
+        granularity=granularity,
+        axis=axis,
+        group_size=group_size,
+    )
+
+
+def _kv_inputs(
+    spec_k: QuantizationSpec | None = None,
+    spec_v: QuantizationSpec | None = None,
+) -> dict[str, dict[str, object]]:
+    spec_k = spec_k or _kv_spec()
+    spec_v = spec_v or spec_k
+    return {
+        "cache_k_in": _quantized(spec_k),
+        "cache_v_in": _quantized(spec_v),
+        "new_k": _tensor([1, 2, 2, 8], "float16"),
+        "new_v": _tensor([1, 2, 2, 8], "float16"),
+        "position": _tensor([], "int32"),
+    }
+
+
+def test_quantized_kv_append_validator_accepts_int8_and_fp8_granularities() -> None:
+    for spec in (
+        _kv_spec(),
+        _kv_spec(granularity="per_axis", axis=1),
+        _kv_spec(granularity="per_axis", axis=2),
+        _kv_spec(granularity="per_group", axis=3, group_size=3),
+        _kv_spec(scheme="scaled-fp8-e4m3fn/v1"),
+        _kv_spec(
+            scheme="scaled-fp8-e4m3fn/v1",
+            granularity="per_group",
+            axis=3,
+            group_size=3,
+        ),
+    ):
+        inputs = _kv_inputs(spec)
+        assert contract_input_issues("kv-cache/quantized-append/v1", inputs) == []
+        outputs = {
+            "cache_k_out": _quantized(spec),
+            "cache_v_out": _quantized(spec),
+        }
+        assert (
+            contract_boundary_issues("kv-cache/quantized-append/v1", inputs, outputs)
+            == []
+        )
+    asymmetric = _kv_spec(zero_point_value_id=2)
+    assert contract_input_issues(
+        "kv-cache/quantized-append/v1", _kv_inputs(asymmetric)
+    ) == []
+
+
+def test_quantized_kv_append_validator_rejects_shapes_dtypes_position_and_axes() -> None:
+    inputs = _kv_inputs()
+    cases = [
+        ({"new_k": _tensor([1, 2, 2, 4], "float16")}, "batch, kv_heads, and head_dim must match cache"),
+        ({"new_k": _tensor([1, 2, 0, 8], "float16")}, "must have positive"),
+        ({"new_k": _tensor([1, 2, 2, 8], "float32")}, "new_k and new_v dtypes must match"),
+        ({"new_k": _tensor([1, 2, 2, 8], "float64")}, "new_k dtype must be float16"),
+        ({"position": _tensor([2], "int32")}, "position must be a scalar tensor"),
+        ({"position": _tensor([], "float32")}, "position must have dtype int32 or int64"),
+        ({"cache_v_in": _quantized(_kv_spec((1, 2, 5, 8)))}, "cache_k_in and cache_v_in shapes must match"),
+        ({"cache_k_in": _quantized(_kv_spec((1, 2, 0, 8)))}, "must have positive"),
+    ]
+    for overrides, message in cases:
+        issues = contract_input_issues(
+            "kv-cache/quantized-append/v1", {**inputs, **overrides}
+        )
+        assert any(message in issue for issue in issues), (overrides, issues)
+
+    for spec, message in (
+        (_kv_spec(granularity="per_axis", axis=0), "per_axis must use axis 1 (per_head) or axis 2 (per_token)"),
+        (_kv_spec(granularity="per_group", axis=1, group_size=2), "per_group must use axis 3"),
+    ):
+        issues = contract_input_issues(
+            "kv-cache/quantized-append/v1", _kv_inputs(spec)
+        )
+        assert any(message in issue for issue in issues), (spec, issues)
+
+
+def test_quantized_kv_append_relation_requires_identical_shapes_dtypes_and_descriptor() -> None:
+    spec = _kv_spec(granularity="per_axis", axis=2)
+    inputs = _kv_inputs(spec)
+    outputs = {
+        "cache_k_out": _quantized(spec),
+        "cache_v_out": _quantized(spec),
+    }
+    assert contract_boundary_issues("kv-cache/quantized-append/v1", inputs, outputs) == []
+    # Dynamic parameter value IDs may change while the descriptor stays the same.
+    updated = _kv_spec(granularity="per_axis", axis=2)
+    updated = QuantizationSpec(
+        logical_shape=updated.logical_shape,
+        scale_value_id=10,
+        scheme=updated.scheme,
+        storage_dtype=updated.storage_dtype,
+        granularity=updated.granularity,
+        axis=updated.axis,
+    )
+    dynamic_outputs = {
+        "cache_k_out": _quantized(updated),
+        "cache_v_out": _quantized(updated),
+    }
+    assert (
+        contract_boundary_issues("kv-cache/quantized-append/v1", inputs, dynamic_outputs)
+        == []
+    )
+    for bad_outputs, message in (
+        (
+            {
+                "cache_k_out": _quantized(_kv_spec((1, 2, 5, 8))),
+                "cache_v_out": _quantized(spec),
+            },
+            "cache_k_out.shape must equal cache_k_in.shape",
+        ),
+        (
+            {
+                "cache_k_out": _quantized(_kv_spec(granularity="per_axis", axis=1)),
+                "cache_v_out": _quantized(spec),
+            },
+            "quantization descriptor must match",
+        ),
+        (
+            {
+                "cache_k_out": {**_quantized(spec), "dtype": "float16"},
+                "cache_v_out": _quantized(spec),
+            },
+            "cache_k_out.dtype must equal cache_k_in.dtype",
+        ),
+    ):
+        issues = contract_boundary_issues("kv-cache/quantized-append/v1", inputs, bad_outputs)
+        assert any(message in issue for issue in issues), (bad_outputs, issues)
+
+
+def _sdpa_quant_inputs(spec: QuantizationSpec | None = None) -> dict[str, dict[str, object]]:
+    spec = spec or _kv_spec()
+    return {
+        "query": _tensor([1, 8, 3, 8], "float16"),
+        "cache_k": _quantized(spec),
+        "cache_v": _quantized(spec),
+    }
+
+
+def test_sdpa_quant_kv_validator_accepts_gqa_mask_and_scale_extras() -> None:
+    for kv_heads in (8, 2, 1):
+        spec = _kv_spec((1, kv_heads, 4, 8))
+        inputs = _sdpa_quant_inputs(spec)
+        assert contract_input_issues("attention/sdpa-gqa-quant-kv/v1", inputs) == []
+        assert (
+            contract_boundary_issues(
+                "attention/sdpa-gqa-quant-kv/v1",
+                inputs,
+                {"attn_output": _tensor([1, 8, 3, 8], "float16")},
+            )
+            == []
+        )
+    fp8 = _kv_spec(
+        scheme="scaled-fp8-e4m3fn/v1",
+        granularity="per_group",
+        axis=3,
+        group_size=3,
+    )
+    inputs = {
+        **_sdpa_quant_inputs(fp8),
+        "attention_mask": _tensor([1, 1, 3, 4], "bool"),
+        "scale": _tensor([], "float32"),
+    }
+    assert contract_input_issues("attention/sdpa-gqa-quant-kv/v1", inputs) == []
+
+
+def test_sdpa_quant_kv_validator_rejects_bad_grouping_mask_scale_and_outputs() -> None:
+    inputs = _sdpa_quant_inputs(_kv_spec((1, 3, 4, 8)))
+    assert any(
+        "query heads must be a multiple of cache kv_heads" in issue
+        for issue in contract_input_issues("attention/sdpa-gqa-quant-kv/v1", inputs)
+    )
+    good = _sdpa_quant_inputs()
+    cases = [
+        ({"query": _tensor([1, 8, 3, 4], "float16")}, "query and cache head dimensions must match"),
+        ({"cache_v": _quantized(_kv_spec((1, 2, 5, 8)))}, "cache_k and cache_v shapes must match"),
+        ({"attention_mask": _tensor([1, 1, 3, 5], "bool")}, "attention_mask must be broadcastable"),
+        ({"attention_mask": _tensor([1, 1, 3, 4], "float32")}, "attention_mask must have dtype bool"),
+        ({"scale": _tensor([2], "float32")}, "scale must be a scalar tensor"),
+        ({"scale": _tensor([], "int32")}, "scale dtype must be"),
+    ]
+    for overrides, message in cases:
+        issues = contract_input_issues(
+            "attention/sdpa-gqa-quant-kv/v1", {**good, **overrides}
+        )
+        assert any(message in issue for issue in issues), (overrides, issues)
+    for outputs, message in (
+        ({"attn_output": _tensor([1, 8, 4, 8], "float16")}, "attn_output.shape must equal query.shape"),
+        ({"attn_output": _tensor([1, 8, 3, 8], "float32")}, "attn_output.dtype must equal query.dtype"),
+    ):
+        issues = contract_boundary_issues("attention/sdpa-gqa-quant-kv/v1", good, outputs)
+        assert any(message in issue for issue in issues), (outputs, issues)
+
+
+def test_quantized_kv_contract_requirements_include_kv_and_derived_tokens() -> None:
+    spec = _kv_spec(
+        scheme="scaled-fp8-e4m3fn/v1",
+        granularity="per_group",
+        axis=3,
+        group_size=3,
+    )
+    inputs = _kv_inputs(spec)
+    manifest = {
+        "inputs": [
+            {"name": "cache_k_in", **inputs["cache_k_in"], "stride": []},
+            {"name": "cache_v_in", **inputs["cache_v_in"], "stride": []},
+            {"name": "new_k", **inputs["new_k"], "stride": []},
+            {"name": "new_v", **inputs["new_v"], "stride": []},
+            {"name": "position", **inputs["position"], "stride": []},
+        ],
+        "outputs": [
+            {"name": "cache_k_out", **_quantized(spec), "stride": []},
+            {"name": "cache_v_out", **_quantized(spec), "stride": []},
+        ],
+        "quantization_parameters": [
+            {"value_id": 1, "dtype": "float32", "shape": [1, 2, 4, 3], "stride": []}
+        ],
+        "nodes": [],
+    }
+    requirements = contract_requirements(manifest, "kv-cache/quantized-append/v1")
+    assert requirements["features"] == [
+        "multiple_outputs",
+        "quantization/kv-cache/v1",
+        "quantization/scaled-fp8-e4m3fn/v1/per_group",
+    ]

@@ -312,3 +312,58 @@ def test_cli_scenario_validate_exit_codes(tmp_path: Path, capsys) -> None:
     manifest["format"] = "not-a-scenario"
     _write(scenario, manifest)
     assert main(["scenario", "validate", str(scenario), "--json"]) == EXIT_FAIL
+
+
+def test_manifest_without_drift_is_unchanged(tmp_path: Path) -> None:
+    scenario = _fixture(tmp_path)
+    loaded = load_scenario(scenario)
+    assert loaded.drift is None
+    assert "drift" not in loaded.to_dict()
+    assert loaded.to_dict()["format_version"] == "0.1"
+
+
+def test_manifest_drift_defaults_to_all_state_slots_and_roundtrips(tmp_path: Path) -> None:
+    scenario = _fixture(tmp_path)
+    data = _manifest(scenario)
+    data["drift"] = {"reference": "drift_reference"}
+    _write(scenario, data)
+    loaded = load_scenario(scenario)
+    assert loaded.drift is not None
+    assert loaded.drift.reference == "drift_reference"
+    assert loaded.drift.states == ("kv",)
+    assert loaded.to_dict()["drift"] == {
+        "reference": "drift_reference",
+        "states": ["kv"],
+    }
+    assert validate_scenario(str(scenario))["schema_valid"] is True
+
+    data["drift"] = {"reference": "drift_reference", "states": ["kv"]}
+    _write(scenario, data)
+    assert load_scenario(scenario).drift.states == ("kv",)
+
+
+@pytest.mark.parametrize(
+    ("drift", "code"),
+    [
+        ("drift_reference", "scenario_invalid_manifest"),
+        ({"reference": "drift_reference", "extra": 1}, "scenario_invalid_manifest"),
+        ({}, "scenario_invalid_manifest"),
+        ({"reference": ""}, "scenario_invalid_manifest"),
+        ({"reference": "../outside"}, "scenario_path_escape"),
+        ({"reference": "drift_reference", "states": "kv"}, "scenario_invalid_manifest"),
+        ({"reference": "drift_reference", "states": []}, "scenario_invalid_manifest"),
+        ({"reference": "drift_reference", "states": ["nope"]}, "scenario_invalid_manifest"),
+        ({"reference": "drift_reference", "states": ["kv", "kv"]}, "scenario_invalid_manifest"),
+    ],
+)
+def test_validate_rejects_malformed_drift_manifests(
+    tmp_path: Path, drift: object, code: str
+) -> None:
+    scenario = _fixture(tmp_path)
+    data = _manifest(scenario)
+    data["drift"] = drift
+    _write(scenario, data)
+    report = validate_scenario(str(scenario))
+    assert report["schema_valid"] is False
+    assert report["status"] == "fail"
+    assert code in _codes(report)

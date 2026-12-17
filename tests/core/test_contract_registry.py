@@ -407,9 +407,11 @@ def test_generated_validators_split_input_and_mixed_relations() -> None:
 
 def test_builtins_are_always_registered_in_sorted_order() -> None:
     assert [entry.id for entry in contract_list()] == [
+        "attention/sdpa-gqa-quant-kv/v1",
         "attention/sdpa-gqa/v1",
         "kv-cache/append/v1",
         "kv-cache/indexed-update/v1",
+        "kv-cache/quantized-append/v1",
         "linear/affine-int8-bias/v1",
         "linear/affine-int8/v1",
         "linear/affine-w4a16-bf16/v1",
@@ -422,9 +424,11 @@ def test_builtins_are_always_registered_in_sorted_order() -> None:
         "swiglu/mlp/v1",
     ]
     assert [contract.id for contract in EXECUTABLE_CONTRACTS] == [
+        "attention/sdpa-gqa-quant-kv/v1",
         "attention/sdpa-gqa/v1",
         "kv-cache/append/v1",
         "kv-cache/indexed-update/v1",
+        "kv-cache/quantized-append/v1",
         "linear/affine-int8-bias/v1",
         "linear/affine-int8/v1",
         "linear/affine-w4a16-bf16/v1",
@@ -462,10 +466,12 @@ def test_plugin_discovery_loads_and_lists_deterministically(
     assert get_contract("swiglu/fused/v1").inputs == ("x", "gate")
     assert get_contract("gated-deltanet/step/v1").outputs == ("state_out",)
     entries = contract_list()
-    assert [entry.id for entry in entries][:13] == [
+    assert [entry.id for entry in entries][:15] == [
+        "attention/sdpa-gqa-quant-kv/v1",
         "attention/sdpa-gqa/v1",
         "kv-cache/append/v1",
         "kv-cache/indexed-update/v1",
+        "kv-cache/quantized-append/v1",
         "linear/affine-int8-bias/v1",
         "linear/affine-int8/v1",
         "linear/affine-w4a16-bf16/v1",
@@ -477,15 +483,17 @@ def test_plugin_discovery_loads_and_lists_deterministically(
         "rope/rotate-half/v1",
         "swiglu/mlp/v1",
     ]
-    assert [entry.id for entry in entries][13:] == [
+    assert [entry.id for entry in entries][15:] == [
         "gated-deltanet/step/v1",
         "swiglu/fused/v1",
     ]
     assert all(entry.status == "loaded" for entry in entries)
     assert set(REGISTRY) == {
+        "attention/sdpa-gqa-quant-kv/v1",
         "attention/sdpa-gqa/v1",
         "kv-cache/append/v1",
         "kv-cache/indexed-update/v1",
+        "kv-cache/quantized-append/v1",
         "linear/affine-int8-bias/v1",
         "linear/affine-int8/v1",
         "linear/affine-w4a16-bf16/v1",

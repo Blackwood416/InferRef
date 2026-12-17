@@ -13,6 +13,8 @@ FORMAT = "inferref-quantization"
 FORMAT_VERSION = "1.0"
 SCHEME = "affine-int8/v1"
 AFFINE_SCHEMES = {"affine-int8/v1": "int8", "affine-int4/v1": "int4", "affine-uint4/v1": "uint4"}
+#: Wave 1 minimal scaled-FP8 descriptor; e5m2 and per_block belong to M3.
+FP8_SCHEMES = {"scaled-fp8-e4m3fn/v1": "float8_e4m3fn"}
 _MAX_I64 = (1 << 63) - 1
 
 
@@ -40,7 +42,7 @@ def _integer(value: Any, name: str, *, minimum: int = 0) -> None:
 
 @dataclass(frozen=True, kw_only=True)
 class QuantizationSpec:
-    """Affine INT8/INT4/UINT4 or NF4 with explicit parameter references.
+    """Affine INT8/INT4/UINT4, NF4, or scaled FP8 with explicit parameter references.
 
     ``zero_point_value_id=None`` explicitly means a symmetric zero point of 0.
     IDs are immutable tensor value IDs, not filenames or runtime addresses.
@@ -66,9 +68,15 @@ class QuantizationSpec:
 
     def __post_init__(self) -> None:
         nf4 = self.scheme == "nf4/v1"
-        if not isinstance(self.scheme, str) or self.scheme not in AFFINE_SCHEMES and not nf4:
+        fp8 = isinstance(self.scheme, str) and self.scheme in FP8_SCHEMES
+        if not isinstance(self.scheme, str) or (
+            self.scheme not in AFFINE_SCHEMES and not nf4 and not fp8
+        ):
             raise QuantizationError(f"unsupported scheme: {self.scheme!r}")
-        if self.storage_dtype != ("uint4" if nf4 else AFFINE_SCHEMES[self.scheme]):
+        expected_storage = (
+            "uint4" if nf4 else FP8_SCHEMES[self.scheme] if fp8 else AFFINE_SCHEMES[self.scheme]
+        )
+        if self.storage_dtype != expected_storage:
             raise QuantizationError(f"unsupported storage_dtype {self.storage_dtype!r} for {self.scheme}")
         for name, supported in (
             ("compute_dtype", "float32"), ("rounding", "none" if nf4 else "nearest_even"),
@@ -88,6 +96,30 @@ class QuantizationSpec:
             if self.zero_point_value_id is not None or self.axis is not None or self.granularity != "per_block":
                 raise QuantizationError("NF4 requires per_block granularity, null axis and null zero point")
             _integer(self.group_size, "group_size", minimum=1)
+            return
+        if fp8:
+            if self.zero_point_value_id is not None:
+                raise QuantizationError("scaled FP8 requires a null zero point")
+            if self.codebook_value_id is not None or self.codebook is not None:
+                raise QuantizationError("scaled FP8 cannot declare a codebook")
+            if self.granularity not in ("per_tensor", "per_axis", "per_group"):
+                raise QuantizationError(f"unsupported granularity: {self.granularity!r}")
+            if self.granularity == "per_tensor":
+                if self.axis is not None or self.group_size is not None:
+                    raise QuantizationError("per_tensor requires axis=null and group_size=null")
+            elif self.granularity == "per_axis":
+                if type(self.axis) is not int or self.axis not in (1, 2):
+                    raise QuantizationError("scaled FP8 per_axis requires axis 1 or 2")
+                if self.group_size is not None:
+                    raise QuantizationError("per_axis requires group_size=null")
+                if self.axis >= len(self.logical_shape):
+                    raise QuantizationError("axis must be less than the logical rank")
+            else:
+                if type(self.axis) is not int or self.axis != 3:
+                    raise QuantizationError("scaled FP8 per_group requires axis 3")
+                if self.axis >= len(self.logical_shape):
+                    raise QuantizationError("axis must be less than the logical rank")
+                _integer(self.group_size, "group_size", minimum=1)
             return
         if self.codebook_value_id is not None or self.codebook is not None:
             raise QuantizationError("affine quantization cannot declare a codebook")
@@ -112,7 +144,8 @@ class QuantizationSpec:
 
     @property
     def code_range(self) -> tuple[int, int]:
-        return {"int8": (-128, 127), "int4": (-8, 7), "uint4": (0, 15)}[self.storage_dtype]
+        return {"int8": (-128, 127), "int4": (-8, 7), "uint4": (0, 15),
+                "float8_e4m3fn": (0, 255)}[self.storage_dtype]
 
     @property
     def zero_point_dtype(self) -> str:

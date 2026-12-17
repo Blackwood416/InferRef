@@ -12,10 +12,11 @@ from collections.abc import Mapping
 
 import numpy as np
 
-from inferref.quantization.spec import QuantizationError, QuantizationSpec
+from inferref.quantization.spec import FP8_SCHEMES, QuantizationError, QuantizationSpec
 from inferref.tensor.codec import TensorView, encode
 from inferref.tensor.dtype_numpy import (
     bfloat16_bytes_to_float32,
+    float8_bytes_to_float32,
     float32_to_bfloat16_bytes,
     numpy_dtype_for,
 )
@@ -65,6 +66,8 @@ def _parameters(
         raise QuantizationError("spec must be a validated QuantizationSpec")
     if spec.scheme == "nf4/v1":
         raise QuantizationError("NF4 is a codebook scheme, not affine quantization")
+    if spec.scheme in FP8_SCHEMES:
+        raise QuantizationError("scaled FP8 is not affine quantization")
     scale = _parameter(values, spec.scale_value_id, "float32", spec.parameter_shape, "scale")
     if not np.all(np.isfinite(scale) & (scale > 0)):
         raise QuantizationError("scale values must be finite and strictly positive")
@@ -109,11 +112,48 @@ def dequantize_affine(
         raise QuantizationError("dequantization overflow in float32") from None
 
 
+def _fp8_parameters(spec: QuantizationSpec, values: Mapping[int, TensorView]) -> np.ndarray:
+    if not isinstance(spec, QuantizationSpec):
+        raise QuantizationError("spec must be a validated QuantizationSpec")
+    if spec.scheme not in FP8_SCHEMES:
+        raise QuantizationError("scaled FP8 requires scaled-fp8-e4m3fn/v1")
+    if spec.zero_point_value_id is not None or spec.codebook_value_id is not None:
+        raise QuantizationError("scaled FP8 supports only symmetric scale multiplication")
+    scale = _parameter(values, spec.scale_value_id, "float32", spec.parameter_shape, "scale")
+    if not np.all(np.isfinite(scale) & (scale > 0)):
+        raise QuantizationError("scale values must be finite and strictly positive")
+    return _expand(scale, spec)
+
+
+def dequantize_fp8(
+    codes: TensorView, spec: QuantizationSpec, *, values: Mapping[int, TensorView],
+) -> np.ndarray:
+    """Decode E4M3FN codes and multiply by broadcast scale in float32.
+
+    Non-finite decoded codes and non-positive scales fail closed.
+    """
+    scale = _fp8_parameters(spec, values)
+    raw = _tensor(codes, "float8_e4m3fn", spec.logical_shape, "codes")
+    decoded = float8_bytes_to_float32(raw, "float8_e4m3fn")
+    if not np.all(np.isfinite(decoded)):
+        raise QuantizationError("FP8 codes must decode to finite values")
+    try:
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            result = np.asarray(decoded * scale, dtype=np.float32)
+    except FloatingPointError:
+        raise QuantizationError("FP8 dequantization overflow in float32") from None
+    if not np.all(np.isfinite(result)):
+        raise QuantizationError("FP8 dequantization produced nonfinite float32")
+    return result
+
+
 def validate_parameters(spec, values):
     if spec.scheme == "nf4/v1":
         from inferref.quantization.nf4 import nf4_parameters
 
         return nf4_parameters(spec, values)
+    if spec.scheme in FP8_SCHEMES:
+        return _fp8_parameters(spec, values)
     return _parameters(spec, values)
 
 
@@ -123,6 +163,8 @@ def dequantize(codes, spec, *, values):
         from inferref.quantization.nf4 import dequantize_nf4
 
         return dequantize_nf4(codes, spec, values=values)
+    if spec.scheme in FP8_SCHEMES:
+        return dequantize_fp8(codes, spec, values=values)
     return dequantize_affine(codes, spec, values=values)
 
 

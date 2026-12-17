@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from inferref.agent.adapter import execute_adapter
 from inferref.agent.protocol import AgentProtocolError, EngineAdapter
 from inferref.compare.compare import compare_tensors
@@ -94,6 +96,8 @@ def run_scenario(
         if stop:
             break
         try:
+            if loaded.drift is not None:
+                _require_drift_reference_files(loaded, step)
             record = _run_step(
                 loaded,
                 step,
@@ -110,6 +114,8 @@ def run_scenario(
                 strict_layout=strict_layout,
                 first_failure=first_failure,
             )
+            if loaded.drift is not None:
+                record["drift"] = _compute_step_drift(loaded, step, state_slots)
         except ScenarioError as exc:
             if fail_fast:
                 raise
@@ -126,6 +132,11 @@ def run_scenario(
         ):
             stop = True
         if record["state_status"] == "state_missing":
+            stop = True
+        if (
+            record.get("run", {}).get("scenario_error", {}).get("code")
+            == "scenario_drift_reference_missing"
+        ):
             stop = True
         if state_mode == "engine" and record["status"] == "unsupported":
             stop = True
@@ -157,6 +168,125 @@ def run_scenario(
 _STATE_FAILURE_STATUSES = frozenset(
     {"state_shape_mismatch", "state_dtype_mismatch", "state_mismatch"}
 )
+
+
+def _drift_reference_path(scenario: Scenario, step: ScenarioStep, state: str) -> Path:
+    assert scenario.drift is not None
+    reference_root = resolve_contained_path(
+        scenario.root,
+        scenario.drift.reference,
+        kind="scenario drift reference",
+    )
+    return resolve_contained_path(
+        reference_root,
+        f"steps/{step.id}/{state}.irtensor",
+        kind=f"scenario drift reference for {state!r}",
+    )
+
+
+def _require_drift_reference_files(scenario: Scenario, step: ScenarioStep) -> None:
+    """Fail closed before running a step when a drift reference is missing."""
+
+    if scenario.drift is None:
+        return
+    for state in scenario.drift.states:
+        path = _drift_reference_path(scenario, step, state)
+        if not path.is_file():
+            raise ScenarioError(
+                [
+                    {
+                        "code": "scenario_drift_reference_missing",
+                        "message": (
+                            f"missing drift reference tensor for step {step.id!r} "
+                            f"state {state!r}: "
+                            f"{scenario.drift.reference}/steps/{step.id}/{state}.irtensor"
+                        ),
+                        "where": f"steps[{step.id}].drift.{state}",
+                    }
+                ]
+            )
+
+
+def _read_float32_state(path: Path, code: str, label: str) -> np.ndarray:
+    try:
+        view = codec.read(path)
+    except (OSError, ValueError) as exc:
+        raise ScenarioError(
+            [{"code": code, "message": f"cannot read {label}: {exc}", "where": label}]
+        ) from exc
+    if view.dtype == "float32":
+        return np.asarray(view.data, dtype=np.float32)
+    if view.dtype in ("float16", "bfloat16"):
+        return view.as_float32()
+    raise ScenarioError(
+        [
+            {
+                "code": code,
+                "message": (
+                    f"{label} must be float32 (or a float tensor with a descriptor); "
+                    f"got {view.dtype}"
+                ),
+                "where": label,
+            }
+        ]
+    )
+
+
+def _drift_failure_entry(code: str, message: str) -> dict[str, Any]:
+    return {
+        "cosine_similarity": None,
+        "max_abs_error": None,
+        "l2_drift": None,
+        "diagnostic": {"code": code, "message": message},
+    }
+
+
+def _compute_step_drift(
+    scenario: Scenario, step: ScenarioStep, state_slots: dict[str, Path]
+) -> dict[str, Any]:
+    from inferref.quantization.kv_cache import drift_metrics
+
+    assert scenario.drift is not None
+    drift: dict[str, Any] = {}
+    for state in scenario.drift.states:
+        reference_path = _drift_reference_path(scenario, step, state)
+        reference = _read_float32_state(
+            reference_path,
+            "scenario_drift_reference_invalid",
+            f"drift reference steps/{step.id}/{state}",
+        )
+        slot_path = state_slots.get(state)
+        if slot_path is None or not slot_path.is_file():
+            drift[state] = _drift_failure_entry(
+                "scenario_drift_state_missing",
+                f"state slot {state!r} has no tensor after step {step.id!r}",
+            )
+            continue
+        engine = _read_float32_state(
+            slot_path,
+            "scenario_drift_state_invalid",
+            f"state slot {state!r} at step {step.id!r}",
+        )
+        if engine.shape != reference.shape:
+            drift[state] = _drift_failure_entry(
+                "scenario_drift_shape_mismatch",
+                (
+                    f"state {state!r} at step {step.id!r} has shape "
+                    f"{engine.shape}, drift reference has {reference.shape}"
+                ),
+            )
+            continue
+        metrics = drift_metrics(engine, reference)
+        if any(value is None for value in metrics.values()):
+            metrics["diagnostic"] = {
+                "code": "scenario_drift_nonfinite",
+                "message": (
+                    f"non-finite values in state {state!r} at step {step.id!r}; "
+                    "drift metrics are null"
+                ),
+            }
+        drift[state] = metrics
+    return drift
 
 
 def _reset_run_root(run_root: Path, runs_root: Path) -> None:

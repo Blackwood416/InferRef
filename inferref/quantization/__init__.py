@@ -1,4 +1,4 @@
-"""Explicit affine INT8/INT4 and NF4 semantics with lazy numerical imports."""
+"""Explicit affine INT8/INT4, NF4, and scaled FP8 semantics with lazy imports."""
 
 from typing import TYPE_CHECKING
 
@@ -9,10 +9,21 @@ if TYPE_CHECKING:
         import_bitsandbytes_nf4_projection,
         import_bitsandbytes_quant_state,
     )
+    from inferref.quantization.kv_cache import (
+        QuantizedAppendResult,
+        cosine_similarity,
+        drift_metrics,
+        encode_e4m3fn,
+        l2_drift,
+        max_abs_error,
+        quantized_append_reference,
+        sdpa_gqa_quant_kv_reference,
+    )
     from inferref.quantization.nf4 import dequantize_nf4, import_bitsandbytes_nf4
     from inferref.quantization.reference import (
         dequantize,
         dequantize_affine,
+        dequantize_fp8,
         linear_int4_bf16_reference,
         linear_int4_reference,
         linear_int8_reference,
@@ -38,7 +49,22 @@ def __getattr__(name: str):
         value = getattr(nf4, name)
         globals()[name] = value
         return value
-    if name in {"dequantize", "dequantize_affine", "linear_nf4_reference", "linear_int8_reference", "linear_int4_reference",
+    if name in {
+        "QuantizedAppendResult",
+        "cosine_similarity",
+        "drift_metrics",
+        "encode_e4m3fn",
+        "l2_drift",
+        "max_abs_error",
+        "quantized_append_reference",
+        "sdpa_gqa_quant_kv_reference",
+    }:
+        from inferref.quantization import kv_cache
+
+        value = getattr(kv_cache, name)
+        globals()[name] = value
+        return value
+    if name in {"dequantize", "dequantize_affine", "dequantize_fp8", "linear_nf4_reference", "linear_int8_reference", "linear_int4_reference",
                 "linear_nf4_bf16_reference", "linear_int4_bf16_reference",
                 "linear_w8a8_int32_reference",
                 "quantization_fingerprint", "quantize_affine"}:
@@ -52,18 +78,27 @@ def __getattr__(name: str):
 __all__ = [
     "QuantizationError",
     "QuantizationSpec",
+    "QuantizedAppendResult",
+    "cosine_similarity",
     "dequantize",
     "dequantize_affine",
+    "dequantize_fp8",
     "dequantize_nf4",
+    "drift_metrics",
+    "encode_e4m3fn",
     "import_bitsandbytes_nf4",
     "import_bitsandbytes_nf4_projection",
     "import_bitsandbytes_quant_state",
+    "l2_drift",
     "linear_int4_bf16_reference",
     "linear_int4_reference",
     "linear_int8_reference",
     "linear_nf4_bf16_reference",
     "linear_nf4_reference",
     "linear_w8a8_int32_reference",
+    "max_abs_error",
     "quantization_fingerprint",
     "quantize_affine",
+    "quantized_append_reference",
+    "sdpa_gqa_quant_kv_reference",
 ]
