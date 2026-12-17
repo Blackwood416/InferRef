@@ -247,9 +247,13 @@ Exclusive files:
 - `inferref/alignment/planner.py`
 - `inferref/alignment/narrowing.py`
 - `inferref/alignment/boundaries.py` (only if step boundaries require it)
+- `inferref/alignment/two_d.py` (new 2D narrowing helper)
 - `inferref/alignment/runner.py` (scenario-backed execution only)
+- `inferref/alignment/__init__.py` (exports)
 - `inferref/agent/service.py` (`alignment_init`/`alignment_plan`/
   `alignment_narrow` additions only)
+- `inferref/agent/mcp_server.py` (`inferref_alignment_init` optional
+  `scenario` parameter only)
 - `inferref/cli/align.py` (`--scenario` and v0.2 options)
 - `tests/core/test_alignment_schema.py` (new or existing schema coverage)
 - `tests/core/test_alignment_2d.py` (new)
