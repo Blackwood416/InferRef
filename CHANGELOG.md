@@ -55,6 +55,10 @@ quantization and the matching C++ reader ABI.
 - C++ `Testcase::Load`/`DequantizeInputToFloat32` scaled FP8 support for
   E4M3FN/E5M2 across all four granularities, with 12 new deterministic
   Python/C++ float32 bit-pattern goldens while preserving the existing 26.
+- Read-only, numpy-only offline quantization importers for GGUF (`Q8_0`,
+  `Q4_0`, `Q4_1`, `Q4_K`, `Q2_K`), AWQ/GPTQ 4-bit packed tensors and TorchAO
+  affine INT8/INT4 state dicts, with fail-closed profile validation and no
+  Torch or third-party runtime dependency.
 
 ## 0.12.2 — 2026-11-13
 
