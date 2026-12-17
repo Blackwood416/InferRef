@@ -1,9 +1,11 @@
 # InferRef 0.13.0 execution plan (PM)
 
-- Status: draft for approval (2026-12-17)
+- Status: approved 2026-12-17; Wave 1 + Wave 2 are the 0.13.0 release gate
 - Source scope: [InferRef_0.13_Quantization_and_Agent_Loop.md](InferRef_0.13_Quantization_and_Agent_Loop.md)
+- Wave 1 freezes: [KV cache](InferRef_0.13_KV_Cache_Contract.md) and
+  [sub-byte/LUT](InferRef_0.13_Subbyte_LUT_Contract.md)
 - Baseline: verified `0.12.2` (commit `44d7667`; PyPI and GitHub Release published)
-- Release policy (proposed): 0.13.0 gate is **Wave 1 + Wave 2 (P0)**.
+- Release policy: 0.13.0 gate is **Wave 1 + Wave 2 (P0)**.
   Waves 3–5 (P1) may land in 0.13.0 when green; otherwise they ship in
   0.13.x without blocking the P0 gate.
 
@@ -29,8 +31,8 @@ before the owning work package starts.
 
 | ID | Decision | PM proposed default | Blocks |
 | --- | --- | --- | --- |
-| D1 | 0.13.0 release gate | Wave 1 + Wave 2 are the gate; Waves 3–5 land when ready | all waves |
-| D2 | M1 `float8_e4m3fn` KV dependency | Pull the minimal `scaled-fp8-e4m3fn/v1` `per_tensor`/`per_axis` descriptor into Wave 1 for M1; M3 owns `float8_e5m2`, 2D `per_block`/`block_shape`, `linear/scaled-fp8/v1`, feature token and importers. Alternative: restrict M1 to INT8 until M3, which would weaken M1 acceptance | W1a, W4a |
+| D1 | 0.13.0 release gate | **Confirmed 2026-12-17:** Wave 1 + Wave 2 are the gate; Waves 3–5 land when ready | all waves |
+| D2 | M1 `float8_e4m3fn` KV dependency | **Confirmed 2026-12-17:** pull the minimal `scaled-fp8-e4m3fn/v1` `per_tensor`/`per_axis`/`per_group` descriptor into Wave 1 for M1; M3 owns `float8_e5m2`, 2D `per_block`/`block_shape`, `linear/scaled-fp8/v1`, feature token and importers | W1a, W4a |
 | D3 | KV granularity and axis mapping | Map `per_head`, `per_token`, `per_group` to explicit axis/scale shapes in `InferRef_0.13_KV_Cache_Contract.md`; freeze dynamic scale/zero-point update and output-parameter rules there. Do not infer axes from prose | W1a |
 | D4 | `lut-q4/v1` scope | `lut-q2/v1` is required for Wave 1; `lut-q4/v1` is a stretch item in W1b and may be deferred without blocking M2 | W1b |
 | D5 | LUT block indexing and codebook identity | Flattened row-major blocks for `per_block`/`per_group` (same convention as NF4), codebook length fixed by scheme (4 for Q2, 16 for Q4), non-empty identity string; record exact shape formula in the freeze document | W1a, W1b, W1c |
@@ -68,10 +70,9 @@ Owner: PM/docs. Branch `docs/0.13-plan`.
 Deliverables:
 
 1. This execution plan and `docs/index.md` link.
-2. Wave 1 freezes:
-   - `docs/spec/InferRef_0.13_KV_Cache_Contract.md` (D3 and M1 arithmetic)
-   - `docs/spec/InferRef_0.13_Subbyte_LUT_Contract.md` (D4/D5 and M2 wire
-     layout)
+2. Wave 1 freezes (approved 2026-12-17):
+   - [InferRef_0.13_KV_Cache_Contract.md](InferRef_0.13_KV_Cache_Contract.md) (D3 and M1 arithmetic)
+   - [InferRef_0.13_Subbyte_LUT_Contract.md](InferRef_0.13_Subbyte_LUT_Contract.md) (D4/D5 and M2 wire layout)
 3. Later wave freezes before their owning package starts:
    - `docs/spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md`
    - `docs/spec/InferRef_0.13_MoE_GDN_Contract.md`
