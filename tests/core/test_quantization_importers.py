@@ -278,10 +278,6 @@ GGUF_PROFILES = [
 ]
 
 
-@pytest.mark.parametrize(
-    ("builder", "zero_id", "codebook_id", "scheme", "storage", "identity"),
-    GGUF_PROFILES,
-)
 def test_gguf_nibble_and_subblock_layout_is_pinned() -> None:
     codes32 = np.arange(32, dtype=np.uint8)
     q4_0 = _single_tensor_gguf(
@@ -328,6 +324,10 @@ def test_gguf_nibble_and_subblock_layout_is_pinned() -> None:
     np.testing.assert_array_equal(item.codes[0], codes_q2k)
 
 
+@pytest.mark.parametrize(
+    ("builder", "zero_id", "codebook_id", "scheme", "storage", "identity"),
+    GGUF_PROFILES,
+)
 def test_gguf_profiles_project_and_roundtrip(
     builder, zero_id, codebook_id, scheme, storage, identity
 ):
