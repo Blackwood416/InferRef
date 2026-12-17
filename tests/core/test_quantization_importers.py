@@ -288,7 +288,7 @@ def test_gguf_nibble_and_subblock_layout_is_pinned() -> None:
     item = import_gguf(
         q4_0, tensor_name="w", scale_value_id=10, zero_point_value_id=11
     )
-    np.testing.assert_array_equal(item.codes[0], codes32)
+    np.testing.assert_array_equal(item.codes, codes32)
 
     q4_1 = _single_tensor_gguf(
         3, (32,), builders.pack_q4_1_block(0.5, -4.0, codes32)
@@ -296,7 +296,7 @@ def test_gguf_nibble_and_subblock_layout_is_pinned() -> None:
     item = import_gguf(
         q4_1, tensor_name="w", scale_value_id=10, zero_point_value_id=11
     )
-    np.testing.assert_array_equal(item.codes[0], codes32)
+    np.testing.assert_array_equal(item.codes, codes32)
 
     codes_q4k = (
         (np.arange(256) % 16) + (np.arange(256) // 32)
@@ -309,7 +309,7 @@ def test_gguf_nibble_and_subblock_layout_is_pinned() -> None:
     item = import_gguf(
         q4_k, tensor_name="w", scale_value_id=10, zero_point_value_id=11
     )
-    np.testing.assert_array_equal(item.codes[0], codes_q4k)
+    np.testing.assert_array_equal(item.codes, codes_q4k)
 
     codes_q2k = (
         (np.arange(256) % 4) + (np.arange(256) // 16)
@@ -325,7 +325,7 @@ def test_gguf_nibble_and_subblock_layout_is_pinned() -> None:
         scale_value_id=10,
         codebook_value_id=11,
     )
-    np.testing.assert_array_equal(item.codes[0], codes_q2k)
+    np.testing.assert_array_equal(item.codes, codes_q2k)
 
 
 @pytest.mark.parametrize(
