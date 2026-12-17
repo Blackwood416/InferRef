@@ -44,6 +44,10 @@ quantization and the matching C++ reader ABI.
   `recurrence/gated-deltanet/v1` contracts, pure-numpy reference helpers, and
   the built-in `topk/index-set/v1` comparator with routing-flip coordinates
   and near-tie logit margins.
+- Semantic module/source detectors for `SparseMoeBlock`, `Qwen3MoeSparseMoeBlock`,
+  `topk`, `GatedDeltaNet`, `chunk_gated_delta_rule` and
+  `recurrent_gated_delta_rule`, plus a deterministic SDPA + GDN + MoE hybrid
+  fixture with contract-bound extraction and injected-bug tests.
 
 ## 0.12.2 — 2026-11-13
 
