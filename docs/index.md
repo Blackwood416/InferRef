@@ -31,7 +31,8 @@
   [sub-byte/LUT freeze](spec/InferRef_0.13_Subbyte_LUT_Contract.md),
   [2D alignment/adapter v0.3 freeze](spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md),
   [MoE/GDN contract freeze](spec/InferRef_0.13_MoE_GDN_Contract.md), and
-  [scaled FP8/importer freeze](spec/InferRef_0.13_Scaled_FP8_Importers.md)
+  [scaled FP8/importer freeze](spec/InferRef_0.13_Scaled_FP8_Importers.md), and
+  [Evaluation v0.3 freeze](spec/InferRef_0.13_Evaluation_v0.3.md)
 - [Changelog](../CHANGELOG.md) and [contribution guide](../CONTRIBUTING.md)
 - [Dated development status](dev/status/README.md)
 

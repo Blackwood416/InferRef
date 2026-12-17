@@ -38,7 +38,7 @@ before the owning work package starts.
 | D5 | LUT block indexing and codebook identity | Flattened row-major blocks for `per_block`/`per_group` (same convention as NF4), codebook length fixed by scheme (4 for Q2, 16 for Q4), non-empty identity string; record exact shape formula in the freeze document | W1a, W1b, W1c |
 | D6 | MoE/GDN semantics | **Confirmed 2026-12-17:** frozen in [InferRef_0.13_MoE_GDN_Contract.md](InferRef_0.13_MoE_GDN_Contract.md) | W3a |
 | D7 | 2D alignment and adapter v0.3 | **Confirmed 2026-12-17:** frozen in [InferRef_0.13_Alignment_2D_Adapter_v0.3.md](InferRef_0.13_Alignment_2D_Adapter_v0.3.md) | W2a–W2c |
-| D8 | Evaluation v0.3 and attestation 0.6 | Freeze `no_inferref` runner interface, repeat aggregation fields, randomized ordering and attestation digest in `InferRef_0.13_Evaluation_v0.3.md` | W5a |
+| D8 | Evaluation v0.3 and attestation 0.6 | **Confirmed 2026-12-17:** frozen in [InferRef_0.13_Evaluation_v0.3.md](InferRef_0.13_Evaluation_v0.3.md) | W5a |
 
 ### 1.2 Compatibility constraints
 
@@ -77,7 +77,7 @@ Deliverables:
    - [InferRef_0.13_Alignment_2D_Adapter_v0.3.md](InferRef_0.13_Alignment_2D_Adapter_v0.3.md)
    - [InferRef_0.13_MoE_GDN_Contract.md](InferRef_0.13_MoE_GDN_Contract.md)
    - [InferRef_0.13_Scaled_FP8_Importers.md](InferRef_0.13_Scaled_FP8_Importers.md)
-   - `docs/spec/InferRef_0.13_Evaluation_v0.3.md`
+   - [InferRef_0.13_Evaluation_v0.3.md](InferRef_0.13_Evaluation_v0.3.md)
 
 Acceptance gate:
 
