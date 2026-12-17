@@ -113,14 +113,14 @@ accumulation or automatic capture of framework quantized tensors.
 See the [quantization implementation plan and FP8 API](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_Quantization.md)
 for supported behavior, staged tasks, and acceptance criteria.
 
-**0.12.x scope:** CPU artifact/reference workflows, native C++ testcase `0.4`
-consumption, hardware quantization contracts, hierarchical alignment with batch
-execution, and Intel Arc GPU execution (Level Zero / SYCL) are qualified. Vendor
-fused low-bit kernels and optional AVX512 repacking remain outside this scope.
-0.12.2 is the current patch release. It refreshes the PyPI README and package
-metadata while remaining wire-compatible with 0.12.1. The 0.12.1 release added
-the Agent repair benchmarks and `--diagnostic-mode`; they are not part of the
-`v0.12.0` release. See the [0.12.2 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.12.2.md).
+**0.13.0 scope:** quantized KV-cache and 2-bit/LUT quantization contracts,
+scaled FP8 linear and W8A8-bias semantics with C++ parity, offline
+GGUF/AWQ/GPTQ/TorchAO importers, MoE/Gated DeltaNet contracts, 2D
+Step x Layer alignment, Adapter v0.3 build/fingerprint support, diagnostic
+fingerprints, and Evaluation v0.3/Attestation 0.6 with three ablation arms,
+repeats and harder repair benchmarks. Existing 0.12 traces, testcases,
+adapters and evaluation reports remain readable. See the
+[0.13.0 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.13.0.md).
 
 The 0.12.x package provides a standalone, numpy-only affine INT8 reference
 API (`inferref.quantization`) for per-tensor/per-axis/per-group quantization,
@@ -312,12 +312,14 @@ duplicating their content. Release builds also attach
 working outside a source checkout:
 
 ```powershell
-tar -xzf inferref-skill-0.12.2.tar.gz -C "$HOME\.codex\skills"
+tar -xzf inferref-skill-0.13.0.tar.gz -C "$HOME\.codex\skills"
 ```
 
 ### Blind Agent repair evaluation
 
-Evaluation v0.2 runs real coding Agents in independent disposable workspaces. A
+Evaluation v0.3 runs real coding Agents in independent disposable workspaces
+with `inferref_full`, `inferref_status_only` and `no_inferref` arms, optional
+repeats and randomized ordering. A
 workspace contains only `TASK.md` and the editable `engine.py`; the MCP proxy
 uses `eval://` URIs and keeps reference arrays inside the host evaluator. The
 candidate engine receives input-only `.irtensor` files. After the Agent exits,

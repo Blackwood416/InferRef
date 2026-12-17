@@ -3,7 +3,7 @@
 User-facing changes belong here. Historical implementation evidence remains in
 [development status](docs/dev/status/README.md).
 
-## Unreleased — 0.13.0
+## 0.13.0 — 2026-12-17
 
 0.13.0 expands quantization coverage and the closed-loop Agent/alignment
 infrastructure. Wave 1 adds quantized KV-cache contracts, 2-bit/LUT
