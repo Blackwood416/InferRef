@@ -52,6 +52,9 @@ quantization and the matching C++ reader ABI.
   descriptors with `linear/scaled-fp8/v1`, plus the
   `linear/w8a8-int32-accum-bias/v1` contract and reference with float32 bias
   added after the scale epilogue.
+- C++ `Testcase::Load`/`DequantizeInputToFloat32` scaled FP8 support for
+  E4M3FN/E5M2 across all four granularities, with 12 new deterministic
+  Python/C++ float32 bit-pattern goldens while preserving the existing 26.
 
 ## 0.12.2 — 2026-11-13
 
