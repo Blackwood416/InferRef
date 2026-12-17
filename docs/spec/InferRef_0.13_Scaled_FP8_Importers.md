@@ -15,8 +15,12 @@ Add `scaled-fp8-e5m2/v1` with `storage_dtype="float8_e5m2"` next to the Wave 1
 
 Common descriptor rules for both schemes:
 
-- `compute_dtype="float32"`, `rounding="none"`, `saturation="none"`,
-  `zero_point_value_id=None`, `codebook_value_id=None`, `codebook=None`.
+- `compute_dtype="float32"`. For backward compatibility with Wave 1 KV
+  descriptors and C++ goldens, scaled FP8 accepts both
+  `rounding="none"`/`saturation="none"` (new M3 descriptors) and the existing
+  Wave 1 `rounding="nearest_even"`/`saturation="clamp"`; all other values
+  fail closed. `zero_point_value_id=None`, `codebook_value_id=None`,
+  `codebook=None`.
 - `logical_shape` is a positive-dimension tuple equal to the tensor shape.
 - `scale_value_id` is a required float32 parameter reference; scale values are
   finite and strictly positive.
