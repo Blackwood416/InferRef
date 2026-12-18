@@ -27,6 +27,7 @@ planning.
 
 | Date | Report | State |
 | --- | --- | --- |
+| 2026-12-17 | [PyPI 0.13.2 release](2026-12-17-pypi-0.13.2-release.md) | v0.13.2 published; align verify-patch CLI, lazy importer exports, skill/docs parity gate; 16/16 branch and 23/23 tag CI; full suite 2041 passed |
 | 2026-12-17 | [PyPI 0.13.1 release](2026-12-17-pypi-0.13.1-release.md) | v0.13.1 published; AWQ/GPTQ explicit layout/version + bfloat16 scales; C++ AsFloat32 tail check; 16/16 branch and 23/23 tag CI; full suite 2029 passed |
 | 2026-12-17 | [PyPI 0.13.0 release](2026-12-17-pypi-0.13.0-release.md) | v0.13.0 published; 16/16 branch and 23/23 tag CI; full suite 2016 passed; C++ 6/6; PyPI 3.10/3.11 installs pass |
 | 2026-11-13 | [PyPI 0.12.2 release](2026-11-13-pypi-0.12.2-release.md) | v0.12.2 patch published; PyPI README links/metadata fixed; 16/16 branch and 23/23 tag CI; C++ 6/6 |
