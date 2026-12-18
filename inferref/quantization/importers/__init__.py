@@ -133,11 +133,21 @@ def _packed_affine_state(
     if not isinstance(scales, np.ndarray) or scales.dtype not in (
         np.dtype("float16"),
         np.dtype("float32"),
+        np.dtype("uint16"),
     ):
         raise QuantizationError(
-            f"{layout} scales must be a float16 or float32 numpy array"
+            f"{layout} scales must be a float16, bfloat16 (uint16 carrier) or float32 numpy array"
         )
     return qweight, qzeros, scales, group_size
+
+
+def _scales_to_float32(scales: np.ndarray) -> np.ndarray:
+    """Return owned float32 scales, decoding uint16 bfloat16 carriers."""
+
+    if scales.dtype == np.dtype("uint16"):
+        bits = scales.astype(np.uint32) << np.uint32(16)
+        return np.array(bits.view(np.float32), dtype=np.float32, copy=True)
+    return np.array(scales, dtype=np.float32, copy=True)
 
 
 def _unpack_int32_nibbles(words: np.ndarray) -> np.ndarray:

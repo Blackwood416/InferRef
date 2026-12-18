@@ -3,6 +3,27 @@
 User-facing changes belong here. Historical implementation evidence remains in
 [development status](docs/dev/status/README.md).
 
+## 0.13.1 — 2026-12-17
+
+0.13.1 closes real-checkpoint importer ambiguity and hardens packed C++
+validation without changing existing 0.13.0 trace, testcase or adapter formats.
+
+### Fixed
+
+- `import_awq` now requires an explicit `pack_order` (`"awq_gemm"` or
+  `"linear"`). `awq_gemm` applies the AutoAWQ GEMM interleaved nibble inverse
+  order `[0, 4, 1, 5, 2, 6, 3, 7]` to both `qweight` and `qzeros`, preventing
+  silent output-channel misalignment on real AutoAWQ checkpoints; `linear`
+  preserves the sequential synthetic layout.
+- `import_gptq` now requires an explicit `gptq_version` (`1` or `2`). Version 2
+  reads raw zero points; version 1 adds the stored `+1` offset and fails closed
+  if the result exceeds the uint4 range.
+- AWQ and GPTQ importers accept `bfloat16` scales carried as `uint16` bit
+  patterns and decode them to owned float32 parameters.
+- C++ `IRTensor::AsFloat32()` now validates the packed tail mask for in-memory
+  int2/uint2/int4/uint4 tensors, matching file load/save behavior and rejecting
+  non-zero unused high bits instead of silently ignoring them.
+
 ## 0.13.0 — 2026-12-17
 
 0.13.0 expands quantization coverage and the closed-loop Agent/alignment

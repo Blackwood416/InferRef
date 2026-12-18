@@ -113,14 +113,11 @@ accumulation or automatic capture of framework quantized tensors.
 See the [quantization implementation plan and FP8 API](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_Quantization.md)
 for supported behavior, staged tasks, and acceptance criteria.
 
-**0.13.0 scope:** quantized KV-cache and 2-bit/LUT quantization contracts,
-scaled FP8 linear and W8A8-bias semantics with C++ parity, offline
-GGUF/AWQ/GPTQ/TorchAO importers, MoE/Gated DeltaNet contracts, 2D
-Step x Layer alignment, Adapter v0.3 build/fingerprint support, diagnostic
-fingerprints, and Evaluation v0.3/Attestation 0.6 with three ablation arms,
-repeats and harder repair benchmarks. Existing 0.12 traces, testcases,
+**0.13.1 scope:** real-checkpoint AWQ/GPTQ import compatibility (explicit
+`pack_order`/`gptq_version`, AutoAWQ GEMM interleaved nibbles, bfloat16 scales)
+and C++ packed-tail validation hardening. Existing 0.13.0 traces, testcases,
 adapters and evaluation reports remain readable. See the
-[0.13.0 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.13.0.md).
+[0.13.1 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.13.1.md).
 
 The 0.12.x package provides a standalone, numpy-only affine INT8 reference
 API (`inferref.quantization`) for per-tensor/per-axis/per-group quantization,
@@ -312,7 +309,7 @@ duplicating their content. Release builds also attach
 working outside a source checkout:
 
 ```powershell
-tar -xzf inferref-skill-0.13.0.tar.gz -C "$HOME\.codex\skills"
+tar -xzf inferref-skill-0.13.1.tar.gz -C "$HOME\.codex\skills"
 ```
 
 ### Blind Agent repair evaluation

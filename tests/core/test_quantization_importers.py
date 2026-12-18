@@ -711,10 +711,47 @@ def test_gguf_parameter_id_requirements_fail_closed():
 # -- AWQ / GPTQ -------------------------------------------------------------
 
 
-@pytest.mark.parametrize("layout", ["awq", "gptq"])
-@pytest.mark.parametrize("scale_dtype", ["float32", "float16"])
-def test_packed_affine_projection_and_roundtrip(layout, scale_dtype):
-    fixture = builders.packed_affine_fixture(layout, scale_dtype=scale_dtype)
+def _import_packed(
+    layout: str,
+    state,
+    *,
+    awq_pack_order: str = "linear",
+    gptq_version: int = 2,
+):
+    if layout == "awq":
+        return import_awq(
+            state,
+            scale_value_id=10,
+            zero_point_value_id=11,
+            pack_order=awq_pack_order,
+        )
+    return import_gptq(
+        state,
+        scale_value_id=10,
+        zero_point_value_id=11,
+        gptq_version=gptq_version,
+    )
+
+
+@pytest.mark.parametrize(
+    ("layout", "pack_order", "gptq_version"),
+    [
+        ("awq", "awq_gemm", 2),
+        ("awq", "linear", 2),
+        ("gptq", "linear", 1),
+        ("gptq", "linear", 2),
+    ],
+)
+@pytest.mark.parametrize("scale_dtype", ["float32", "float16", "bfloat16"])
+def test_packed_affine_projection_and_roundtrip(
+    layout, scale_dtype, pack_order, gptq_version
+):
+    fixture = builders.packed_affine_fixture(
+        layout,
+        scale_dtype=scale_dtype,
+        awq_pack_order=pack_order,
+        gptq_version=gptq_version,
+    )
     state = fixture["state"]
     expected = fixture["expected"]
     snapshots = {
@@ -723,8 +760,12 @@ def test_packed_affine_projection_and_roundtrip(layout, scale_dtype):
         if isinstance(value, np.ndarray)
     }
     assert np.any(state["qweight"] < 0)
-    importer = import_awq if layout == "awq" else import_gptq
-    item = importer(state, scale_value_id=10, zero_point_value_id=11)
+    item = _import_packed(
+        layout,
+        state,
+        awq_pack_order=pack_order,
+        gptq_version=gptq_version,
+    )
     spec = item.spec
     assert spec.scheme == "affine-uint4/v1"
     assert spec.storage_dtype == "uint4"
@@ -760,7 +801,9 @@ def test_packed_affine_explicit_layout_mapping():
         "group_size": 4,
         "desc_act": False,
     }
-    item = import_gptq(gptq_state, scale_value_id=10, zero_point_value_id=11)
+    item = import_gptq(
+        gptq_state, scale_value_id=10, zero_point_value_id=11, gptq_version=2
+    )
     assert item.codes.shape == (8, 8)
     np.testing.assert_array_equal(
         item.codes[0], np.array([0, 1, 2, 3, 4, 5, 6, 7], dtype=np.uint8)
@@ -774,12 +817,75 @@ def test_packed_affine_explicit_layout_mapping():
         "group_size": 2,
         "desc_act": False,
     }
-    item = import_awq(awq_state, scale_value_id=10, zero_point_value_id=11)
+    item = import_awq(
+        awq_state, scale_value_id=10, zero_point_value_id=11, pack_order="linear"
+    )
     assert item.codes.shape == (8, 2)
     np.testing.assert_array_equal(
         item.codes[:, 0], np.array([0, 1, 2, 3, 4, 5, 6, 7], dtype=np.uint8)
     )
     np.testing.assert_array_equal(item.codes[:, 1], item.codes[:, 0])
+
+
+def test_awq_gemm_interleaved_order_matches_autoawq():
+    # AutoAWQ GEMM stores logical output channels in nibble positions
+    # [0, 2, 4, 6, 1, 3, 5, 7], so unpacking applies the inverse permutation
+    # [0, 4, 1, 5, 2, 6, 3, 7] to both qweight and qzeros.
+    word = np.array([0x76543210], dtype=np.uint32).view(np.int32)
+    state = {
+        "qweight": np.tile(word, (2, 1)),
+        "qzeros": np.tile(word, (1, 1)),
+        "scales": np.ones((1, 8), dtype=np.float32),
+        "bits": 4,
+        "group_size": 2,
+        "desc_act": False,
+    }
+    item = import_awq(
+        state, scale_value_id=10, zero_point_value_id=11, pack_order="awq_gemm"
+    )
+    expected = np.array([0, 4, 1, 5, 2, 6, 3, 7], dtype=np.uint8)
+    np.testing.assert_array_equal(item.codes[:, 0], expected)
+    np.testing.assert_array_equal(item.codes[:, 1], expected)
+    np.testing.assert_array_equal(item.parameters[11][:, 0], expected)
+
+
+def test_awq_requires_explicit_pack_order():
+    state = deepcopy(builders.packed_affine_fixture("awq")["state"])
+    with pytest.raises(TypeError):
+        import_awq(state, scale_value_id=10, zero_point_value_id=11)
+    for value in ("bogus", "", None, 0):
+        with pytest.raises(QuantizationError):
+            import_awq(
+                state,
+                scale_value_id=10,
+                zero_point_value_id=11,
+                pack_order=value,
+            )
+
+
+def test_gptq_requires_explicit_version_and_rejects_v1_overflow():
+    fixture = builders.packed_affine_fixture("gptq", gptq_version=2)
+    state = deepcopy(fixture["state"])
+    with pytest.raises(TypeError):
+        import_gptq(state, scale_value_id=10, zero_point_value_id=11)
+    for value in (0, 3, True, "2", None):
+        with pytest.raises(QuantizationError):
+            import_gptq(
+                state,
+                scale_value_id=10,
+                zero_point_value_id=11,
+                gptq_version=value,
+            )
+    # GPTQ v1 stores zero_point - 1; raw 15 would become 16, outside uint4.
+    overflow = deepcopy(state)
+    overflow["qzeros"] = np.full((2, 2), 0xFFFFFFFF, dtype=np.uint32).view(np.int32)
+    with pytest.raises(QuantizationError):
+        import_gptq(
+            overflow,
+            scale_value_id=10,
+            zero_point_value_id=11,
+            gptq_version=1,
+        )
 
 
 @pytest.mark.parametrize("layout", ["awq", "gptq"])
@@ -804,9 +910,8 @@ def test_packed_affine_explicit_layout_mapping():
 def test_packed_affine_rejects_invalid_scalar_fields(layout, key, value):
     state = deepcopy(builders.packed_affine_fixture(layout)["state"])
     state[key] = value
-    importer = import_awq if layout == "awq" else import_gptq
     with pytest.raises(QuantizationError):
-        importer(state, scale_value_id=10, zero_point_value_id=11)
+        _import_packed(layout, state)
 
 
 @pytest.mark.parametrize("layout", ["awq", "gptq"])
@@ -867,26 +972,24 @@ def test_packed_affine_rejects_invalid_arrays(layout, key, kind):
         state[key] = np.zeros(value.shape, dtype=np.float32)
     elif kind == "negative":
         state[key] = -np.ones(value.shape, dtype=np.float32)
-    importer = import_awq if layout == "awq" else import_gptq
     with pytest.raises(QuantizationError):
-        importer(state, scale_value_id=10, zero_point_value_id=11)
+        _import_packed(layout, state)
 
 
 @pytest.mark.parametrize("layout", ["awq", "gptq"])
 def test_packed_affine_rejects_unknown_and_missing_keys(layout):
     base = builders.packed_affine_fixture(layout)["state"]
-    importer = import_awq if layout == "awq" else import_gptq
     for key in ("qweight", "qzeros", "scales", "bits", "group_size", "desc_act"):
         state = deepcopy(base)
         del state[key]
         with pytest.raises(QuantizationError):
-            importer(state, scale_value_id=10, zero_point_value_id=11)
+            _import_packed(layout, state)
     state = deepcopy(base)
     state["extra"] = 0
     with pytest.raises(QuantizationError):
-        importer(state, scale_value_id=10, zero_point_value_id=11)
+        _import_packed(layout, state)
     with pytest.raises(QuantizationError):
-        importer([], scale_value_id=10, zero_point_value_id=11)
+        _import_packed(layout, [])
 
 
 def test_gptq_rejects_out_features_not_divisible_by_eight():
@@ -899,14 +1002,33 @@ def test_gptq_rejects_out_features_not_divisible_by_eight():
         "desc_act": False,
     }
     with pytest.raises(QuantizationError):
-        import_gptq(state, scale_value_id=10, zero_point_value_id=11)
+        import_gptq(
+            state, scale_value_id=10, zero_point_value_id=11, gptq_version=2
+        )
 
 
 def test_awq_rejects_group_count_mismatch():
     state = deepcopy(builders.packed_affine_fixture("awq")["state"])
     state["qzeros"] = np.zeros((1, 2), dtype=np.int32)
     with pytest.raises(QuantizationError):
-        import_awq(state, scale_value_id=10, zero_point_value_id=11)
+        import_awq(
+            state,
+            scale_value_id=10,
+            zero_point_value_id=11,
+            pack_order="linear",
+        )
+
+
+@pytest.mark.parametrize("layout", ["awq", "gptq"])
+def test_packed_affine_rejects_nonfinite_bfloat16_scales(layout):
+    base = builders.packed_affine_fixture(layout)["state"]
+    for bits in (0x7FC0, 0x0000, 0x8000):  # NaN, +0, -0 in bfloat16
+        state = deepcopy(base)
+        state["scales"] = np.full(
+            state["scales"].shape, bits, dtype=np.uint16
+        )
+        with pytest.raises(QuantizationError):
+            _import_packed(layout, state)
 
 
 # -- TorchAO ----------------------------------------------------------------
@@ -1310,9 +1432,19 @@ for builder, zero_id, codebook_id in (
                        zero_point_value_id=zero_id, codebook_value_id=codebook_id)
     np.testing.assert_array_equal(roundtrip(item), fixture["expected"]["dequant"])
 
-for layout, importer in (("awq", import_awq), ("gptq", import_gptq)):
-    fixture = builders.packed_affine_fixture(layout)
-    item = importer(fixture["state"], scale_value_id=10, zero_point_value_id=11)
+for layout in ("awq", "gptq"):
+    if layout == "awq":
+        fixture = builders.packed_affine_fixture("awq", awq_pack_order="awq_gemm")
+        item = import_awq(
+            fixture["state"], scale_value_id=10, zero_point_value_id=11,
+            pack_order="awq_gemm",
+        )
+    else:
+        fixture = builders.packed_affine_fixture("gptq", gptq_version=1)
+        item = import_gptq(
+            fixture["state"], scale_value_id=10, zero_point_value_id=11,
+            gptq_version=1,
+        )
     np.testing.assert_array_equal(roundtrip(item), fixture["expected"]["dequant"])
 
 for builder, zero_id in (

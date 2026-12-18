@@ -146,17 +146,26 @@ offsets, and shape mismatches. Allowed ggml types:
 Common input mapping keys exactly `qweight`, `qzeros`, `scales`, `bits`,
 `group_size`, `desc_act`; unknown keys fail closed. Require `bits == 4`,
 `desc_act is False`, positive `group_size` dividing `in_features`, and exact
-shapes/dtypes (`qweight`/`qzeros` int32, `scales` float16 or float32).
+shapes/dtypes (`qweight`/`qzeros` int32, `scales` float16, float32, or uint16
+carrying bfloat16 bit patterns).
 
-- GPTQ: `qweight` shape `(in_features // 8, out_features)`; each int32 packs 8
+- GPTQ: `import_gptq` requires an explicit `gptq_version` in `{1, 2}`.
+  `qweight` shape `(in_features // 8, out_features)`; each int32 packs 8
   nibbles along input features in low-to-high order (nibble `i` is input
   `8*row + i`). `qzeros` shape `(num_groups, out_features // 8)`; each int32
   packs 8 zero points along output features. `scales` shape
-  `(num_groups, out_features)`.
-- AWQ: `qweight` shape `(in_features, out_features // 8)`; each int32 packs 8
-  nibbles along output features in low-to-high order (nibble `i` is output
-  `8*block + i`). `qzeros` shape `(num_groups, out_features // 8)` with the
-  same output packing. `scales` shape `(num_groups, out_features)`.
+  `(num_groups, out_features)`. Version 2 stores raw zero points; version 1
+  stores `zero_point - 1` and adds one after unpacking, failing closed if the
+  result exceeds 15.
+- AWQ: `import_awq` requires an explicit `pack_order` in
+  `{"awq_gemm", "linear"}`. `qweight` shape `(in_features, out_features // 8)`;
+  `qzeros` shape `(num_groups, out_features // 8)`; `scales` shape
+  `(num_groups, out_features)`. `pack_order="awq_gemm"` implements the
+  AutoAWQ GEMM interleaved layout: unpacked nibble positions are mapped to
+  logical output channels through the inverse order
+  `[0, 4, 1, 5, 2, 6, 3, 7]` for both `qweight` and `qzeros` (equivalently,
+  stored nibble positions contain logical channels `[0, 2, 4, 6, 1, 3, 5, 7]`).
+  `pack_order="linear"` is the sequential low-to-high layout.
 
 Both project to logical weight `[out_features, in_features]` with scheme
 `affine-uint4/v1`, `per_group`, `axis=1`, `group_size`, scale parameter shape

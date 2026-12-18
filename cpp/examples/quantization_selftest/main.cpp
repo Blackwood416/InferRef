@@ -681,6 +681,17 @@ void TestTwoBitPackedWire(const std::string &base)
             inferref::IRTensor bad = tensor;
             bad.data.back() = static_cast<std::byte>(
                 static_cast<std::uint8_t>(bad.data.back()) | tail_mask);
+            bool as_float_rejected = false;
+            try
+            {
+                (void)bad.AsFloat32();
+            }
+            catch (const inferref::IRTensorError &error)
+            {
+                as_float_rejected =
+                    std::string(error.what()).find("tail bits") != std::string::npos;
+            }
+            Check(as_float_rejected, label + ": AsFloat32 rejects non-zero tail bits");
             bool write_rejected = false;
             try
             {
@@ -725,6 +736,18 @@ void TestTwoBitPackedWire(const std::string &base)
                         "unused high nibble must be zero";
     }
     Check(int4_rejected, "int4 odd tail still uses the high-nibble message");
+    bool int4_as_float_rejected = false;
+    try
+    {
+        (void)int4.AsFloat32();
+    }
+    catch (const inferref::IRTensorError &error)
+    {
+        int4_as_float_rejected = std::string(error.what()) ==
+                                 "unused high nibble must be zero";
+    }
+    Check(int4_as_float_rejected,
+          "int4 AsFloat32 rejects a non-zero high nibble");
 }
 
 void TestLutQ2PerBlock(const std::string &base)

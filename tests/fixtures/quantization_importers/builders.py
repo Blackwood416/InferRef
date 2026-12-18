@@ -435,6 +435,8 @@ def packed_affine_fixture(
     out_features: int = 16,
     group_size: int = 4,
     scale_dtype: str = "float32",
+    awq_pack_order: str = "linear",
+    gptq_version: int = 2,
 ) -> dict[str, Any]:
     num_groups = in_features // group_size
     codes = np.array(
@@ -445,6 +447,10 @@ def packed_affine_fixture(
         [[(g * 3 + o) % 16 for g in range(num_groups)] for o in range(out_features)],
         dtype=np.uint8,
     )
+    if layout == "gptq" and gptq_version == 1:
+        # GPTQ v1 cannot represent a stored value below zero; keep the
+        # logical zero points in [1, 15] so zero_point - 1 is packable.
+        zero_points = ((zero_points % 15) + 1).astype(np.uint8)
     scales_param = np.array(
         [
             [0.25 + 0.125 * ((g + o) % 8) for g in range(num_groups)]
@@ -452,10 +458,20 @@ def packed_affine_fixture(
         ],
         dtype=np.float32,
     )
-    source_scales = np.array(scales_param.T, dtype=scale_dtype)
+    if scale_dtype == "bfloat16":
+        source_scales = (
+            scales_param.T.astype(np.float32).view(np.uint32) >> np.uint32(16)
+        ).astype(np.uint16)
+    else:
+        source_scales = np.array(scales_param.T, dtype=scale_dtype)
     zero_groups = zero_points.reshape(out_features // 8, 8, num_groups).transpose(
         2, 0, 1
     )
+    awq_order = np.array([0, 2, 4, 6, 1, 3, 5, 7], dtype=np.intp)
+    if layout == "awq" and awq_pack_order == "awq_gemm":
+        zero_groups = zero_groups[..., awq_order]
+    if layout == "gptq" and gptq_version == 1:
+        zero_groups = zero_groups - 1
     qzeros = _pack_words_int32(zero_groups)
     if layout == "gptq":
         weight_groups = codes.reshape(
@@ -466,6 +482,8 @@ def packed_affine_fixture(
         weight_groups = codes.reshape(
             out_features // 8, 8, in_features
         ).transpose(2, 0, 1)
+        if awq_pack_order == "awq_gemm":
+            weight_groups = weight_groups[..., awq_order]
         qweight = _pack_words_int32(weight_groups)
     else:
         raise ValueError(f"unknown packed layout {layout!r}")

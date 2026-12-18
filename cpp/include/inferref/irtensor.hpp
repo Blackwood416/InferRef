@@ -327,6 +327,11 @@ public:
         {
             if (data.size() != PayloadSize(dtype, static_cast<std::uint64_t>(count)))
                 throw IRTensorError("packed payload size mismatch");
+            if (const auto tail_mask = PackedTailMask(
+                    dtype, static_cast<std::uint64_t>(count));
+                tail_mask != 0 &&
+                (static_cast<std::uint8_t>(data.back()) & tail_mask) != 0)
+                throw IRTensorError(PackedTailError(dtype));
             const bool two_bit =
                 dtype == DataType::kInt2 || dtype == DataType::kUInt2;
             const int bits = two_bit ? 2 : 4;
