@@ -33,6 +33,33 @@ least one structured diagnostic.
   next protocol call. Follow the first entry unless the local context says
   otherwise.
 
+## `diagnostic_fingerprints` (0.13, full mode)
+
+In full-mode `compare_outputs`, `run_engine`, `compare --first-failure --json`,
+and full-mode MCP responses, a failing numeric comparison can carry
+`diagnostic_fingerprints`: an array of deterministic fingerprint objects:
+
+```json
+{
+  "pattern_id": "sign_inversion",
+  "confidence": 0.71,
+  "root_cause_class": "math_semantics",
+  "evidence": {
+    "change_count": 447,
+    "aligned_count": 65,
+    "unaligned_count": 447
+  }
+}
+```
+
+Fingerprints are emitted only on failing numeric comparisons, never for passing
+comparisons or non-numeric checks. The six pattern IDs are
+`nan_inf_propagation`, `sign_inversion`, `group_boundary_periodic`,
+`single_slice_localized`, `tail_padding_only`, and `uniform_scale_drift`.
+In `status_only` mode (including `inferref_status_only` evaluation arms) the
+entire field is omitted; only PASS/FAIL status, artifact names, output role
+names, and execution status remain.
+
 ## `run_engine` examples
 
 Pass:
@@ -62,3 +89,30 @@ step embeds the complete adapter run record, `state_status` (`ok`,
 `not_applicable`, `not_compared`, `state_missing`, `state_shape_mismatch`,
 `state_dtype_mismatch`, `state_mismatch`), and input/output binding maps. Read
 `data.steps` to find the first non-pass step.
+
+## MCP tool surface (15 tools)
+
+The full `inferref-mcp` server registers these 15 tools:
+
+- Core: `inferref_capabilities`, `inferref_context`,
+  `inferref_extract_testcase`, `inferref_compare_outputs`,
+  `inferref_run_engine`, `inferref_run_scenario`.
+- Alignment and verification: `inferref_alignment_init`,
+  `inferref_alignment_plan`, `inferref_alignment_run`,
+  `inferref_alignment_status`, `inferref_alignment_summary`,
+  `inferref_alignment_narrow`, `inferref_alignment_note`,
+  `inferref_alignment_report`, `inferref_verify_patch`.
+
+`inferref_alignment_init` accepts an optional `scenario` directory for
+Alignment Session v0.2 (2D Step x Layer). `inferref_verify_patch` takes
+`session`, `rebuild` (default `false`), and `include_neighbors` (default
+`true`), and returns `binary_changed`, warning, previous/current status, error
+delta, first-failure movement, and neighbor regressions.
+
+### Evaluation proxy boundary
+
+`evaluation_mcp.py` is a separate, deliberately smaller blind evaluation proxy.
+It exposes exactly three tools: `inferref_capabilities`, `inferref_context`,
+and `inferref_run_engine`. It does **not** expose the alignment tools or
+`inferref_verify_patch`; full alignment and verification tooling belongs to
+`inferref-mcp`.

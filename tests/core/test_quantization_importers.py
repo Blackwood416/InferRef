@@ -1459,6 +1459,15 @@ for builder, zero_id in (
 
 for name in Blocker.FORBIDDEN:
     assert name not in sys.modules, name
+
+import inferref.quantization as quantization
+from inferref.quantization import importers as importer_module
+for name in (
+    "ImportedQuantization", "GGUFModel", "GGUFTensorInfo",
+    "parse_gguf", "import_gguf", "import_awq", "import_gptq", "import_torchao",
+):
+    assert name in quantization.__all__
+    assert getattr(quantization, name) is getattr(importer_module, name)
 print("importers-without-torch: ok")
 """
     env = dict(os.environ)
@@ -1474,3 +1483,43 @@ print("importers-without-torch: ok")
     )
     assert result.returncode == 0, result.stderr
     assert "importers-without-torch: ok" in result.stdout
+
+
+def test_quantization_lazy_importer_exports() -> None:
+    from inferref import quantization
+    from inferref.quantization import importers
+
+    names = (
+        "ImportedQuantization",
+        "GGUFModel",
+        "GGUFTensorInfo",
+        "parse_gguf",
+        "import_gguf",
+        "import_awq",
+        "import_gptq",
+        "import_torchao",
+    )
+    for name in names:
+        assert name in quantization.__all__
+        assert getattr(quantization, name) is getattr(importers, name)
+
+
+def test_quantization_import_is_stdlib_only_until_importer_access() -> None:
+    script = (
+        "import sys\n"
+        "import inferref.quantization as quantization\n"
+        "assert 'numpy' not in sys.modules\n"
+        "assert quantization.import_awq is not None\n"
+        "assert 'numpy' in sys.modules\n"
+        "print('lazy-ok')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "lazy-ok" in result.stdout

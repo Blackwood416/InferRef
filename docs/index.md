@@ -11,7 +11,12 @@
 ## Build an integration
 
 - [Extension guide](EXTENDING.md) and [semantic plugins](semantic-plugins.md)
-- [Engine adapter contract](spec/InferRef_Engine_Adapter_v0.2.md)
+- [Engine adapter contract v0.2](spec/InferRef_Engine_Adapter_v0.2.md)
+- [2D alignment and Adapter v0.3](spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md)
+- [0.13 scaled FP8 and offline importers](spec/InferRef_0.13_Scaled_FP8_Importers.md),
+  [quantized KV cache](spec/InferRef_0.13_KV_Cache_Contract.md), and
+  [sub-byte/LUT quantization](spec/InferRef_0.13_Subbyte_LUT_Contract.md)
+- [MoE / Gated DeltaNet contracts](spec/InferRef_0.13_MoE_GDN_Contract.md)
 - [Comparator plugins](spec/InferRef_0.9_Semantic_Validation.md)
 - [Native FP8 and quantization implementation plan](spec/InferRef_Quantization.md)
 - [Stateful scenarios](spec/InferRef_Scenario_v0.1.md)
@@ -33,6 +38,7 @@
   [MoE/GDN contract freeze](spec/InferRef_0.13_MoE_GDN_Contract.md),
   [scaled FP8/importer freeze](spec/InferRef_0.13_Scaled_FP8_Importers.md), and
   [Evaluation v0.3 freeze](spec/InferRef_0.13_Evaluation_v0.3.md)
+- [0.13.2 release notes](releases/0.13.2.md)
 - [0.13.1 release notes](releases/0.13.1.md)
 - [0.13.0 release notes](releases/0.13.0.md)
 - [Changelog](../CHANGELOG.md) and [contribution guide](../CONTRIBUTING.md)

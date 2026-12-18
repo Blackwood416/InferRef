@@ -9,6 +9,16 @@ if TYPE_CHECKING:
         import_bitsandbytes_nf4_projection,
         import_bitsandbytes_quant_state,
     )
+    from inferref.quantization.importers import (
+        GGUFModel,
+        GGUFTensorInfo,
+        ImportedQuantization,
+        import_awq,
+        import_gguf,
+        import_gptq,
+        import_torchao,
+        parse_gguf,
+    )
     from inferref.quantization.kv_cache import (
         QuantizedAppendResult,
         cosine_similarity,
@@ -42,6 +52,21 @@ if TYPE_CHECKING:
 
 def __getattr__(name: str):
     # Parsing a descriptor remains stdlib-only; load numpy for arithmetic only.
+    if name in {
+        "GGUFModel",
+        "GGUFTensorInfo",
+        "ImportedQuantization",
+        "import_awq",
+        "import_gguf",
+        "import_gptq",
+        "import_torchao",
+        "parse_gguf",
+    }:
+        from inferref.quantization import importers
+
+        value = getattr(importers, name)
+        globals()[name] = value
+        return value
     if name in {"import_bitsandbytes_nf4_projection", "import_bitsandbytes_quant_state"}:
         from inferref.quantization import bitsandbytes
 
@@ -83,6 +108,9 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
+    "GGUFModel",
+    "GGUFTensorInfo",
+    "ImportedQuantization",
     "QuantizationError",
     "QuantizationSpec",
     "QuantizedAppendResult",
@@ -94,9 +122,13 @@ __all__ = [
     "dequantize_nf4",
     "drift_metrics",
     "encode_e4m3fn",
+    "import_awq",
     "import_bitsandbytes_nf4",
     "import_bitsandbytes_nf4_projection",
     "import_bitsandbytes_quant_state",
+    "import_gguf",
+    "import_gptq",
+    "import_torchao",
     "l2_drift",
     "linear_int4_bf16_reference",
     "linear_int4_reference",
@@ -109,6 +141,7 @@ __all__ = [
     "linear_w8a8_int32_bias_reference",
     "linear_w8a8_int32_reference",
     "max_abs_error",
+    "parse_gguf",
     "quantization_fingerprint",
     "quantize_affine",
     "quantized_append_reference",

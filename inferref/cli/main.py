@@ -8,7 +8,7 @@
     ├── analyze
     ├── compare
     ├── validate
-    ├── align    {init, plan, run, status, summary, narrow, note, report}
+    ├── align    {init, plan, run, status, summary, narrow, note, report, verify-patch}
     ├── testcase {extract, dedup}
     ├── contract {list, show, validate}
     ├── comparator {list, show}

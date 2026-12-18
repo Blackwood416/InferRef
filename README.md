@@ -33,7 +33,9 @@ inferref suite run suite.json --adapter sycl.adapter.json --adapter cpu.adapter.
 inferref suite report runs/inferref-suite-run.json --output report.html
 ```
 
-Adapter v0.2 declares its target device, dtypes, rank and effect support.
+Engine Adapter v0.3 declares its target device, dtypes, rank and effect support,
+and adds optional `binary_paths` composite SHA-256 fingerprinting plus an
+opt-in shell-free `build` hook. Adapter v0.1/v0.2 remain readable.
 Testcase v0.2 records matching derived requirements, allowing InferRef to
 return `unsupported` before starting an incompatible engine. Legacy 0.1
 adapters and testcases remain readable.
@@ -93,35 +95,51 @@ the PyPI wheel or sdist.
 
 The Trace IR represents `bool`, signed/unsigned 8/16/32/64-bit integers,
 `float16`, `bfloat16`, `float32`, `float64`, `complex64`, and `complex128`.
-The 0.12.x line also supports native `float8_e4m3fn` and
-`float8_e5m2` payloads, with numpy-only and dependency-free C++ decoding.
-FP8 comparison uses decoded values with exact tolerances by default; adapters
-must explicitly declare the exact FP8 dtype. This does not imply FP8 kernel or
-scaled-FP8 support. FNUZ variants are not supported. The development
-version supports packed INT4/UINT4 payloads and explicit affine W4A16 semantics
-(float32 accumulation, float16 output); this does not imply hardware execution.
-NF4 uses explicit codebook/block-scale semantics. In addition to the original
-flat host importer, a pinned bitsandbytes 0.50.1 `QuantState` bridge accepts one
-level of double-quantized scales and float16/bfloat16/float32 source weights.
-It expands scales into ordinary float32 parameters and keeps source output
-rounding explicit. Unknown profiles and deeper nesting are rejected. See the
-[real-checkpoint audit](https://github.com/Blackwood416/InferRef/blob/main/examples/quantization/README.md#real-bitsandbytes-quantstate-and-double-quantization).
-Explicit affine INT8 descriptors now carry scale/zero-point semantics through
+The 0.13.x line supports native `float8_e4m3fn` and `float8_e5m2` payloads
+with numpy-only and dependency-free C++ decoding. FP8 comparison uses decoded
+values with exact tolerances by default; adapters must explicitly declare the
+exact FP8 dtype. FNUZ variants are not supported.
+
+0.13 quantization capabilities include:
+
+- packed INT4/UINT4 and frozen `int2`/`uint2` wire codes (20/21) with LSB-first
+  packing, plus `lut-q2/v1` and `lut-q4/v1` codebook quantization;
+- `scaled-fp8-e4m3fn/v1` and `scaled-fp8-e5m2/v1` descriptors including 2D
+  `per_block`/`block_shape` scales and `linear/scaled-fp8/v1`;
+- quantized KV-cache contracts `kv-cache/quantized-append/v1` and
+  `attention/sdpa-gqa-quant-kv/v1`, plus scenario KV drift tracking;
+- `linear/w8a8-int32-accum-bias/v1` with float32 bias after the scale epilogue;
+- MoE `moe/topk-route-combine/v1` with `topk/index-set/v1` comparator and
+  Gated DeltaNet `recurrence/gated-deltanet/v1`;
+- read-only, numpy-only offline importers for GGUF (`Q8_0`, `Q4_0`, `Q4_1`,
+  `Q4_K`, `Q2_K`), AWQ (explicit `pack_order`), GPTQ (explicit `gptq_version`),
+  and TorchAO affine INT8/INT4.
+
+Explicit affine INT8 descriptors carry scale/zero-point semantics through
 trace extraction, adapter preflight, comparison, Agent, Suite and Alignment.
-This is float32 computation with dequantized INT8 weights, **not** W8A8 integer
-accumulation or automatic capture of framework quantized tensors.
-See the [quantization implementation plan and FP8 API](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_Quantization.md)
-for supported behavior, staged tasks, and acceptance criteria.
+This is float32 computation with dequantized INT8 weights; hardware integer
+accumulation is exposed only through the explicit W8A8 contracts, not
+automatically from framework tensors. NF4 uses explicit codebook/block-scale
+semantics. In addition to the original flat host importer, a pinned
+bitsandbytes 0.50.1 `QuantState` bridge accepts one level of double-quantized
+scales and float16/bfloat16/float32 source weights; it expands scales into
+ordinary float32 parameters and keeps source output rounding explicit.
+Unknown profiles and deeper nesting are rejected. See the
+[real-checkpoint audit](https://github.com/Blackwood416/InferRef/blob/main/examples/quantization/README.md#real-bitsandbytes-quantstate-and-double-quantization)
+and the
+[quantization implementation plan](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_Quantization.md).
 
-**0.13.1 scope:** real-checkpoint AWQ/GPTQ import compatibility (explicit
-`pack_order`/`gptq_version`, AutoAWQ GEMM interleaved nibbles, bfloat16 scales)
-and C++ packed-tail validation hardening. Existing 0.13.0 traces, testcases,
-adapters and evaluation reports remain readable. See the
-[0.13.1 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.13.1.md).
+**0.13.2 scope:** entrypoint and documentation parity with the 0.13 surface:
+`inferref align verify-patch`, lazy offline-importer exports, synced
+`skills/inferref/` and `docs/AGENT_WORKFLOW.md` (Adapter v0.3, 15 MCP tools,
+2D alignment, diagnostic fingerprints, Evaluation v0.3/Attestation v0.6), and
+an automated doc/entrypoint parity gate. Wire formats are unchanged from
+0.13.1. See the
+[0.13.2 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.13.2.md).
 
-The 0.12.x package provides a standalone, numpy-only affine INT8 reference
-API (`inferref.quantization`) for per-tensor/per-axis/per-group quantization,
-dequantization and float32 Linear evaluation. Try
+The 0.13.x package provides a standalone, numpy-only quantization reference
+API (`inferref.quantization`) for affine INT8/INT4/UINT4, NF4, LUT, scaled FP8,
+and W8A8 dequantization and float32 Linear evaluation. Try
 `python examples/quantization/int8_reference.py`. For a complete torch-free
 trace → testcase → independent engine workflow, including injected-error
 debugging, see the [INT8 Linear example](https://github.com/Blackwood416/InferRef/blob/main/examples/quantization/README.md).
@@ -156,21 +174,32 @@ Custom role-based comparator plugins require an extracted testcase.
 
 InferRef 0.10 adds a persistent alignment workflow for planning validation
 boundaries, recording immutable evidence, narrowing the first divergence, and
-producing an auditable report:
+producing an auditable report; 0.13 adds 2D Step x Layer Alignment Session
+v0.2, patch verification, and diagnostic fingerprints:
 
 ```bash
 inferref align init trace/ engine.adapter.json --dir alignment/
+inferref align init trace/ engine.adapter.json --dir alignment-2d/ --scenario scenario/
 inferref align plan alignment/
 inferref align run alignment/ --limit 1
 inferref align status alignment/
 inferref align narrow alignment/
+inferref align verify-patch alignment/ --rebuild --json
 inferref align report alignment/
 ```
+
+`--scenario` enables temporal + spatial midpoint narrowing with a minimal
+testcase plan; `inferref align verify-patch` (and MCP
+`inferref_verify_patch`) checks binary freshness, unchanged-binary warnings,
+error deltas, and neighbor regressions. Full-mode `compare --first-failure`
+output includes deterministic `diagnostic_fingerprints`; `status_only` omits
+them.
 
 Alignment sessions keep an event log and distinguish current evidence from
 historical or stale results by trace, testcase, adapter, engine revision, and
 comparison policy. Every command also supports `--json` for automation. See
-[the Alignment Orchestrator specification](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_0.10_Alignment_Orchestrator.md)
+[the Alignment Orchestrator specification](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_0.10_Alignment_Orchestrator.md),
+[the 2D alignment and Adapter v0.3 freeze](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md)
 and [the Agent workflow guide](https://github.com/Blackwood416/InferRef/blob/main/docs/AGENT_WORKFLOW.md).
 
 `region detect` recognises Linear, RMSNorm, RoPE, Attention, SwiGLU and friends from the module
@@ -271,14 +300,20 @@ inferref-mcp --read-root E:/trusted/workspace --write-root E:/trusted/runs
 From a source checkout, use `pip install -e ".[agent]"` instead.
 
 For a local MCP host, configure the `inferref-mcp` executable from this virtual
-environment as a stdio server. The tools are `inferref_capabilities`,
-`inferref_context`, `inferref_extract_testcase`, `inferref_compare_outputs`, and
-`inferref_run_engine`, plus `inferref_run_scenario` for stateful testcase
-chains. Read and write roots are host policy, not tool arguments; requests
-outside them are rejected. If omitted, both policies default to the server's
-current working directory. These path checks prevent accidental and static
-lexical/resolve-based escapes; they are not a strong sandbox boundary against a
-same-user process racing directory symlinks or Windows reparse points.
+environment as a stdio server. The 15 tools are `inferref_capabilities`,
+`inferref_context`, `inferref_extract_testcase`, `inferref_compare_outputs`,
+`inferref_run_engine`, `inferref_run_scenario`, `inferref_alignment_init`,
+`inferref_alignment_plan`, `inferref_alignment_run`,
+`inferref_alignment_status`, `inferref_alignment_summary`,
+`inferref_alignment_narrow`, `inferref_alignment_note`,
+`inferref_alignment_report`, and `inferref_verify_patch`. Read and write roots
+are host policy, not tool arguments; requests outside them are rejected. If
+omitted, both policies default to the server's current working directory.
+These path checks prevent accidental and static lexical/resolve-based escapes;
+they are not a strong sandbox boundary against a same-user process racing
+directory symlinks or Windows reparse points. The blind evaluation proxy
+(`evaluation_mcp.py`) intentionally exposes only `inferref_capabilities`,
+`inferref_context`, and `inferref_run_engine`.
 
 Adapter JSON is executable configuration: InferRef uses an argv array and
 `shell=False`, but the configured process must still be trusted. The complete
@@ -309,7 +344,7 @@ duplicating their content. Release builds also attach
 working outside a source checkout:
 
 ```powershell
-tar -xzf inferref-skill-0.13.1.tar.gz -C "$HOME\.codex\skills"
+tar -xzf inferref-skill-0.13.2.tar.gz -C "$HOME\.codex\skills"
 ```
 
 ### Blind Agent repair evaluation
@@ -399,11 +434,12 @@ execution, and hashes every executable component before version detection, after
 version detection, and after the Agent exits. On Windows this binds `node.exe` and
 `codex.js` separately for Codex, and the actual Claude executable for Claude.
 
-Attestation v0.5 binds repository, runtime, distribution, evaluator source and
+Attestation v0.6 binds repository, runtime, distribution, evaluator source and
 benchmark evidence before and after evaluation, plus the Agent command-chain
 hashes, a path-free normalized argv policy with a verifiable digest, model
 evidence level and request-satisfaction verdict, sealed MCP audit, final patch,
-visible/holdout results, transcript hashes, duration, and available usage/cost.
+visible/holdout results, transcript hashes, duration, available usage/cost, and
+per-cell aggregates; Attestation v0.5 remains readable.
 When Claude Code uses `--claude-settings`, the settings file is captured
 no-follow before and after the Agent run; the attestation publishes only size,
 SHA-256 and an unchanged verdict, never the path or contents. A CLI that

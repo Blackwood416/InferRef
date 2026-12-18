@@ -58,16 +58,25 @@ The response is the standard envelope:
   "operation": "capabilities",
   "status": "ok",
   "data": {
-    "inferref_version": "0.9.2",
+    "inferref_version": "0.13.1",
     "formats": {"trace": "...", "testcase": "...", "suite": "...", "scenario": "...", "tensor": "...", "engine_adapter": "..."},
     "operations": [
       {"name": "context", "mutates": false, "description": "..."},
       {"name": "extract_testcase", "mutates": true, "description": "..."},
       {"name": "compare_outputs", "mutates": false, "description": "..."},
       {"name": "run_engine", "mutates": true, "description": "..."},
-      {"name": "run_scenario", "mutates": true, "description": "..."}
+      {"name": "run_scenario", "mutates": true, "description": "..."},
+      {"name": "alignment_init", "mutates": true, "description": "..."},
+      {"name": "alignment_plan", "mutates": false, "description": "..."},
+      {"name": "alignment_run", "mutates": true, "description": "..."},
+      {"name": "alignment_status", "mutates": false, "description": "..."},
+      {"name": "alignment_summary", "mutates": false, "description": "..."},
+      {"name": "alignment_narrow", "mutates": false, "description": "..."},
+      {"name": "alignment_note", "mutates": true, "description": "..."},
+      {"name": "alignment_report", "mutates": true, "description": "..."},
+      {"name": "verify_patch", "mutates": true, "description": "..."}
     ],
-    "mcp_tools": ["inferref_context", "inferref_extract_testcase", "inferref_compare_outputs", "inferref_run_engine", "inferref_run_scenario", "inferref_capabilities"]
+    "mcp_tools": ["inferref_capabilities", "inferref_context", "inferref_extract_testcase", "inferref_compare_outputs", "inferref_run_engine", "inferref_run_scenario", "inferref_alignment_init", "inferref_alignment_plan", "inferref_alignment_run", "inferref_alignment_status", "inferref_alignment_summary", "inferref_alignment_narrow", "inferref_alignment_note", "inferref_alignment_report", "inferref_verify_patch"]
   },
   "diagnostics": [],
   "next_actions": [{"operation": "context", "reason": "Inspect a trace or testcase before extracting or executing it."}]
@@ -97,8 +106,9 @@ the adapter or runtime-bridge project that the agent facade then executes.
 
 ## 4. Configure MCP (optional)
 
-The MCP transport is a stdio server that exposes the same five operations as
-tools. Start it with explicit path-policy roots:
+The MCP transport is a stdio server that exposes the same core operations plus
+alignment and verification tools as 15 MCP tools. Start it with explicit
+path-policy roots:
 
 ```bash
 inferref-mcp --read-root <workspace> --write-root <runs>
@@ -128,6 +138,14 @@ a sandbox; the adapters the tools execute are trusted code.
 
 ## 5. Standard agent loop
 
+Alignment-first loop for numerical debugging:
+
+```text
+discover -> align init [--scenario] -> align plan -> align run -> align narrow -> fix -> inferref_verify_patch(rebuild=True)
+```
+
+For legacy standalone extraction and scenario chains:
+
 ```text
 discover -> context -> extract -> run / scenario -> compare -> fix -> rerun
 ```
@@ -135,16 +153,45 @@ discover -> context -> extract -> run / scenario -> compare -> fix -> rerun
 | Step | CLI | MCP tool |
 | --- | --- | --- |
 | discover | `inferref agent capabilities --json` | `inferref_capabilities` |
+| init alignment | `inferref align init trace/ adapter.json --dir alignment/ --json` | `inferref_alignment_init(trace, adapter, session_dir=...)` |
+| init 2D alignment | `inferref align init trace/ adapter.json --dir alignment/ --scenario scenario/ --json` | `inferref_alignment_init(..., scenario=...)` |
+| plan | `inferref align plan alignment/ --json` | `inferref_alignment_plan(session=...)` |
+| run | `inferref align run alignment/ --boundary region:1 --json` | `inferref_alignment_run(session, adapter, ...)` |
+| narrow | `inferref align narrow alignment/ --json` | `inferref_alignment_narrow(session, ...)` |
+| verify patch | `inferref align verify-patch alignment/ --rebuild --json` | `inferref_verify_patch(session, rebuild=True)` |
 | context | `inferref agent context trace/ --json` | `inferref_context(path)` |
 | extract | `inferref agent extract trace/ --region "..." -o repro/ ...` | `inferref_extract_testcase(trace, output, region=..., input_names=[...], output_names=[...], contracts=[...])` |
 | run | `inferref agent run repro/ --adapter adapter.json --runs-dir runs --json` | `inferref_run_engine(testcase, adapter, runs_root)` |
 | scenario | `inferref agent run_scenario scenarios/kv-chain --adapter adapter.json --runs-dir runs --json` | `inferref_run_scenario(scenario, adapter, runs_root, state_mode="reference", compare_state=false)` |
-| compare | `inferref agent compare repro/ engine-out/ --json` | `inferref_compare_outputs(testcase, engine_output)` |
-| fix + rerun | edit your engine, then repeat `run` or `compare` | same tools |
+| compare | `inferref agent compare repro/ engine-out/ --first-failure --json` | `inferref_compare_outputs(testcase, engine_output)` |
+| fix + verify | edit engine, then `inferref align verify-patch alignment/ --rebuild --json` | `inferref_verify_patch(session, rebuild=True)` |
 
 Stay inside the loop: `context` before `extract`, `extract` before `run`, and
 `compare` (or the comparison inside `run`) before declaring success. The
 envelope's `next_actions` tells you the next step when you are unsure.
+
+In full-mode compare/MCP responses, inspect `diagnostic_fingerprints` on a
+failing numeric comparison (`pattern_id`, `confidence`, `root_cause_class`,
+`evidence`). They are deterministic hints and are omitted from `status_only`
+responses. `inferref_verify_patch` reports `binary_changed`, an unchanged-binary
+warning, previous/current status, error delta, first-failure movement, and
+neighbor regressions; use `rebuild=True` (or `--rebuild`) to run an Adapter v0.3
+`build` hook.
+
+The full `inferref-mcp` server exposes 15 tools (core, alignment, and
+verification). The blind evaluation proxy `evaluation_mcp.py` exposes only
+`inferref_capabilities`, `inferref_context`, and `inferref_run_engine`; it does
+not expose alignment tools or `inferref_verify_patch`.
+
+Evaluation v0.3 supports three ablation arms (`inferref_full`,
+`inferref_status_only`, `no_inferref`), `--repeats N`, and
+`--randomize-order`, with Attestation v0.6 (v0.5 remains readable):
+
+```bash
+inferref agent evaluate examples/agent_eval/rope_sign/benchmark.json \
+  --agents codex,claude --report-dir .scratch/agent-eval/rope-sign \
+  --arm inferref_full,no_inferref --repeats 3 --randomize-order --json
+```
 
 ## 6. Inspect a trace
 
@@ -390,8 +437,13 @@ inferref agent run_scenario tests/fixtures/scenarios/kv-chain \
 
 - [Agent Protocol v0.1](spec/InferRef_Agent_Protocol_v0.1.md) - envelope,
   status, diagnostics, next_actions;
-- [Engine Adapter v0.2](spec/InferRef_Engine_Adapter_v0.2.md) - adapter JSON,
-  placeholders, capability preflight;
+- [Engine Adapter v0.3](spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md) -
+  adapter JSON v0.3 (`binary_paths`, `build`), placeholders, capability
+  preflight, and 2D alignment;
+- [Evaluation v0.3](spec/InferRef_0.13_Evaluation_v0.3.md) - three arms,
+  repeats, and Attestation v0.6;
+- [0.13 quantization and Agent loop](spec/InferRef_0.13_Quantization_and_Agent_Loop.md) -
+  contracts, importers, diagnostic fingerprints, and benchmarks;
 - [Scenario v0.1](spec/InferRef_Scenario_v0.1.md) - state binding and replay
   modes;
 - [Contract Schema v0.1](spec/InferRef_Contract_Schema_v0.1.md) - executable

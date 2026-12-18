@@ -68,7 +68,7 @@ _CREDENTIAL_PATTERNS = (
 )
 
 _COMMAND_RE = re.compile(
-    r"\binferref\b\s+([a-z][a-z0-9_]*)(?:\s+([a-z][a-z0-9_]*))?"
+    r"\binferref\b\s+([a-z][a-z0-9_]*)(?:\s+([a-z][a-z0-9_-]*))?"
 )
 _FLAG_RE = re.compile(r"(?<![A-Za-z0-9])(--[a-z][a-z0-9-]*|-[a-z])(?![A-Za-z0-9])")
 
@@ -206,14 +206,17 @@ def _extract_mentions(
             for command, line_flags in _span_commands((kind, span)):
                 commands.add(command)
                 flags.setdefault(command, set()).update(line_flags)
-            for tool_match in re.finditer(r"\binferref_[a-z_]+", span):
+            for tool_match in re.finditer(r"\binferref_[a-z_]+\b", span):
+                tool = tool_match.group(0)
+                if tool in {"inferref_full", "inferref_status_only"}:
+                    continue
                 # Skip JSON field names such as "inferref_version".
                 if (
                     span[tool_match.start() - 1 : tool_match.start()] == '"'
                     and span[tool_match.end() : tool_match.end() + 1] == '"'
                 ):
                     continue
-                tools.add(tool_match.group(0))
+                tools.add(tool)
     return commands, tools, flags
 
 
@@ -307,7 +310,7 @@ def _cli_choices(repo: Path, *args: str) -> set[str]:
         return set()
     choices: set[str] = set()
     for line in result.stdout.splitlines():
-        match = re.match(r"^ {4}([a-z_]+)(?: {2,}.*)?$", line)
+        match = re.match(r"^ {4}([a-z][a-z0-9_-]*)(?: {2,}.*)?$", line)
         if match is not None:
             choices.add(match.group(1))
     return choices

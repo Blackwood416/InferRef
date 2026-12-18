@@ -82,9 +82,52 @@ requirements (the fixture steps are float32, rank <= 4, with
 `multiple_outputs` on the prefill step). Read `data.steps[].state_status` and
 `data.steps[].run` to localise the first divergence.
 
+## 4. 2D Step x Layer stateful decode narrowing
+
+For a stateful decode engine with step and layer boundaries, initialize a
+scenario-backed Alignment Session v0.2 and use temporal + spatial midpoint
+narrowing instead of guessing:
+
+```powershell
+inferref align init trace/ adapter.json --dir alignment/ --scenario scenario/ --json
+inferref align plan alignment/ --json
+inferref align run alignment/ --boundary step:0 --json
+inferref align narrow alignment/ --json
+```
+
+`align narrow` returns the smallest confirmed failing boundary, temporal/spatial
+midpoint probes, and a minimal testcase plan for the isolated step/region.
+Record any custom tooling escape hatch with
+`inferref align note alignment/ <boundary> missing-observation "<reason>" --json`.
+
+## 5. C++ compiled-engine patch loop (Adapter v0.3 + verify_patch)
+
+Use an Engine Adapter v0.3 with `binary_paths` and an opt-in `build` hook so
+binary freshness is fingerprinted automatically:
+
+```powershell
+inferref align init trace/ adapter.json --dir alignment/ --json
+inferref align run alignment/ --boundary region:1 --json
+# edit engine.cpp, then rebuild and re-verify the failing boundary + neighbors
+inferref align verify-patch alignment/ --rebuild --json
+```
+
+`inferref align verify-patch` delegates to `inferref_verify_patch` and reports
+`binary_changed`, an unchanged-binary warning when appropriate, error delta,
+first-failure movement, and neighbor regressions. Omit `--rebuild` to check
+whether the built binary actually changed; pass `--no-neighbors` for the active
+boundary only.
+
+In full-mode compare output, inspect `diagnostic_fingerprints` (for example
+`sign_inversion`, `group_boundary_periodic`, `single_slice_localized`) to guide
+the fix; they are omitted in `status_only` evaluation responses.
+
 ## Deeper docs
 
-- `docs/spec/InferRef_Agent_Protocol_v0.1.md`
-- `docs/spec/InferRef_Scenario_v0.1.md`
-- `docs/spec/InferRef_0.6_Contract_Ecosystem.md`
-- `docs/EXTENDING.md`
+- [0.13 quantization and Agent loop](../../../docs/spec/InferRef_0.13_Quantization_and_Agent_Loop.md)
+- [0.13 2D alignment and Adapter v0.3](../../../docs/spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md)
+- [0.13 Evaluation v0.3](../../../docs/spec/InferRef_0.13_Evaluation_v0.3.md)
+- [Agent Protocol v0.1](../../../docs/spec/InferRef_Agent_Protocol_v0.1.md)
+- [Scenario v0.1](../../../docs/spec/InferRef_Scenario_v0.1.md)
+- [0.6 Contract Ecosystem](../../../docs/spec/InferRef_0.6_Contract_Ecosystem.md)
+- [EXTENDING](../../../docs/EXTENDING.md)

@@ -3,6 +3,38 @@
 User-facing changes belong here. Historical implementation evidence remains in
 [development status](docs/dev/status/README.md).
 
+## 0.13.2 — 2026-12-17
+
+0.13.2 aligns CLI, package exports, documentation and the Agent skill with the
+0.13 surface and adds a parity gate to prevent future drift. Wire formats and
+ABI versions are unchanged from 0.13.1.
+
+### Added
+
+- `inferref align verify-patch <session> [--rebuild] [--no-neighbors] [--adapter <path>] [--json]`
+  delegating to `inferref.agent.service.verify_patch`, with the same
+  binary-fingerprint, unchanged-binary warning, and delta/regression semantics
+  as MCP `inferref_verify_patch`.
+- Lazy re-exports of the offline quantization importers
+  (`ImportedQuantization`, `GGUFModel`, `GGUFTensorInfo`, `parse_gguf`,
+  `import_gguf`, `import_awq`, `import_gptq`, `import_torchao`) from
+  `inferref.quantization` while keeping the package import stdlib-only until an
+  importer attribute is accessed.
+- `tests/core/test_doc_entrypoint_parity.py` gate checking MCP tool names,
+  built-in contract IDs, adapter/evaluation/attestation version references,
+  `inferref align verify-patch` documentation, and README absolute links.
+
+### Changed
+
+- Brought `skills/inferref/` and `docs/AGENT_WORKFLOW.md` up to 0.13.x:
+  Alignment Session v0.2 (`--scenario`), 2D narrowing, diagnostic
+  fingerprints, Adapter v0.3 (`binary_paths`/`build`), all 15 MCP tools,
+  `inferref_verify_patch`, Evaluation v0.3 flags/Attestation 0.6, and the
+  current contract/quantization reference.
+- Updated `README.md` and `docs/index.md` to remove stale 0.12.x / Attestation
+  v0.5 framing and link the 0.13 alignment, quantization, importer and MoE/GDN
+  specifications directly.
+
 ## 0.13.1 — 2026-12-17
 
 0.13.1 closes real-checkpoint importer ambiguity and hardens packed C++

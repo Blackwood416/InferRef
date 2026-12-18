@@ -488,6 +488,51 @@ def cmd_align_note(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# -- align verify-patch ----------------------------------------------------
+
+
+def cmd_align_verify_patch(args: argparse.Namespace) -> int:
+    session_dir = _resolve_session_dir(args.session)
+    if not (session_dir / "alignment.json").is_file():
+        print(f"error: no alignment session found at {session_dir}", file=sys.stderr)
+        return EXIT_USAGE
+
+    from inferref.agent.service import verify_patch
+
+    adapter_path = Path(args.adapter).resolve() if args.adapter else None
+    response = verify_patch(
+        session_dir,
+        rebuild=bool(args.rebuild),
+        include_neighbors=not bool(args.no_neighbors),
+        adapter_path=adapter_path,
+    )
+    payload = response.to_dict()
+    data = response.data if isinstance(response.data, dict) else {}
+    lines = [
+        f"Patch verification: {response.status}",
+        f"  Boundary:       {data.get('boundary', 'unknown')}",
+        f"  Current status: {data.get('current_status', 'unknown')}",
+        f"  Binary changed: {data.get('binary_changed')}",
+    ]
+    if data.get("warning"):
+        lines.append(f"  Warning:        {data['warning']}")
+    if data.get("error_ratio") is not None:
+        lines.append(f"  Error ratio:    {data['error_ratio']}")
+    for regression in data.get("regressions", ()) or ():
+        lines.append(
+            "  Regression:     "
+            f"{regression.get('boundary')} "
+            f"({regression.get('previous_status')} -> {regression.get('current_status')})"
+        )
+    if response.status != "pass" and response.diagnostics:
+        for diagnostic in response.diagnostics:
+            message = diagnostic.get("message") if isinstance(diagnostic, dict) else None
+            if message:
+                lines.append(f"  Error:          {message}")
+    _emit(payload, "\n".join(lines), args.json)
+    return EXIT_OK if response.status == "pass" else EXIT_FAIL
+
+
 # -- align report ----------------------------------------------------------
 
 
@@ -601,6 +646,26 @@ def register_align_subparsers(subparsers: argparse._SubParsersAction[Any], name:
     p_note.add_argument("--author", default="user", help="author identifier")
     p_note.add_argument("--json", action="store_true", help="emit json")
     p_note.set_defaults(func=cmd_align_note)
+
+    # verify-patch
+    p_verify = align_subs.add_parser(
+        "verify-patch",
+        help="verify the active failing boundary and neighbors after an engine patch",
+    )
+    p_verify.add_argument("session", help="alignment session directory")
+    p_verify.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="run the adapter's opt-in build hook before verification",
+    )
+    p_verify.add_argument(
+        "--no-neighbors",
+        action="store_true",
+        help="verify only the active failing boundary without neighbors",
+    )
+    p_verify.add_argument("--adapter", help="optional adapter path override")
+    p_verify.add_argument("--json", action="store_true", help="emit json")
+    p_verify.set_defaults(func=cmd_align_verify_patch)
 
     # report
     p_report = align_subs.add_parser("report", help="generate markdown report and json sidecar")

@@ -1,16 +1,16 @@
 # Package distribution
 
-InferRef 0.13.1 is the current release. Install it with:
+InferRef 0.13.2 is the current release. Install it with:
 
 ```bash
-python -m pip install inferref==0.13.1
+python -m pip install inferref==0.13.2
 ```
 
-The immutable `v0.13.1` source tag can also be installed directly without a
+The immutable `v0.13.2` source tag can also be installed directly without a
 manual clone:
 
 ```bash
-python -m pip install "inferref @ git+https://github.com/Blackwood416/InferRef.git@v0.13.1"
+python -m pip install "inferref @ git+https://github.com/Blackwood416/InferRef.git@v0.13.2"
 ```
 
 ## Build and verify locally
@@ -112,15 +112,15 @@ repository. The skill archive extracts as `inferref/` for a skills directory.
 The local asset builder is:
 
 ```powershell
-python scripts/build_release_assets.py --output .scratch/release-assets-0.13.1
+python scripts/build_release_assets.py --output .scratch/release-assets-0.13.2
 ```
 
 To include wheel/sdist hashes in `SHA256SUMS`, pass them explicitly:
 
 ```powershell
-python scripts/build_release_assets.py --output .scratch/release-assets-0.13.1 `
-  --extra-artifact .scratch/release-0.13.1/inferref-0.13.1-py3-none-any.whl `
-  --extra-artifact .scratch/release-0.13.1/inferref-0.13.1.tar.gz
+python scripts/build_release_assets.py --output .scratch/release-assets-0.13.2 `
+  --extra-artifact .scratch/release-0.13.2/inferref-0.13.2-py3-none-any.whl `
+  --extra-artifact .scratch/release-0.13.2/inferref-0.13.2.tar.gz
 ```
 
 Before releasing: update both source version declarations, move Unreleased
@@ -130,11 +130,10 @@ and publish the GitHub Release. Releasing a new version is a separate operation
 from merging these QA fixes. The workflow is not retroactively triggered for
 the already published v0.10.0 release.
 
-For the 0.13.1 release, tag `v0.13.1` is created only after branch CI and the
-release decision. Qualification for 0.13.1 includes the 0.13.0 packaging and
-install checks plus the explicit AWQ/GPTQ layout/version, bfloat16 scale and
-C++ packed-tail validation surfaces. See
-[release notes](releases/0.13.1.md).
+For the 0.13.2 release, tag `v0.13.2` is created only after branch CI and the
+release decision. Qualification for 0.13.2 includes the 0.13.1 packaging and
+install checks plus CLI/skill/README parity and the doc-entrypoint drift gate.
+See [release notes](releases/0.13.2.md).
 
 ## PyPI publication
 
@@ -144,8 +143,8 @@ exact wheel and sdist built from the release tag, after tag qualification:
 ```powershell
 uv publish --publish-url https://upload.pypi.org/legacy/ `
   --token $env:UV_PUBLISH_TOKEN `
-  .scratch/release-0.13.1/inferref-0.13.1-py3-none-any.whl `
-  .scratch/release-0.13.1/inferref-0.13.1.tar.gz
+  .scratch/release-0.13.2/inferref-0.13.2-py3-none-any.whl `
+  .scratch/release-0.13.2/inferref-0.13.2.tar.gz
 ```
 
 Verify PyPI project-name ownership, configure credentials or a trusted publisher

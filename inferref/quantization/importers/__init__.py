@@ -145,8 +145,10 @@ def _scales_to_float32(scales: np.ndarray) -> np.ndarray:
     """Return owned float32 scales, decoding uint16 bfloat16 carriers."""
 
     if scales.dtype == np.dtype("uint16"):
-        bits = scales.astype(np.uint32) << np.uint32(16)
-        return np.array(bits.view(np.float32), dtype=np.float32, copy=True)
+        from inferref.tensor.dtype_numpy import bfloat16_bytes_to_float32
+
+        decoded = bfloat16_bytes_to_float32(scales)
+        return np.array(decoded, dtype=np.float32, copy=True)
     return np.array(scales, dtype=np.float32, copy=True)
 
 
