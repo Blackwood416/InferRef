@@ -1,4 +1,4 @@
-"""Explicit affine INT8/INT4, NF4, LUT, and scaled FP8 semantics with lazy imports."""
+"""Explicit affine INT8/INT4/MLX affine, NF4, LUT, and scaled FP8 semantics with lazy imports."""
 
 from typing import TYPE_CHECKING
 

@@ -264,6 +264,18 @@ inline bool QuantizationSpecsEqual(const QuantizationSpec &left,
            left.saturation == right.saturation;
 }
 
+inline bool operator==(const QuantizationSpec &left,
+                       const QuantizationSpec &right)
+{
+    return QuantizationSpecsEqual(left, right);
+}
+
+inline bool operator!=(const QuantizationSpec &left,
+                       const QuantizationSpec &right)
+{
+    return !QuantizationSpecsEqual(left, right);
+}
+
 inline bool IsNf4Codebook(const IRTensor &codebook){
     if (codebook.dtype != DataType::kFloat32 ||
         codebook.shape != std::vector<std::int64_t>({16}) ||
@@ -738,20 +750,18 @@ inline std::vector<std::int32_t> DecodeCodes(const IRTensor &codes)
     switch (codes.dtype)
     {
     case DataType::kInt8:
-    {
-        for (std::int64_t i = 0; i < count; ++i)
-        {
-            out[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(
-                static_cast<std::int8_t>(codes.data[static_cast<std::size_t>(i)]));
-        }
-        return out;
-    }
     case DataType::kUInt8:
     {
+        if (codes.data.size() != static_cast<std::size_t>(count))
+            throw QuantizationError("8-bit code payload size mismatch");
+        const bool is_unsigned = codes.dtype == DataType::kUInt8;
         for (std::int64_t i = 0; i < count; ++i)
         {
-            out[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(
-                static_cast<std::uint8_t>(codes.data[static_cast<std::size_t>(i)]));
+            out[static_cast<std::size_t>(i)] = is_unsigned
+                ? static_cast<std::int32_t>(
+                      static_cast<std::uint8_t>(codes.data[static_cast<std::size_t>(i)]))
+                : static_cast<std::int32_t>(
+                      static_cast<std::int8_t>(codes.data[static_cast<std::size_t>(i)]));
         }
         return out;
     }

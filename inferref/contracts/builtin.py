@@ -305,7 +305,14 @@ def _affine_w4_weight_issues(
 
     try:
         spec = QuantizationSpec.from_dict(weight.get("quantization"))
-        if spec.scheme in MLX_AFFINE_SCHEMES or spec.scheme == "nf4/v1" or spec.scheme in LUT_SCHEMES or spec.storage_dtype not in {"int4", "uint4"} or len(spec.logical_shape) != 2 or weight.get("dtype") != spec.storage_dtype:
+        if (
+            spec.scheme in MLX_AFFINE_SCHEMES
+            or spec.scheme == "nf4/v1"
+            or spec.scheme in LUT_SCHEMES
+            or spec.storage_dtype not in {"int4", "uint4"}
+            or len(spec.logical_shape) != 2
+            or weight.get("dtype") != spec.storage_dtype
+        ):
             return ["weight must be affine INT4/UINT4 [out_features, in_features]"]
         if x_shape and x_shape[-1] != spec.logical_shape[1]:
             return ["x last dimension must equal weight in_features"]

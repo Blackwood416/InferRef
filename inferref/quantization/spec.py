@@ -56,15 +56,16 @@ def _integer(value: Any, name: str, *, minimum: int = 0) -> None:
 
 @dataclass(frozen=True, kw_only=True)
 class QuantizationSpec:
-    """Affine INT8/INT4/UINT4, NF4, LUT, or scaled FP8 with explicit parameter references.
+    """Affine INT8/INT4/UINT4, MLX affine, NF4, LUT, or scaled FP8 descriptors.
 
     ``zero_point_value_id=None`` explicitly means a symmetric zero point of 0.
     IDs are immutable tensor value IDs, not filenames or runtime addresses.
     Per-group parameters have the logical shape with ``axis`` replaced by
-    ceil(axis length / group_size); the final group may be shorter.
-    NF4 and LUT schemes use flattened row-major blocks and a separately
-    referenced codebook instead of affine zero points. All schemes dequantize
-    in float32.
+    ceil(axis length / group_size); the final group may be shorter. MLX affine
+    schemes instead use an explicit float ``bias_value_id`` and require exact
+    divisibility by ``group_size``. NF4 and LUT schemes use flattened row-major
+    blocks and a separately referenced codebook instead of affine zero points.
+    All schemes dequantize in float32.
     """
 
     logical_shape: tuple[int, ...]
