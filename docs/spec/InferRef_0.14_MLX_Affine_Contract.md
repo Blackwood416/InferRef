@@ -252,6 +252,13 @@ Files: `inferref/quantization/importers/mlx.py`, `importers/__init__.py`,
     `testcase` writer (`ExtractedTestcase` return; no new TestCase class),
     binds the matching `linear/mlx-affine-*` contract, and records inputs
     `x`, `weight`, output `y`, plus `quantization_parameters` for scale/bias.
+  - `origin.trace` must be deterministic and not contain a deleted temporary
+    path (e.g. `mlx-affine-importer` or `mlx-affine-importer:<layer_prefix>`),
+    via the approved additive `origin` keyword on `extract_operator`.
+  - Note: real MLX shapes can be ambiguous without config hints (e.g. packed
+    `[4096, 128]` + scales `[4096, 16]` matches both `(bits=4, group=64)` and
+    `(bits=8, group=32)`); callers with `config.json` must pass explicit
+    `bits` and `group_size`, and ambiguity fails closed.
 - Lazy exports: add `unpack_mlx_uint32_weight`, `import_mlx_affine_weight`,
   `import_mlx_affine_linear_testcase` to `importers.__all__` / `_EXPORTS` and
   `inferref.quantization.__getattr__` / `__all__`; keep

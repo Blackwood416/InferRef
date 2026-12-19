@@ -121,6 +121,7 @@ Exclusive files:
 - `inferref/quantization/importers/mlx.py` (new)
 - `inferref/quantization/importers/__init__.py`
 - `inferref/quantization/__init__.py`
+- `inferref/testcase/extract.py` (narrow additive `origin` keyword for `extract_operator` approved 2026-12-19 so importer testcases carry a stable origin instead of a deleted temp path; default unchanged)
 - `tests/core/test_importer_mlx.py` (new)
 - `tests/core/test_quantization_importers.py`
 - `tests/fixtures/quantization_importers/builders.py` (additive MLX builders only)
