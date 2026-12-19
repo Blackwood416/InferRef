@@ -111,8 +111,44 @@ delta, first-failure movement, and neighbor regressions.
 
 ### Evaluation proxy boundary
 
-`evaluation_mcp.py` is a separate, deliberately smaller blind evaluation proxy.
-It exposes exactly three tools: `inferref_capabilities`, `inferref_context`,
-and `inferref_run_engine`. It does **not** expose the alignment tools or
-`inferref_verify_patch`; full alignment and verification tooling belongs to
-`inferref-mcp`.
+`evaluation_mcp.py` is a separate blind evaluation proxy. In 0.14 it exposes
+12 tools: the 3 core tools (`inferref_capabilities`, `inferref_context`,
+`inferref_run_engine`) plus the 9 alignment and verification tools
+(`inferref_alignment_init`, `inferref_alignment_plan`,
+`inferref_alignment_run`, `inferref_alignment_status`,
+`inferref_alignment_summary`, `inferref_alignment_narrow`,
+`inferref_alignment_note`, `inferref_alignment_report`,
+`inferref_verify_patch`). `capabilities()` advertises all 12 tools and reports
+`evaluation.alignment_available` plus `evaluation.alignment_uris`.
+
+Alignment inputs are addressed only through opaque URIs:
+
+- `eval://alignment/trace`
+- `eval://alignment/adapter`
+- `eval://alignment/scenario` (optional)
+- `eval://alignment/session`
+
+A benchmark enables alignment with an optional manifest block (format_version
+stays `0.3`):
+
+```json
+"alignment": {
+  "trace": "trace",
+  "adapter": "adapter.json",
+  "scenario": "scenario",
+  "session_name": "alignment"
+}
+```
+
+`trace` and `adapter` must be covered by `workspace_template`; `scenario` and
+`session_name` are optional. `candidate.required_tools` must contain the core
+three tools and may include any of the 12 evaluation tools.
+
+Single-testcase benchmarks (no `alignment` block) return clean structured
+errors: `alignment_init` reports `alignment_unavailable`, and other alignment
+or verification calls report `required_tool_sequence` until initialization
+succeeds. Each `alignment_run` executes one boundary and consumes one engine
+run; a caller-supplied `limit != 1` returns `invalid_request` without consuming
+a run. `verify_patch` consumes one engine run. Full-mode and `status_only`
+responses are recursively scrubbed of host paths and reference payloads, and
+the audit state machine validates all 12 tools, including budget exhaustion.

@@ -1,13 +1,13 @@
 ---
 name: inferref
-description: "Validate and debug inference engines with InferRef 0.13: alignment orchestrator sessions (including 2D Step x Layer narrowing), trace inspection, testcase extraction, Engine Adapter v0.3, numerical comparison, diagnostic fingerprints, verify-patch loops, stateful scenarios, quantization contracts, and suite validation. Use when a coding agent must validate an engine or kernel against InferRef artifacts, align an engine through an alignment session, isolate a failing region from a trace, write or run an engine adapter, interpret an InferRef agent response envelope, or run a prefill/decode scenario."
+description: "Validate and debug inference engines with InferRef 0.14: alignment orchestrator sessions (including 2D Step x Layer narrowing), trace inspection, testcase extraction, Engine Adapter v0.3, numerical comparison, diagnostic fingerprints, verify-patch loops, stateful scenarios, quantization contracts (including MLX affine), optional MLX frontend tracing, and suite validation. Use when a coding agent must validate an engine or kernel against InferRef artifacts, align an engine through an alignment session, isolate a failing region from a trace, write or run an engine adapter, interpret an InferRef agent response envelope, or run a prefill/decode scenario."
 ---
 
 # InferRef Engine Validation
 
 ## Standard loop
 
-Alignment-first workflow (0.13):
+Alignment-first workflow (0.14):
 
 ```text
 capabilities -> align init [--scenario] -> align plan -> align run -> align narrow [2D] -> fix -> inferref_verify_patch(rebuild=True)
@@ -42,7 +42,7 @@ discover -> context -> extract -> run / scenario -> compare [diagnostic fingerpr
 | --- | --- |
 | [references/cli.md](references/cli.md) | need the exact CLI subcommand, flag, or MCP tool name |
 | [references/adapter.md](references/adapter.md) | create, edit, or debug an Engine Adapter v0.3 JSON |
-| [references/protocol.md](references/protocol.md) | interpret an envelope, diagnostics, fingerprints, or the 15-tool MCP surface |
+| [references/protocol.md](references/protocol.md) | interpret an envelope, diagnostics, fingerprints, the 15-tool MCP surface, or the 12-tool evaluation proxy |
 | [references/workflows.md](references/workflows.md) | follow a full workflow with commands |
 
 ## Procedure
@@ -52,8 +52,18 @@ discover -> context -> extract -> run / scenario -> compare [diagnostic fingerpr
 Run `inferref agent capabilities --json` (or MCP `inferref_capabilities`) and read
 the returned formats, operations, and MCP tool names before relying on optional
 features. `inferref-mcp` exposes the full 15-tool server; the blind evaluation
-proxy `evaluation_mcp.py` exposes only `inferref_capabilities`,
-`inferref_context`, and `inferref_run_engine`.
+proxy `evaluation_mcp.py` exposes 12 tools: the core three
+(`inferref_capabilities`, `inferref_context`, `inferref_run_engine`) plus the 9
+alignment/verification tools (`inferref_alignment_init`,
+`inferref_alignment_plan`, `inferref_alignment_run`,
+`inferref_alignment_status`, `inferref_alignment_summary`,
+`inferref_alignment_narrow`, `inferref_alignment_note`,
+`inferref_alignment_report`, `inferref_verify_patch`). In evaluation sessions,
+alignment inputs are addressed by opaque
+`eval://alignment/{trace,adapter,scenario,session}` URIs; single-testcase
+benchmarks return structured `alignment_unavailable` /
+`required_tool_sequence` errors, each `alignment_run` executes one boundary
+and consumes one engine run, and `verify_patch` consumes one engine run.
 
 ### 2. Alignment-first session
 
@@ -107,10 +117,39 @@ For standalone workflows or multi-step chains:
 - `ok` means discovery/inspection succeeded; `pass` means validation, extraction, or boundary verification passed; `fail` indicates numerical mismatch; `error` indicates process or protocol failure.
 - Iterate fixes and rerun candidate boundaries until all in-scope frontier boundaries reach `verified` state, emitting `session_verified`.
 
-## 0.13 contract quick reference
+### 10. MLX affine import and MLX frontend
+
+- Check the MLX backend with `inferref doctor --frontend mlx`;
+  `inferref doctor --device metal` requires Metal on macOS Apple Silicon.
+- Import MLX affine weights offline with
+  `inferref.quantization.importers.mlx.import_mlx_affine_linear_testcase`,
+  `import_mlx_affine_weight`, or `unpack_mlx_uint32_weight` (also lazily
+  exported from `inferref.quantization`). Pass explicit `bits`/`group_size` from
+  `config.json` when packed/scales shapes are ambiguous; ambiguity fails closed.
+  The module includes a minimal numpy/stdlib `read_safetensors` reader.
+- Trace an MLX model with `compile_mlx_step_trace` (module/region-level only,
+  no op-level `mlx.core` interception; synthetic `mlx.<kind>.module` operators;
+  `bfloat16` preserved as raw uint16; `QuantizedLinear`/`QuantizedEmbedding`
+  auto-attach MLX affine descriptors; quantized trace `format_version` `1.0`,
+  plain `0.1`). `trace_mlx_lm_step` wraps one mlx-lm prefill/decode step and
+  raises clear guidance on Windows, where upstream `mlx_lm` imports the
+  POSIX-only `resource` module.
+- Feed the resulting trace into `inferref align init` like any other trace.
+
+## 0.14 contract quick reference
 
 - Quantized KV: `kv-cache/quantized-append/v1`, `attention/sdpa-gqa-quant-kv/v1`.
 - Quantization/linear: `linear/affine-int8/v1`, `linear/affine-int8-bias/v1`, `linear/affine-w4a16/v1`, `linear/affine-w4a16-bf16/v1`, `linear/nf4-w4a16/v1`, `linear/nf4-w4a16-bf16/v1`, `linear/lut-q2-w2a16/v1`, `linear/lut-q2-w2a16-bf16/v1`, `linear/mlx-affine-w4a16/v1`, `linear/mlx-affine-w4a16-bf16/v1`, `linear/mlx-affine-w8a16/v1`, `linear/mlx-affine-w8a16-bf16/v1`, `linear/w8a8-int32-accum/v1`, `linear/scaled-fp8/v1`, `linear/w8a8-int32-accum-bias/v1`.
+- MLX affine schemes and tokens: `mlx-affine-uint4/v1`, `mlx-affine-uint8/v1`
+  (`w = q * scale + bias`, `uint4`/`uint8` storage, `per_group` only,
+  `group_size` 32/64/128, exact divisibility, float `bias_value_id`,
+  `scale`/`bias` dtypes float32/float16/bfloat16, zero_point/codebook/
+  block_shape absent); capability tokens `quantization/mlx-affine/v1`,
+  `quantization/mlx-affine-uint4/v1/per_group`,
+  `quantization/mlx-affine-uint8/v1/per_group`. Reference helpers:
+  `dequantize_mlx_affine`, `mlx_affine_linear_w4a16`,
+  `mlx_affine_linear_w4a16_bf16`, `mlx_affine_linear_w8a16`,
+  `mlx_affine_linear_w8a16_bf16`.
 - Core ops: `rmsnorm/last-dim/v1`, `swiglu/mlp/v1`, `attention/sdpa-gqa/v1`, `rope/rotate-half/v1`, `kv-cache/append/v1`, `kv-cache/indexed-update/v1`.
 - MoE / Gated DeltaNet: `moe/topk-route-combine/v1`, `recurrence/gated-deltanet/v1`; routing uses `topk/index-set/v1` comparator.
-- Offline importers: GGUF (`Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q2_K`), AWQ (explicit `pack_order`), GPTQ (explicit `gptq_version`), TorchAO; read-only and numpy-only.
+- Offline importers: GGUF (`Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q2_K`), AWQ (explicit `pack_order`), GPTQ (explicit `gptq_version`), TorchAO, and MLX affine (`mlx-affine-uint4/v1`, `mlx-affine-uint8/v1`); read-only and numpy-only.

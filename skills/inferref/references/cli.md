@@ -8,9 +8,16 @@ differences unless `--first-failure` is passed.
 
 ## Environment and runtime
 
-- `inferref doctor [--device <cpu|cuda|xpu>] [--verify-plugins] [--json]` - prove
-  the runtime and accelerator state before starting.
-- Install: `uv pip install -e ".[torch,dev,agent]"`.
+- `inferref doctor [--device <cpu|cuda|xpu|metal>] [--frontend <auto|pytorch|mlx|all>] [--verify-plugins] [--json]` -
+  prove the runtime and accelerator state before starting. `--frontend`
+  defaults to `auto` (reports available frontends without failing when only one
+  is installed); `pytorch`, `mlx`, and `all` require the named frontend(s).
+  `--device metal` requires a working Metal backend (MLX on macOS Apple
+  Silicon).
+- Install: `uv pip install -e ".[torch,dev,agent]"`. For MLX workflows install
+  `inferref[mlx]` or `inferref[mlx-lm]` (Python 3.11 or newer; core stays
+  3.10+). The extras select `mlx` on macOS Apple Silicon, `mlx[cpu]` on Linux,
+  and `mlx` plus explicit `mlx-cpu` on Windows.
 
 ## Trace lifecycle
 
@@ -59,6 +66,31 @@ and `suite run`. The default comparator is `tensor/numeric/v1`.
 fingerprint carries `pattern_id`, `confidence`, `root_cause_class`, and
 `evidence`; `status_only` evaluation responses omit the field entirely.
 
+## Python-only MLX workflows
+
+MLX has no dedicated CLI command; use the Python entry points and feed the
+resulting trace or testcase into the normal CLI/alignment flow.
+
+- `compile_mlx_step_trace(model, inputs, *, output_dir, step_id=..., output_name=..., granularity="region", include_leaf_quantization=True, layer_pattern=..., model_name=..., seed=None, mx=None)` -
+  record a module/region-level `TracePackage` (synthetic
+  `mlx.<kind>.module` operators, nested regions, `mx.eval` at boundaries,
+  `bfloat16` preserved as raw uint16, automatic `QuantizedLinear`/
+  `QuantizedEmbedding` affine attachment). Quantized traces use
+  `format_version` `1.0`; plain traces use `0.1`. Module/region-level only (no
+  op-level `mlx.core` interception); `granularity="module"` is currently an
+  alias of region selection.
+- `trace_mlx_lm_step(model, prompt_tokens, *, cache=None, output_dir, ...)` -
+  guarded `mlx-lm` prefill/decode step helper. `mlx_lm` currently cannot import
+  on Windows because upstream imports the POSIX-only `resource` module; the
+  helper raises clear platform guidance.
+- Offline MLX affine importer: `inferref.quantization.importers.mlx` exposes
+  `unpack_mlx_uint32_weight`, `import_mlx_affine_weight`,
+  `import_mlx_affine_linear_testcase`, and `read_safetensors` (lazy exports
+  also from `inferref.quantization`). Pass explicit `bits`/`group_size` when
+  packed/scales shapes are ambiguous; ambiguity fails closed. The resulting
+  testcase uses a v0.4 contract and a stable `mlx-affine-importer[:prefix]`
+  origin.
+
 ## Agent operations
 
 - `inferref agent capabilities [--json]` - formats, operations, and MCP tool names.
@@ -74,7 +106,10 @@ fingerprint carries `pattern_id`, `confidence`, `root_cause_class`, and
   `--randomize-order` shuffles with a deterministic seed. Reports are Evaluation
   v0.3 and formal attestations are Attestation v0.6 (0.5 remains readable).
   `--codex-config` supplies an isolated JSON object of Codex `-c` overrides for
-  a local gateway.
+  a local gateway. A benchmark may declare an optional `alignment` block
+  (`trace`, `adapter`, optional `scenario`, optional `session_name`) to expose
+  the 12-tool evaluation MCP alignment/verify loop through opaque
+  `eval://alignment/*` URIs.
 
 ## Scenario
 
@@ -138,9 +173,19 @@ Start the server with `inferref-mcp --read-root <workspace> --write-root <runs>`
   engine patch, optionally rebuild via adapter v0.3 `build`, and report binary
   freshness, error delta, and neighbor regressions.
 
-The blind evaluation proxy `evaluation_mcp.py` exposes only
-`inferref_capabilities`, `inferref_context`, and `inferref_run_engine`; it does
-not expose the alignment tools or `inferref_verify_patch`.
+The blind evaluation proxy `evaluation_mcp.py` exposes 12 tools: the 3 core
+tools (`inferref_capabilities`, `inferref_context`, `inferref_run_engine`) plus
+the 9 alignment/verification tools (`inferref_alignment_init`,
+`inferref_alignment_plan`, `inferref_alignment_run`,
+`inferref_alignment_status`, `inferref_alignment_summary`,
+`inferref_alignment_narrow`, `inferref_alignment_note`,
+`inferref_alignment_report`, `inferref_verify_patch`). Alignment access uses
+opaque `eval://alignment/{trace,adapter,scenario,session}` URIs; single-testcase
+benchmarks return structured `alignment_unavailable` /
+`required_tool_sequence` errors, each `alignment_run` executes one boundary
+and consumes one engine run (`limit != 1` returns `invalid_request`), and
+`verify_patch` consumes one engine run. Responses are scrubbed of host paths
+and reference payloads in full and `status_only` modes.
 
 MCP roots are path-policy containment, not a sandbox. Exact root paths are host
 policy and are never committed to the repository.

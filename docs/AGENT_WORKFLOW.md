@@ -31,7 +31,9 @@ uv pip install -e ".[torch,dev,agent]"
 
 The `torch` extra is only needed to produce reference traces; reading,
 validating, extracting, comparing, and running against an engine do not need
-it. The `agent` extra adds the optional MCP transport.
+it. The `agent` extra adds the optional MCP transport. For MLX models,
+`inferref[mlx]` (Python 3.11 or newer) adds the optional module/region-level
+frontend; `inferref[mlx-lm]` adds the guarded `mlx-lm` step helper.
 
 Prove the installation before doing anything else:
 
@@ -39,10 +41,23 @@ Prove the installation before doing anything else:
 inferref doctor
 ```
 
-`doctor` reports the Python runtime, NumPy, PyTorch, and accelerator state
+`doctor` reports the Python runtime, NumPy, PyTorch, MLX, and accelerator state
 (`inferref doctor --device cpu` requires a working CPU device). A `pass` here
 means the runtime is ready; a `warn` for PyTorch is fine when you only run the
-engine-side loop.
+engine-side loop. Use `inferref doctor --frontend mlx` to require a working MLX
+frontend, `inferref doctor --frontend all` to require both PyTorch and MLX, and
+`inferref doctor --device metal` to require Metal on macOS Apple Silicon.
+
+For an MLX model, `inferref.frontend.mlx.compile_mlx_step_trace` records a
+module/region-level `TracePackage` that feeds `inferref align init` like any
+other trace (quantized traces use trace `format_version` `1.0`, plain traces
+`0.1`). It is module/region-level only (no op-level `mlx.core` tracing),
+preserves `bfloat16` as a raw uint16 carrier, and automatically attaches MLX
+affine descriptors to `QuantizedLinear`/`QuantizedEmbedding` leaves.
+`trace_mlx_lm_step` wraps one prefill or decode step for `mlx-lm` models where
+`mlx_lm` is importable; `mlx-lm` currently cannot import on Windows because
+upstream imports the POSIX-only `resource` module, and the helper raises clear
+platform guidance.
 
 ## 3. Discover the protocol
 
@@ -58,7 +73,7 @@ The response is the standard envelope:
   "operation": "capabilities",
   "status": "ok",
   "data": {
-    "inferref_version": "0.13.1",
+    "inferref_version": "0.14.0",
     "formats": {"trace": "...", "testcase": "...", "suite": "...", "scenario": "...", "tensor": "...", "engine_adapter": "..."},
     "operations": [
       {"name": "context", "mutates": false, "description": "..."},
@@ -179,9 +194,27 @@ neighbor regressions; use `rebuild=True` (or `--rebuild`) to run an Adapter v0.3
 `build` hook.
 
 The full `inferref-mcp` server exposes 15 tools (core, alignment, and
-verification). The blind evaluation proxy `evaluation_mcp.py` exposes only
-`inferref_capabilities`, `inferref_context`, and `inferref_run_engine`; it does
-not expose alignment tools or `inferref_verify_patch`.
+verification). The blind evaluation proxy `evaluation_mcp.py` now exposes 12
+tools: the 3 core tools (`inferref_capabilities`, `inferref_context`,
+`inferref_run_engine`) plus the 9 alignment and verification tools
+(`inferref_alignment_init`, `inferref_alignment_plan`,
+`inferref_alignment_run`, `inferref_alignment_status`,
+`inferref_alignment_summary`, `inferref_alignment_narrow`,
+`inferref_alignment_note`, `inferref_alignment_report`,
+`inferref_verify_patch`). Alignment access uses opaque
+`eval://alignment/{trace,adapter,scenario,session}` URIs and an optional
+benchmark `alignment` block (`trace`, `adapter`, optional `scenario`, optional
+`session_name`); `candidate.required_tools` must contain the core three and may
+include any of the 12. Single-testcase benchmarks return clean structured
+errors (`alignment_unavailable` / `required_tool_sequence`) for alignment
+tools. Each `alignment_run` executes one boundary and consumes one engine run
+(`limit != 1` returns `invalid_request`), and `verify_patch` consumes one
+engine run. Full and `status_only` responses are scrubbed of host paths and
+reference payloads, and the audit state machine validates the 12 tools. For a
+benchmark that declares alignment, the evaluation proxy follows the same
+`inferref_alignment_init` -> `inferref_alignment_plan` -> `inferref_alignment_run`
+-> `inferref_alignment_narrow` -> `inferref_verify_patch` loop as the full MCP
+server.
 
 Evaluation v0.3 supports three ablation arms (`inferref_full`,
 `inferref_status_only`, `no_inferref`), `--repeats N`, and
@@ -442,6 +475,9 @@ inferref agent run_scenario tests/fixtures/scenarios/kv-chain \
   preflight, and 2D alignment;
 - [Evaluation v0.3](spec/InferRef_0.13_Evaluation_v0.3.md) - three arms,
   repeats, and Attestation v0.6;
+- [0.14 MLX quantization and frontend](spec/InferRef_0.14_MLX_Quantization_and_Frontend.md) -
+  MLX affine schemes/contracts, offline importer, optional MLX frontend, and
+  evaluation MCP parity;
 - [0.13 quantization and Agent loop](spec/InferRef_0.13_Quantization_and_Agent_Loop.md) -
   contracts, importers, diagnostic fingerprints, and benchmarks;
 - [Scenario v0.1](spec/InferRef_Scenario_v0.1.md) - state binding and replay

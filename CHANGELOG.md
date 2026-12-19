@@ -3,6 +3,79 @@
 User-facing changes belong here. Historical implementation evidence remains in
 [development status](docs/dev/status/README.md).
 
+## 0.14.0 — 2026-12-19
+
+0.14.0 adds MLX affine 4-bit/8-bit quantization support across the Python
+reference, built-in contracts and C++ header, an offline MLX importer, an
+optional module/region-level MLX frontend with doctor diagnostics, and
+`evaluation_mcp.py` alignment/verification tool parity. Wire formats and
+schema versions are unchanged from 0.13.2.
+
+### Added
+
+- MLX affine quantization schemes `mlx-affine-uint4/v1` and
+  `mlx-affine-uint8/v1` (`w = q * scale + bias`): `uint4`/`uint8` storage,
+  `per_group` granularity only, `group_size` in `{32, 64, 128}` with exact
+  divisibility, float `bias_value_id`, `scale`/`bias` dtypes `float32`,
+  `float16` or `bfloat16` (uint16 carrier), and fail-closed rejection of
+  `zero_point_value_id`, codebook fields or `block_shape`. Non-MLX serialized
+  descriptors remain byte-identical; `bias_value_id` is emitted only for MLX.
+- Four built-in contracts `linear/mlx-affine-w4a16/v1`,
+  `linear/mlx-affine-w4a16-bf16/v1`, `linear/mlx-affine-w8a16/v1` and
+  `linear/mlx-affine-w8a16-bf16/v1`, plus capability tokens
+  `quantization/mlx-affine/v1`, `quantization/mlx-affine-uint4/v1/per_group`
+  and `quantization/mlx-affine-uint8/v1/per_group`.
+- Python reference helpers `dequantize_mlx_affine`,
+  `mlx_affine_linear_w4a16`, `mlx_affine_linear_w4a16_bf16`,
+  `mlx_affine_linear_w8a16` and `mlx_affine_linear_w8a16_bf16`, with lazy
+  exports from `inferref.quantization`.
+- C++ header parity: `QuantizationSpec` `has_bias`/`bias_value_id`,
+  `IsMlxAffine`, `ParseQuantizationSpec` validation, bit-exact
+  `DequantizeInputToFloat32` against Python goldens, and the narrow MLX
+  dependency branch in `testcase.hpp`.
+- Offline numpy-only MLX affine importer in
+  `inferref.quantization.importers.mlx` (`unpack_mlx_uint32_weight`,
+  `import_mlx_affine_weight`, `import_mlx_affine_linear_testcase`) with a
+  minimal numpy/stdlib `read_safetensors` reader and lazy exports from
+  `inferref.quantization`. Explicit `bits`/`group_size` are required when the
+  packed/scales shapes are ambiguous; testcase origin is stable
+  (`mlx-affine-importer[:prefix]`) with a v0.4 testcase.
+- Optional `inferref[mlx]` and `inferref[mlx-lm]` extras (Python >= 3.11;
+  core remains >= 3.10) with platform-aware MLX backends.
+- `inferref.frontend.mlx`: `compile_mlx_step_trace` (module/region-level
+  synthetic `mlx.<kind>.module` operators, nested regions, `mx.eval`
+  boundaries, bfloat16 uint16 preservation, automatic `QuantizedLinear`/
+  `QuantizedEmbedding` affine attachment, quantized trace `format_version`
+  `1.0` vs plain `0.1`) and guarded `trace_mlx_lm_step`.
+- `inferref doctor --frontend {auto,pytorch,mlx,all}`, `--device metal`, and an
+  additive `frontends` JSON section with MLX backend and backend-missing
+  diagnostics.
+- `evaluation_mcp.py` parity with 12 tools (3 core + 9 alignment/verify),
+  opaque `eval://alignment/{trace,adapter,scenario,session}` URIs, optional
+  benchmark `alignment` block (`trace`, `adapter`, optional `scenario`,
+  `session_name`), host-path/payload response scrubbing, single-testcase
+  structured errors, and audit state-machine validation.
+
+### Changed
+
+- Bumped `INFERREF_VERSION` and `pyproject.toml` to `0.14.0`.
+- Updated `README.md`, `docs/index.md`, `docs/DISTRIBUTION.md`,
+  `docs/AGENT_WORKFLOW.md`, `skills/inferref/`, and added
+  `docs/releases/0.14.0.md` for the 0.14.0 surface, including the 12-tool
+  evaluation MCP proxy and MLX affine/frontend documentation.
+- Extended `tests/core/test_doc_entrypoint_parity.py` to check the 12
+  evaluation MCP tools, 25 built-in contracts (including MLX affine), and the
+  current version/release-notes parity.
+
+### Fixed
+
+- Closed the 0.13 `evaluation_mcp.py` tool-parity gap by exposing alignment
+  and patch-verification tools through the blind-oracle proxy.
+- Corrected stale documentation that claimed the evaluation proxy exposes
+  only three tools and no alignment tools.
+- Single-testcase evaluation benchmarks now return clean structured errors
+  (`alignment_unavailable` / `required_tool_sequence`) for alignment tools.
+
 ## 0.13.2 — 2026-12-17
 
 0.13.2 aligns CLI, package exports, documentation and the Agent skill with the
