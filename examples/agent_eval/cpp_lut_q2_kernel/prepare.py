@@ -43,9 +43,7 @@ _CODEBOOK_VALUE_ID = 3
 def _ensure_repo_import_path() -> None:
     """Prefer the checkout's ``inferref`` package when running from a worktree."""
 
-    candidates: list[Path] = []
-    for parent in (BENCHMARK_DIR, *BENCHMARK_DIR.parents):
-        candidates.append(parent)
+    candidates: list[Path] = [BENCHMARK_DIR, *BENCHMARK_DIR.parents]
     configured = os.environ.get("INFERREF_CPP_INCLUDE")
     if configured:
         include = Path(configured).resolve()
