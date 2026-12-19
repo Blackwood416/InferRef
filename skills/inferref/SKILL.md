@@ -110,7 +110,7 @@ For standalone workflows or multi-step chains:
 ## 0.13 contract quick reference
 
 - Quantized KV: `kv-cache/quantized-append/v1`, `attention/sdpa-gqa-quant-kv/v1`.
-- Quantization/linear: `linear/affine-int8/v1`, `linear/affine-int8-bias/v1`, `linear/affine-w4a16/v1`, `linear/affine-w4a16-bf16/v1`, `linear/nf4-w4a16/v1`, `linear/nf4-w4a16-bf16/v1`, `linear/lut-q2-w2a16/v1`, `linear/lut-q2-w2a16-bf16/v1`, `linear/w8a8-int32-accum/v1`, `linear/scaled-fp8/v1`, `linear/w8a8-int32-accum-bias/v1`.
+- Quantization/linear: `linear/affine-int8/v1`, `linear/affine-int8-bias/v1`, `linear/affine-w4a16/v1`, `linear/affine-w4a16-bf16/v1`, `linear/nf4-w4a16/v1`, `linear/nf4-w4a16-bf16/v1`, `linear/lut-q2-w2a16/v1`, `linear/lut-q2-w2a16-bf16/v1`, `linear/mlx-affine-w4a16/v1`, `linear/mlx-affine-w4a16-bf16/v1`, `linear/mlx-affine-w8a16/v1`, `linear/mlx-affine-w8a16-bf16/v1`, `linear/w8a8-int32-accum/v1`, `linear/scaled-fp8/v1`, `linear/w8a8-int32-accum-bias/v1`.
 - Core ops: `rmsnorm/last-dim/v1`, `swiglu/mlp/v1`, `attention/sdpa-gqa/v1`, `rope/rotate-half/v1`, `kv-cache/append/v1`, `kv-cache/indexed-update/v1`.
 - MoE / Gated DeltaNet: `moe/topk-route-combine/v1`, `recurrence/gated-deltanet/v1`; routing uses `topk/index-set/v1` comparator.
 - Offline importers: GGUF (`Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q2_K`), AWQ (explicit `pack_order`), GPTQ (explicit `gptq_version`), TorchAO; read-only and numpy-only.
