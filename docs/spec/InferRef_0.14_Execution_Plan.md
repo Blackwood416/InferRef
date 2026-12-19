@@ -156,10 +156,11 @@ Exclusive files:
 - `inferref/cli/main.py` (`doctor --frontend` only)
 - `tests/core/test_frontend_mlx_unit.py` (new, fake MLX, runs in core CI)
 - `tests/core/test_doctor.py`
-- `tests/frontend/test_frontend_mlx_integration.py` (new, `@pytest.mark.mlx`,
+- `tests/mlx/test_frontend_mlx_integration.py` (new, `@pytest.mark.mlx`,
   skips cleanly without real mlx; optional env-gated real model test using
-  `INFERREF_MLX_MODEL_DIR`)
-- `tests/frontend/test_frontend_mlx_model.py` (optional, env-gated real
+  `INFERREF_MLX_MODEL_DIR`; placed under `tests/mlx/` so the PyTorch
+  `tests/frontend/conftest.py` importorskip does not block MLX-only CI)
+- `tests/mlx/test_frontend_mlx_model.py` (optional, env-gated real
   Qwen3.5-0.8B checkpoint test; may be folded into the integration file)
 
 Deliverables:
@@ -181,7 +182,7 @@ Deliverables:
    tolerance; `mx.quantize` -> importer -> `dequantize` bit-exact vs
    `mx.dequantize`; real `mlx-cpu` on Windows.
 
-Acceptance gate: `pytest tests/core/test_frontend_mlx_unit.py tests/core/test_doctor.py` green in core (no mlx); `pytest -m mlx tests/frontend/test_frontend_mlx_integration.py` green in `.scratch/mlx-venv`; `ruff check` clean.
+Acceptance gate: `pytest tests/core/test_frontend_mlx_unit.py tests/core/test_doctor.py` green in core (no mlx); `pytest -m mlx tests/mlx/test_frontend_mlx_integration.py` green in `.scratch/mlx-venv`; `ruff check` clean.
 
 ### W4 — M4 `evaluation_mcp.py` tool parity (Wave 2, parallel with W2/W3)
 
@@ -255,7 +256,7 @@ green.
 ### W6 — CI and release (PM, after W5)
 
 1. Add/verify CircleCI `mlx-windows` job (Python 3.12/3.13, `pip install -e ".[dev,mlx]"`,
-   `pytest -m mlx tests/core tests/frontend -q`) in branch and tag workflows;
+   `pytest -m mlx tests/core tests/mlx -q`) in branch and tag workflows;
    verify branch CI 16→N jobs all green before tagging.
 2. Build and validate distributions locally (`uv build`, `twine check`,
    `scripts/check_distributions.py --expected-version 0.14.0 --install`,
@@ -287,7 +288,7 @@ dependent package starts.
 | M1 C++ parity | `tests/core/test_cpp_quantization_goldens.py`, `cpp/examples/quantization_selftest/main.cpp`, regenerated goldens | C++17 toolchain | `ParseQuantizationSpec` + `DequantizeInputToFloat32` bit-exact vs Python golden vectors for uint4/uint8, group_size {32,64,128}, fp32/fp16/bf16 |
 | M2 Importer | `tests/core/test_importer_mlx.py`, `test_quantization_importers.py` | Core numpy-only | uint32 LSB-first unpack 4/8-bit, scale/bias dtype handling, safetensors path, v0.4 TestCase round-trip, fail-closed negatives, lazy exports |
 | M3 Frontend (fake) | `tests/core/test_frontend_mlx_unit.py`, `tests/core/test_doctor.py` | Core numpy-only | Fake module hierarchy -> TracePackage 1.0 -> alignment 2D narrowing; QuantizedLinear leaf quantization; bfloat16 raw bytes; `mx.eval` at boundaries; doctor `--frontend`/metal regex |
-| M3 Frontend (real) | `tests/frontend/test_frontend_mlx_integration.py` (`@pytest.mark.mlx`) | Windows/Linux `mlx[cpu]` or macOS; local `.scratch/mlx-venv` | Real QuantizedLinear 4/8-bit outputs match dequantize/linear helpers; `mx.quantize` -> importer -> dequantize bit-exact vs `mx.dequantize`; env-gated real Qwen3.5-0.8B-4bit checkpoint test |
+| M3 Frontend (real) | `tests/mlx/test_frontend_mlx_integration.py` (`@pytest.mark.mlx`) | Windows/Linux `mlx[cpu]` or macOS; local `.scratch/mlx-venv` | Real QuantizedLinear 4/8-bit outputs match dequantize/linear helpers; `mx.quantize` -> importer -> dequantize bit-exact vs `mx.dequantize`; env-gated real Qwen3.5-0.8B-4bit checkpoint test |
 | M4 Evaluation MCP | `tests/agent/test_evaluation_mcp_parity.py` | `inferref[agent]` | All 12 tools registered/audited/sanitized; no host-path/payload leakage; single-testcase benchmark clean errors; hierarchical benchmark narrow + verify_patch |
 | Docs/parity | `tests/core/test_doc_entrypoint_parity.py`, `tests/docs`, `scripts/check_agent_workflow_skill.py` | Core | MCP tools, contracts, versions, CLI flags, README absolute links |
 | Release | full pytest, Python 3.10 core, C++ ctest, ruff, build/install checks, branch/tag CI, post-publish venvs | All | No regressions; 0.14.0 artifacts verified |

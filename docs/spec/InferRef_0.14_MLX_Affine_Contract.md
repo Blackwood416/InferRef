@@ -311,7 +311,9 @@ default; tests must skip cleanly when mlx is unavailable).
 ### 9.3 `inferref/frontend/mlx/hierarchical.py`
 
 - Public API:
-  `compile_mlx_step_trace(model, inputs, *, output_dir, step_id="step", output_name="output", granularity="region", include_leaf_quantization=True, layer_pattern=DECODER_LAYER_PATTERN, model_name="unknown", seed=None) -> TracePackage`.
+  `compile_mlx_step_trace(model, inputs, *, output_dir, step_id="step", output_name="output", granularity="region", include_leaf_quantization=True, layer_pattern=DECODER_LAYER_PATTERN, model_name="unknown", seed=None, mx=None) -> TracePackage`.
+  `granularity` accepts `"region"` or `"module"` (currently equivalent
+  module/region selection; recorded as an alias, not an op-level split).
 - Module/region capture only (no `mlx.core` op interception):
   - discover modules via `model.named_modules()` (raise
     `HierarchicalTraceError` if absent/empty or no layer path matches
@@ -338,7 +340,11 @@ default; tests must skip cleanly when mlx is unavailable).
     `canonical_name="mlx.<kind>.module"`, execution indices `0..N-1`,
     positional args = materialized input arrays, result = output array,
     module_stack = path's module ids. Container modules create spans only,
-    no synthetic operator. Skip spans with no leaf ops.
+    no synthetic operator. Skip spans with no leaf ops; fail closed if the step
+    records zero leaf operators. `QuantizedEmbedding` maps to `Embedding` kind
+    while still attaching its affine descriptor; duck-typed quantized detection
+    requires all of `bits`, `group_size`, `mode` plus `weight`, `scales`,
+    `biases`.
   - values: full capture payloads written with `inferref.tensor.codec.write`
     under `tensors/v<8-digit>.irtensor`; canonical contiguous strides;
     external inputs marked `role="input"` with `graph.inputs`; final output
@@ -596,6 +602,6 @@ support needs a directory copy).
   with `mx.dequantize` (bit-exact float32), and `QuantizedLinear` trace
   region/quantization attachment.
 - CI: add an `mlx-windows` job (Python 3.12/3.13, `pip install -e ".[dev,mlx]"`,
-  `pytest -m mlx tests/core tests/frontend -q`) to branch and tag workflows
+  `pytest -m mlx tests/mlx -q`) to branch and tag workflows
   if it is stable; branch/tag CI must be green before tagging. Do not let
   `mlx` become a core dependency or break the no-torch core jobs.
