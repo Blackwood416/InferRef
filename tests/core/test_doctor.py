@@ -3,7 +3,7 @@ from __future__ import annotations
 import builtins
 import json
 
-from inferref.cli.main import EXIT_OK, main
+from inferref.cli.main import EXIT_FAIL, EXIT_OK, main
 from inferref.doctor import DOCTOR_FORMAT, DOCTOR_FORMAT_VERSION, run_doctor
 
 
@@ -96,3 +96,325 @@ def test_doctor_hardware_details_and_device_names(capsys) -> None:
     assert main(["doctor"]) == EXIT_OK
     text_out = capsys.readouterr().out
     assert "InferRef doctor:" in text_out
+
+
+# -- 0.14 frontend diagnostics ---------------------------------------------
+
+
+class _FakeMlxArray:
+    def __init__(self, values) -> None:
+        self._values = values
+
+    def __mul__(self, other):
+        return _FakeMlxArray([value * other for value in self._values])
+
+    def __add__(self, other):
+        return _FakeMlxArray([value + other for value in self._values])
+
+    def __array__(self, dtype=None, copy=None):
+        import numpy as np
+
+        return np.asarray(self._values, dtype=dtype)
+
+
+class _FakeMx:
+    __version__ = "9.9.9"
+    float32 = "float32"
+
+    def array(self, values, dtype=None):
+        return _FakeMlxArray(list(values))
+
+    def eval(self, *arrays):
+        return None
+
+    def default_device(self):
+        return "cpu:0"
+
+
+def _fake_mlx_state(
+    *,
+    installed: bool = True,
+    version: str | None = "9.9.9",
+    backend: str | None = "cpu",
+    backend_ok: bool = True,
+    mlx_lm_version: str | None = None,
+    mlx_lm_import_ok: bool = False,
+    mlx_lm_error: str | None = None,
+    error: str | None = None,
+) -> dict:
+    return {
+        "installed": installed,
+        "version": version,
+        "backend": backend,
+        "backend_ok": backend_ok,
+        "mlx_lm_version": mlx_lm_version,
+        "mlx_lm_import_ok": mlx_lm_import_ok,
+        "mlx_lm_error": mlx_lm_error,
+        "error": error,
+        "_mx": _FakeMx() if installed and backend_ok else None,
+    }
+
+
+def _patch_torch_missing(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "inferref.doctor._probe_torch", lambda: (None, "No module named 'torch'")
+    )
+
+
+def test_doctor_frontends_section_is_additive(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "inferref.doctor._probe_mlx", lambda: _fake_mlx_state()
+    )
+    report = run_doctor()
+    assert report["format"] == DOCTOR_FORMAT
+    assert report["format_version"] == DOCTOR_FORMAT_VERSION
+    frontends = report["frontends"]
+    assert set(frontends) == {"pytorch", "mlx"}
+    assert set(frontends["pytorch"]) == {"installed", "version"}
+    assert set(frontends["mlx"]) == {
+        "installed",
+        "version",
+        "backend",
+        "backend_ok",
+        "mlx_lm_version",
+    }
+    assert frontends["mlx"]["installed"] is True
+    assert frontends["mlx"]["version"] == "9.9.9"
+    assert frontends["mlx"]["backend"] == "cpu"
+    assert frontends["mlx"]["backend_ok"] is True
+    assert frontends["mlx"]["mlx_lm_version"] is None
+    assert {item["id"] for item in report["checks"]} >= {
+        "frontend.mlx",
+        "device.mlx.cpu.smoke",
+        "comparator.registry",
+    }
+
+
+def test_doctor_auto_reports_mlx_working(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "inferref.doctor._probe_mlx", lambda: _fake_mlx_state()
+    )
+    report = run_doctor(frontend="auto")
+    mlx_check = next(
+        item for item in report["checks"] if item["id"] == "frontend.mlx"
+    )
+    assert mlx_check["status"] == "pass"
+    assert "MLX 9.9.9 (cpu)" in mlx_check["message"]
+    smoke = next(
+        item for item in report["checks"] if item["id"] == "device.mlx.cpu.smoke"
+    )
+    assert smoke["status"] == "pass"
+
+
+def test_doctor_explicit_mlx_fails_when_missing(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "inferref.doctor._probe_mlx",
+        lambda: _fake_mlx_state(
+            installed=False,
+            version=None,
+            backend=None,
+            backend_ok=False,
+            error="ModuleNotFoundError: No module named 'mlx'",
+        ),
+    )
+    report = run_doctor(frontend="mlx")
+    assert report["status"] == "fail"
+    mlx_check = next(
+        item for item in report["checks"] if item["id"] == "frontend.mlx"
+    )
+    assert mlx_check["status"] == "fail"
+    assert "inferref[mlx]" in mlx_check["remediation"]
+
+    auto = run_doctor(frontend="auto")
+    auto_check = next(
+        item for item in auto["checks"] if item["id"] == "frontend.mlx"
+    )
+    assert auto_check["status"] == "warn"
+
+
+def test_doctor_mlx_wrapper_without_backend_is_reported(monkeypatch) -> None:
+    state = _fake_mlx_state(
+        installed=True,
+        version="0.33.0",
+        backend=None,
+        backend_ok=False,
+        error="ImportError: DLL load failed while importing core",
+    )
+    monkeypatch.setattr("inferref.doctor._probe_mlx", lambda: state)
+    explicit = run_doctor(frontend="mlx")
+    assert explicit["status"] == "fail"
+    mlx_check = next(
+        item for item in explicit["checks"] if item["id"] == "frontend.mlx"
+    )
+    assert mlx_check["status"] == "fail"
+    assert "backend is unavailable" in mlx_check["message"]
+    assert explicit["frontends"]["mlx"]["installed"] is True
+    assert explicit["frontends"]["mlx"]["backend"] is None
+    assert explicit["frontends"]["mlx"]["backend_ok"] is False
+
+    auto = run_doctor(frontend="auto")
+    auto_check = next(
+        item for item in auto["checks"] if item["id"] == "frontend.mlx"
+    )
+    assert auto_check["status"] == "warn"
+
+
+def test_doctor_mlx_lm_is_informational(monkeypatch) -> None:
+    state = _fake_mlx_state(
+        mlx_lm_version="0.32.2",
+        mlx_lm_import_ok=False,
+        mlx_lm_error="ModuleNotFoundError: No module named 'resource'",
+    )
+    monkeypatch.setattr("inferref.doctor._probe_mlx", lambda: state)
+    report = run_doctor(frontend="mlx", device="cpu")
+    mlx_lm_check = next(
+        item for item in report["checks"] if item["id"] == "frontend.mlx_lm"
+    )
+    assert mlx_lm_check["status"] == "warn"
+    assert "0.32.2" in mlx_lm_check["message"]
+    assert report["frontends"]["mlx"]["mlx_lm_version"] == "0.32.2"
+    assert report["status"] == "pass"
+
+
+def test_doctor_metal_requires_mlx_and_is_rejected_for_pytorch(monkeypatch) -> None:
+    _patch_torch_missing(monkeypatch)
+    monkeypatch.setattr(
+        "inferref.doctor._probe_mlx",
+        lambda: _fake_mlx_state(
+            installed=False,
+            version=None,
+            backend=None,
+            backend_ok=False,
+            error="ModuleNotFoundError: No module named 'mlx'",
+        ),
+    )
+    auto = run_doctor("metal", frontend="auto")
+    assert auto["status"] == "fail"
+    assert all(item["id"] != "device.request" for item in auto["checks"])
+    metal = next(
+        item
+        for item in auto["checks"]
+        if item["id"] == "device.metal.availability"
+    )
+    assert metal["status"] == "fail"
+    assert "MLX" in metal["message"]
+
+    # Indexed metal is accepted by the device regex.
+    indexed = run_doctor("metal:1", frontend="auto")
+    assert all(item["id"] != "device.request" for item in indexed["checks"])
+
+    pytorch = run_doctor("metal", frontend="pytorch")
+    assert pytorch["status"] == "fail"
+    torch_metal = next(
+        item
+        for item in pytorch["checks"]
+        if item["id"] == "device.metal.availability"
+    )
+    assert torch_metal["status"] == "fail"
+    assert "PyTorch" in torch_metal["message"]
+
+
+def test_doctor_metal_works_with_mlx_metal_backend(monkeypatch) -> None:
+    _patch_torch_missing(monkeypatch)
+    state = _fake_mlx_state(backend="metal", backend_ok=True)
+    state["_mx"].default_device = lambda: "gpu:0"
+    monkeypatch.setattr("inferref.doctor._probe_mlx", lambda: state)
+    report = run_doctor("metal", frontend="mlx")
+    assert report["status"] == "pass"
+    metal = next(
+        item
+        for item in report["checks"]
+        if item["id"] == "device.metal.availability"
+    )
+    assert metal["status"] == "pass"
+    smoke = next(
+        item
+        for item in report["checks"]
+        if item["id"] == "device.mlx.metal.smoke"
+    )
+    assert smoke["status"] == "pass"
+
+
+def test_doctor_auto_cpu_passes_with_mlx_only(monkeypatch) -> None:
+    _patch_torch_missing(monkeypatch)
+    monkeypatch.setattr(
+        "inferref.doctor._probe_mlx", lambda: _fake_mlx_state()
+    )
+    report = run_doctor("cpu", frontend="auto")
+    assert report["status"] == "pass"
+    torch_check = next(
+        item for item in report["checks"] if item["id"] == "frontend.torch"
+    )
+    assert torch_check["status"] == "warn"
+    smoke = next(
+        item for item in report["checks"] if item["id"] == "device.mlx.cpu.smoke"
+    )
+    assert smoke["status"] == "pass"
+
+
+def test_doctor_all_requires_both_frontends(monkeypatch) -> None:
+    _patch_torch_missing(monkeypatch)
+    monkeypatch.setattr(
+        "inferref.doctor._probe_mlx", lambda: _fake_mlx_state()
+    )
+    report = run_doctor(frontend="all")
+    assert report["status"] == "fail"
+    torch_check = next(
+        item for item in report["checks"] if item["id"] == "frontend.torch"
+    )
+    mlx_check = next(
+        item for item in report["checks"] if item["id"] == "frontend.mlx"
+    )
+    assert torch_check["status"] == "fail"
+    assert mlx_check["status"] == "pass"
+
+
+def test_doctor_pytorch_frontend_preserves_old_behavior(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "inferref.doctor._probe_mlx",
+        lambda: _fake_mlx_state(
+            installed=False,
+            version=None,
+            backend=None,
+            backend_ok=False,
+            error="ModuleNotFoundError: No module named 'mlx'",
+        ),
+    )
+    report = run_doctor(frontend="pytorch")
+    assert all(item["id"] != "frontend.mlx" for item in report["checks"])
+    assert all(item["id"] != "device.mlx.cpu.smoke" for item in report["checks"])
+    assert report["frontends"]["mlx"]["installed"] is False
+
+
+def test_doctor_cli_frontend_flag(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        "inferref.doctor._probe_mlx",
+        lambda: _fake_mlx_state(
+            installed=False,
+            version=None,
+            backend=None,
+            backend_ok=False,
+            error="ModuleNotFoundError: No module named 'mlx'",
+        ),
+    )
+    assert main(["doctor", "--frontend", "mlx", "--json"]) != EXIT_OK
+    report = json.loads(capsys.readouterr().out)
+    assert report["requested_frontend"] == "mlx"
+    assert report["status"] == "fail"
+    mlx_check = next(
+        item for item in report["checks"] if item["id"] == "frontend.mlx"
+    )
+    assert mlx_check["status"] == "fail"
+
+    assert main(["doctor", "--frontend", "pytorch", "--json"]) == (
+        EXIT_OK if _torch_importable() else EXIT_FAIL
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["requested_frontend"] == "pytorch"
+    assert "frontends" in report
+
+
+def _torch_importable() -> bool:
+    import importlib.util
+
+    return importlib.util.find_spec("torch") is not None

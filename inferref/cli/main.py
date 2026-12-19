@@ -61,7 +61,11 @@ def _load(path: str | Path) -> TracePackage:
 def cmd_doctor(args: argparse.Namespace) -> int:
     from inferref.doctor import render_doctor, run_doctor
 
-    report = run_doctor(args.device, verify_plugins=args.verify_plugins)
+    report = run_doctor(
+        args.device,
+        verify_plugins=args.verify_plugins,
+        frontend=getattr(args, "frontend", "auto"),
+    )
     _emit(report, render_doctor(report), args.json)
     return EXIT_FAIL if report["status"] == "fail" else EXIT_OK
 
@@ -1316,7 +1320,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--device",
         default="auto",
-        help="require a device such as cpu, cuda, cuda:1 or xpu (default: inventory)",
+        help="require a device such as cpu, cuda, cuda:1, xpu or metal (default: inventory)",
+    )
+    p.add_argument(
+        "--frontend",
+        choices=("auto", "pytorch", "mlx", "all"),
+        default="auto",
+        help=(
+            "require installed frontend(s): auto reports available frontends "
+            "(default), pytorch or mlx require that frontend, all requires both"
+        ),
     )
     p.add_argument(
         "--verify-plugins",

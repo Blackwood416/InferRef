@@ -38,6 +38,20 @@ hf = ["torch>=2.1", "transformers>=4.40"]
 # Qwen3.5 is a separately tested capability; 5.14.1 is the verified floor.
 qwen35 = ["torch>=2.1", "transformers>=5.14.1"]
 agent = ["mcp>=2,<3"]
+# Optional MLX frontend (requires Python >= 3.11; core stays >= 3.10).
+# On Windows the `mlx` wrapper needs the explicit `mlx-cpu` backend: the PyPI
+# `mlx==0.33.0` wheel only pulls `mlx-cpu` for the Linux `[cpu]` extra.
+mlx = [
+    "mlx>=0.32; sys_platform == 'darwin'",
+    "mlx[cpu]>=0.32; sys_platform == 'linux'",
+    "mlx>=0.32; sys_platform == 'win32'",
+    "mlx-cpu>=0.32; sys_platform == 'win32'",
+]
+mlx-lm = [
+    "mlx-lm>=0.30; sys_platform == 'darwin'",
+    "mlx-lm[cpu]>=0.30; sys_platform == 'linux'",
+    "mlx-lm>=0.30; sys_platform == 'win32'",
+]
 dev = ["pytest>=7.0"]
 
 [project.urls]
@@ -67,6 +81,7 @@ only-include = [
 testpaths = ["tests"]
 markers = [
     "slow: end-to-end tests that build and install a fixture distribution",
+    "mlx: integration tests requiring the optional mlx package",
 ]
 addopts = ["-m", "not slow"]
 
