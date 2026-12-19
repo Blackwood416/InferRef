@@ -535,9 +535,11 @@ support needs a directory copy).
     ok requires capabilities + alignment_initialized; error codes allowed:
     `required_tool_sequence`, `path_not_allowed`, `alignment_unavailable`.
   - `inferref_alignment_run`: ok/pass/fail/error with delta 1 requires
-    capabilities + alignment_initialized, no blocked codes; delta 0 rejected
-    with exactly one of `required_tool_sequence`, `path_not_allowed`,
-    `budget_exhausted`; execution sets `alignment_ran=True`.
+    capabilities + alignment_initialized, no blocked codes (an executed
+    response normalized to `invalid_request` error is allowed); delta 0
+    rejected with exactly one of `required_tool_sequence`, `path_not_allowed`,
+    `budget_exhausted`, or `invalid_request` (for `limit != 1`); execution
+    sets `alignment_ran=True`.
   - `inferref_verify_patch`: delta 1 allowed with capabilities +
     alignment_initialized + alignment_ran and status in
     `{pass, fail, error}` and no blocked codes; delta 0 rejected with one of
@@ -551,7 +553,9 @@ support needs a directory copy).
 - `evaluation_mcp.py` registers all 12 tools with signatures aligned to
   `mcp_server.py` where meaningful (opaque URI parameters, no path arguments
   accepted), routes each through the session method, `session.audit(...)`,
-  response scrubber, and `sanitize_evaluation_response(...).to_dict()`.
+  response scrubber for the 9 alignment/verify tools (the core 3 tools keep
+  their existing opaque-URI paths and `status_only` reduction), and
+  `sanitize_evaluation_response(...).to_dict()`.
 - Server `instructions` mentions the alignment/verify loop for benchmarks that
   advertise alignment, and the capabilities response advertises all tools.
 - `tests/agent/test_evaluation_mcp_parity.py` covers:
