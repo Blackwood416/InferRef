@@ -27,6 +27,7 @@ planning.
 
 | Date | Report | State |
 | --- | --- | --- |
+| 2026-12-19 | [PyPI 0.14.1 release](2026-12-19-pypi-0.14.1-release.md) | v0.14.1 published; MLX frontend/packaging hardening (`mlx-lm` markers, effective `granularity`, re-entrant dispatch guard, eager bfloat16 view eval); 17/17 branch and 25/25 tag CI; full suite 2275 passed |
 | 2026-12-19 | [PyPI 0.14.0 release](2026-12-19-pypi-0.14.0-release.md) | v0.14.0 published; MLX affine ABI/contracts/C++ parity, offline MLX importer, optional MLX frontend + doctor, evaluation MCP 12-tool parity; 17/17 branch and 25/25 tag CI; full suite 2271 passed; Python 3.10/3.11/3.13+MLX PyPI installs pass |
 | 2026-12-17 | [PyPI 0.13.2 release](2026-12-17-pypi-0.13.2-release.md) | v0.13.2 published; align verify-patch CLI, lazy importer exports, skill/docs parity gate; 16/16 branch and 23/23 tag CI; full suite 2041 passed |
 | 2026-12-17 | [PyPI 0.13.1 release](2026-12-17-pypi-0.13.1-release.md) | v0.13.1 published; AWQ/GPTQ explicit layout/version + bfloat16 scales; C++ AsFloat32 tail check; 16/16 branch and 23/23 tag CI; full suite 2029 passed |
