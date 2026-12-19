@@ -18,6 +18,7 @@ import numpy as np
 
 from inferref.quantization.spec import (
     AFFINE_SCHEMES,
+    MLX_AFFINE_SCHEMES,
     QuantizationError,
     QuantizationSpec,
 )
@@ -73,6 +74,11 @@ def _finalize(
             raise QuantizationError("parameters must be numpy arrays")
         if value_id == spec.scale_value_id:
             label, dtype, shape = "scale", np.dtype("float32"), spec.parameter_shape
+        elif (
+            value_id == spec.bias_value_id
+            and spec.scheme in MLX_AFFINE_SCHEMES
+        ):
+            label, dtype, shape = "bias", np.dtype("float32"), spec.parameter_shape
         elif value_id == spec.zero_point_value_id:
             label = "zero point"
             dtype, shape = np.dtype(spec.zero_point_dtype), spec.parameter_shape
@@ -165,8 +171,11 @@ _EXPORTS = {
     "import_awq": "awq",
     "import_gguf": "gguf",
     "import_gptq": "gptq",
+    "import_mlx_affine_linear_testcase": "mlx",
+    "import_mlx_affine_weight": "mlx",
     "import_torchao": "torchao",
     "parse_gguf": "gguf",
+    "unpack_mlx_uint32_weight": "mlx",
 }
 
 
@@ -186,6 +195,9 @@ __all__ = [
     "import_awq",
     "import_gguf",
     "import_gptq",
+    "import_mlx_affine_linear_testcase",
+    "import_mlx_affine_weight",
     "import_torchao",
     "parse_gguf",
+    "unpack_mlx_uint32_weight",
 ]

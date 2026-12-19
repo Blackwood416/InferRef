@@ -316,6 +316,7 @@ def extract_operator(
     output_names: Sequence[str] | None = None,
     contracts: Sequence[str] | None = None,
     comparison: dict[str, Any] | Any | None = None,
+    origin: dict[str, Any] | None = None,
     force: bool = False,
 ) -> ExtractedTestcase:
     """Extract a single-operator testcase (SPEC §23; IR §53)."""
@@ -323,6 +324,11 @@ def extract_operator(
     if not graph.has_op(op_id):
         raise ExtractionError(f"no operator with id {op_id} in this trace")
     op = graph.op(op_id)
+    resolved_origin = (
+        dict(origin)
+        if origin is not None
+        else {"trace": str(package.root or ""), "operator_id": op_id}
+    )
     return _write_testcase(
         package,
         output=Path(output),
@@ -330,7 +336,7 @@ def extract_operator(
         node_ids=[op_id],
         input_ids=graph.op_input_value_ids(op),
         output_ids=graph.produced_value_ids(op),
-        origin={"trace": str(package.root or ""), "operator_id": op_id},
+        origin=resolved_origin,
         operators=[op],
         input_names=input_names,
         output_names=output_names,

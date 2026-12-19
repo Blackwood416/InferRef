@@ -1396,7 +1396,9 @@ import builders
 
 from inferref.quantization import dequantize
 from inferref.quantization.importers import (
-    import_awq, import_gguf, import_gptq, import_torchao, parse_gguf,
+    import_awq, import_gguf, import_gptq, import_mlx_affine_linear_testcase,
+    import_mlx_affine_weight, import_torchao, parse_gguf,
+    unpack_mlx_uint32_weight,
 )
 from inferref.tensor import codec, pack_subbyte
 
@@ -1457,6 +1459,17 @@ for builder, zero_id in (
     item = import_torchao(fixture["state"], scale_value_id=10, zero_point_value_id=zero_id)
     np.testing.assert_array_equal(roundtrip(item), fixture["expected"]["dequant"])
 
+mlx_fixture = builders.mlx_affine_fixture(bits=4, group_size=32)
+assert unpack_mlx_uint32_weight(
+    np.array([0x01234567], dtype=np.uint32), bits=4
+).tolist() == [7, 6, 5, 4, 3, 2, 1, 0]
+mlx_item = import_mlx_affine_weight(
+    mlx_fixture["weight"], mlx_fixture["scales"], mlx_fixture["biases"],
+    bits=4, group_size=32, scale_value_id=10, bias_value_id=11,
+)
+np.testing.assert_array_equal(roundtrip(mlx_item), mlx_fixture["dequant"])
+assert callable(import_mlx_affine_linear_testcase)
+
 for name in Blocker.FORBIDDEN:
     assert name not in sys.modules, name
 
@@ -1465,6 +1478,8 @@ from inferref.quantization import importers as importer_module
 for name in (
     "ImportedQuantization", "GGUFModel", "GGUFTensorInfo",
     "parse_gguf", "import_gguf", "import_awq", "import_gptq", "import_torchao",
+    "unpack_mlx_uint32_weight", "import_mlx_affine_weight",
+    "import_mlx_affine_linear_testcase",
 ):
     assert name in quantization.__all__
     assert getattr(quantization, name) is getattr(importer_module, name)
@@ -1498,6 +1513,9 @@ def test_quantization_lazy_importer_exports() -> None:
         "import_awq",
         "import_gptq",
         "import_torchao",
+        "unpack_mlx_uint32_weight",
+        "import_mlx_affine_weight",
+        "import_mlx_affine_linear_testcase",
     )
     for name in names:
         assert name in quantization.__all__
