@@ -1,4 +1,4 @@
-"""Explicit affine INT8/INT4, NF4, LUT, and scaled FP8 semantics with lazy imports."""
+"""Explicit affine INT8/INT4/MLX affine, NF4, LUT, and scaled FP8 semantics with lazy imports."""
 
 from typing import TYPE_CHECKING
 
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
         dequantize_affine,
         dequantize_fp8,
         dequantize_lut,
+        dequantize_mlx_affine,
         linear_int4_bf16_reference,
         linear_int4_reference,
         linear_int8_reference,
@@ -45,6 +46,10 @@ if TYPE_CHECKING:
         linear_scaled_fp8_reference,
         linear_w8a8_int32_bias_reference,
         linear_w8a8_int32_reference,
+        mlx_affine_linear_w4a16,
+        mlx_affine_linear_w4a16_bf16,
+        mlx_affine_linear_w8a16,
+        mlx_affine_linear_w8a16_bf16,
         quantization_fingerprint,
         quantize_affine,
     )
@@ -94,11 +99,15 @@ def __getattr__(name: str):
         value = getattr(kv_cache, name)
         globals()[name] = value
         return value
-    if name in {"dequantize", "dequantize_affine", "dequantize_fp8", "dequantize_lut", "linear_nf4_reference", "linear_int8_reference", "linear_int4_reference",
+    if name in {"dequantize", "dequantize_affine", "dequantize_fp8", "dequantize_lut",
+                "dequantize_mlx_affine",
+                "linear_nf4_reference", "linear_int8_reference", "linear_int4_reference",
                 "linear_nf4_bf16_reference", "linear_int4_bf16_reference",
                 "linear_lut_q2_reference", "linear_lut_q2_bf16_reference",
                 "linear_scaled_fp8_reference", "linear_w8a8_int32_bias_reference",
                 "linear_w8a8_int32_reference",
+                "mlx_affine_linear_w4a16", "mlx_affine_linear_w4a16_bf16",
+                "mlx_affine_linear_w8a16", "mlx_affine_linear_w8a16_bf16",
                 "quantization_fingerprint", "quantize_affine"}:
         from inferref.quantization import reference
 
@@ -119,6 +128,7 @@ __all__ = [
     "dequantize_affine",
     "dequantize_fp8",
     "dequantize_lut",
+    "dequantize_mlx_affine",
     "dequantize_nf4",
     "drift_metrics",
     "encode_e4m3fn",
@@ -141,6 +151,10 @@ __all__ = [
     "linear_w8a8_int32_bias_reference",
     "linear_w8a8_int32_reference",
     "max_abs_error",
+    "mlx_affine_linear_w4a16",
+    "mlx_affine_linear_w4a16_bf16",
+    "mlx_affine_linear_w8a16",
+    "mlx_affine_linear_w8a16_bf16",
     "parse_gguf",
     "quantization_fingerprint",
     "quantize_affine",

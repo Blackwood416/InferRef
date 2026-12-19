@@ -5,9 +5,10 @@
 //   - Loading 0.1-0.4 testcases, the top-level quantization_parameters
 //     collection (value_id key), and every fail-closed validation rule.
 //   - DequantizeInputToFloat32 for affine-int8/int4/uint4 (per_tensor,
-//     per_axis, per_group), nf4/v1/lut (per_block/per_group), and scaled FP8
-//     e4m3fn/e5m2 (per_tensor/per_axis/per_group/per_block), compared as
-//     float32 bits.
+//     per_axis, per_group), nf4/v1/lut (per_block/per_group), scaled FP8
+//     e4m3fn/e5m2 (per_tensor/per_axis/per_group/per_block), and MLX affine
+//     uint4/uint8 per_group with float32/float16/bfloat16 scale/bias, compared
+//     as float32 bits.
 //   - Every fail-closed rule with a negative manifest.
 //
 // With one argument it also loads a Python-generated golden directory
@@ -207,6 +208,38 @@ inferref::IRTensor MakeFloat8E5M2(const std::vector<std::int64_t> &shape,
     return MakeFloat8(inferref::DataType::kFloat8E5M2, shape, bits);
 }
 
+inferref::IRTensor MakeReduced16(inferref::DataType dtype,
+                                 const std::vector<std::int64_t> &shape,
+                                 const std::vector<std::uint16_t> &bits)
+{
+    inferref::IRTensor tensor;
+    tensor.dtype = dtype;
+    tensor.shape = shape;
+    tensor.stride.assign(shape.size(), 1);
+    std::int64_t running = 1;
+    for (std::size_t i = shape.size(); i-- > 0;)
+    {
+        tensor.stride[i] = running;
+        running *= shape[i] == 0 ? 1 : shape[i];
+    }
+    tensor.data.resize(bits.size() * sizeof(std::uint16_t));
+    if (!bits.empty())
+        std::memcpy(tensor.data.data(), bits.data(), tensor.data.size());
+    return tensor;
+}
+
+inferref::IRTensor MakeFloat16Bits(const std::vector<std::int64_t> &shape,
+                                   const std::vector<std::uint16_t> &bits)
+{
+    return MakeReduced16(inferref::DataType::kFloat16, shape, bits);
+}
+
+inferref::IRTensor MakeBFloat16Bits(const std::vector<std::int64_t> &shape,
+                                    const std::vector<std::uint16_t> &bits)
+{
+    return MakeReduced16(inferref::DataType::kBFloat16, shape, bits);
+}
+
 inferref::IRTensor MakeNf4Codebook()
 {
     const float table[16] = {
@@ -263,6 +296,7 @@ struct DescriptorFields
     std::vector<std::int64_t> logical_shape = {2, 3};
     std::int64_t scale_value_id = 10;
     std::string zero_point_value_id = "11";
+    std::string bias_value_id;
     std::string granularity = "per_tensor";
     std::string axis = "null";
     std::string group_size = "null";
@@ -293,6 +327,9 @@ std::string Descriptor(const DescriptorFields &fields)
         "\", \"logical_shape\": " + ShapeJson(fields.logical_shape) +
         ", \"scale_value_id\": " + std::to_string(fields.scale_value_id) +
         ", \"zero_point_value_id\": " + fields.zero_point_value_id +
+        (fields.bias_value_id.empty()
+             ? std::string()
+             : ", \"bias_value_id\": " + fields.bias_value_id) +
         ", \"granularity\": \"" + fields.granularity + "\", \"axis\": " +
         fields.axis + ", \"group_size\": " + fields.group_size +
         ", \"compute_dtype\": \"" + fields.compute_dtype +
@@ -1527,6 +1564,466 @@ void TestWave1FailClosedRules(const std::string &base)
     }
 }
 
+void TestMlxAffine(const std::string &base)
+{
+    std::printf("mlx-affine uint4/uint8 per_group with float16/bfloat16/fp32 parameters\n");
+    {
+        const std::string dir = BeginCase(base, "positive-mlx-uint4");
+        std::vector<int> codes;
+        for (int i = 0; i < 32; ++i)
+            codes.push_back(i % 16);
+        for (int i = 0; i < 32; ++i)
+            codes.push_back(15 - (i % 16));
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakePacked4(inferref::DataType::kUInt4, {2, 32}, codes));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat16Bits({2, 1}, {0x3800u, 0xB400u}));
+        WriteTensor(dir + "/quantization_parameters/v13.irtensor",
+                    MakeBFloat16Bits({2, 1}, {0x3F40u, 0x3E00u}));
+
+        DescriptorFields fields;
+        fields.scheme = "mlx-affine-uint4/v1";
+        fields.storage_dtype = "uint4";
+        fields.logical_shape = {2, 32};
+        fields.zero_point_value_id = "null";
+        fields.bias_value_id = "13";
+        fields.granularity = "per_group";
+        fields.axis = "1";
+        fields.group_size = "32";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "uint4",
+                      {2, 32}, descriptor),
+            ValueRecord(100, "uint4", {2, 32}, descriptor) + ", " +
+                ValueRecord(10, "float16", {2, 1}) + ", " +
+                ValueRecord(13, "bfloat16", {2, 1}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor",
+                           "float16", {2, 1}) +
+                ", " +
+                ParameterEntry(13, "quantization_parameters/v13.irtensor",
+                               "bfloat16", {2, 1})));
+
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        const inferref::QuantizationSpec &spec =
+            testcase.InputQuantization("weight");
+        Check(spec.IsMlxAffine(), "uint4 descriptor IsMlxAffine()");
+        Check(spec.has_bias && spec.bias_value_id == 13,
+              "uint4 descriptor carries bias_value_id 13");
+        Check(spec.ParameterValueIds() ==
+                  std::vector<std::int64_t>({10, 13}),
+              "ParameterValueIds returns scale then bias");
+        Check(spec.Dependencies() == spec.ParameterValueIds(),
+              "Dependencies mirrors ParameterValueIds");
+        Check(spec.ParameterShape() == std::vector<std::int64_t>({2, 1}),
+              "MLX parameter shape is [2, 1]");
+        Check(spec.CodeRange() ==
+                  std::pair<std::int64_t, std::int64_t>({0, 15}),
+              "MLX uint4 code range is [0, 15]");
+        Check(testcase.QuantizationParameterIds() ==
+                  std::vector<std::int64_t>({10, 13}),
+              "MLX parameter IDs are [10, 13]");
+        std::vector<std::uint32_t> expected;
+        for (int i = 0; i < 32; ++i)
+            expected.push_back(FloatBits(0.5f * static_cast<float>(i % 16) + 0.75f));
+        for (int i = 0; i < 32; ++i)
+            expected.push_back(FloatBits(
+                -0.25f * static_cast<float>(15 - (i % 16)) + 0.125f));
+        Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"), expected),
+              "uint4 fp16 scale / bf16 bias bits match q*scale+bias");
+    }
+    {
+        const std::string dir = BeginCase(base, "positive-mlx-uint8");
+        std::vector<int> codes;
+        for (int i = 0; i < 64; ++i)
+            codes.push_back((i * 4 + 3) % 256);
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeUInt8({1, 64}, codes));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeBFloat16Bits({1, 1}, {0x3F00u}));
+        WriteTensor(dir + "/quantization_parameters/v13.irtensor",
+                    MakeFloat16Bits({1, 1}, {0xBC00u}));
+
+        DescriptorFields fields;
+        fields.scheme = "mlx-affine-uint8/v1";
+        fields.storage_dtype = "uint8";
+        fields.logical_shape = {1, 64};
+        fields.zero_point_value_id = "null";
+        fields.bias_value_id = "13";
+        fields.granularity = "per_group";
+        fields.axis = "1";
+        fields.group_size = "64";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "uint8",
+                      {1, 64}, descriptor),
+            ValueRecord(100, "uint8", {1, 64}, descriptor) + ", " +
+                ValueRecord(10, "bfloat16", {1, 1}) + ", " +
+                ValueRecord(13, "float16", {1, 1}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor",
+                           "bfloat16", {1, 1}) +
+                ", " +
+                ParameterEntry(13, "quantization_parameters/v13.irtensor",
+                               "float16", {1, 1})));
+
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        const inferref::QuantizationSpec &spec =
+            testcase.InputQuantization("weight");
+        Check(spec.IsMlxAffine() && spec.storage_dtype == "uint8",
+              "uint8 descriptor IsMlxAffine() with uint8 storage");
+        Check(spec.CodeRange() ==
+                  std::pair<std::int64_t, std::int64_t>({0, 255}),
+              "MLX uint8 code range is [0, 255]");
+        std::vector<std::uint32_t> expected;
+        for (int i = 0; i < 64; ++i)
+            expected.push_back(FloatBits(
+                0.5f * static_cast<float>((i * 4 + 3) % 256) - 1.0f));
+        Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"), expected),
+              "uint8 bf16 scale / fp16 bias bits match q*scale+bias");
+    }
+    {
+        const std::string dir = BeginCase(base, "positive-mlx-uint8-g128");
+        std::vector<int> codes;
+        for (int i = 0; i < 128; ++i)
+            codes.push_back((i * 2 + 1) % 256);
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeUInt8({1, 128}, codes));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat32({1, 1}, {0.25f}));
+        WriteTensor(dir + "/quantization_parameters/v13.irtensor",
+                    MakeBFloat16Bits({1, 1}, {0x3F00u}));
+
+        DescriptorFields fields;
+        fields.scheme = "mlx-affine-uint8/v1";
+        fields.storage_dtype = "uint8";
+        fields.logical_shape = {1, 128};
+        fields.zero_point_value_id = "null";
+        fields.bias_value_id = "13";
+        fields.granularity = "per_group";
+        fields.axis = "1";
+        fields.group_size = "128";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "uint8",
+                      {1, 128}, descriptor),
+            ValueRecord(100, "uint8", {1, 128}, descriptor) + ", " +
+                ValueRecord(10, "float32", {1, 1}) + ", " +
+                ValueRecord(13, "bfloat16", {1, 1}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor",
+                           "float32", {1, 1}) +
+                ", " +
+                ParameterEntry(13, "quantization_parameters/v13.irtensor",
+                               "bfloat16", {1, 1})));
+
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        std::vector<std::uint32_t> expected;
+        for (int i = 0; i < 128; ++i)
+            expected.push_back(FloatBits(
+                0.25f * static_cast<float>((i * 2 + 1) % 256) + 0.5f));
+        Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"), expected),
+              "uint8 fp32 scale / bf16 bias bits match q*scale+bias");
+    }
+}
+
+void TestMlxAffineFailClosed(const std::string &base)
+{
+    std::printf("MLX affine descriptor and parameter fail-closed validation\n");
+
+    auto reject_descriptor = [&](const std::string &name,
+                                 const DescriptorFields &fields,
+                                 const std::string &expected) {
+        const std::string dir = BeginCase(base, name);
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor",
+                      fields.storage_dtype, fields.logical_shape, descriptor),
+            ValueRecord(100, fields.storage_dtype, fields.logical_shape,
+                        descriptor),
+            ""));
+        ExpectLoadRejected(dir, name + " is rejected", expected);
+    };
+
+    DescriptorFields mlx;
+    mlx.scheme = "mlx-affine-uint4/v1";
+    mlx.storage_dtype = "uint4";
+    mlx.logical_shape = {2, 32};
+    mlx.zero_point_value_id = "null";
+    mlx.bias_value_id = "13";
+    mlx.granularity = "per_group";
+    mlx.axis = "1";
+    mlx.group_size = "32";
+
+    {
+        DescriptorFields fields = mlx;
+        fields.bias_value_id.clear();
+        reject_descriptor("mlx-missing-bias", fields,
+                          "missing field 'bias_value_id'");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.bias_value_id = "null";
+        reject_descriptor("mlx-null-bias", fields,
+                          "bias_value_id must be a non-negative integer");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.bias_value_id = "-1";
+        reject_descriptor("mlx-negative-bias", fields,
+                          "bias_value_id must be an integer >= 0");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.bias_value_id = "10";
+        reject_descriptor("mlx-bias-equals-scale", fields,
+                          "scale and bias must have distinct value IDs");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.zero_point_value_id = "11";
+        reject_descriptor("mlx-zero-point", fields, "null zero point");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.granularity = "per_tensor";
+        fields.axis = "null";
+        fields.group_size = "null";
+        reject_descriptor("mlx-per-tensor", fields,
+                          "per_group granularity");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.granularity = "per_axis";
+        fields.group_size = "null";
+        reject_descriptor("mlx-per-axis", fields,
+                          "per_group granularity");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.axis = "null";
+        reject_descriptor("mlx-axis-null", fields,
+                          "axis must be an integer >= 0");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.axis = "-1";
+        reject_descriptor("mlx-axis-negative", fields,
+                          "axis must be an integer >= 0");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.axis = "2";
+        reject_descriptor("mlx-axis-range", fields,
+                          "axis must be less than the logical rank");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.group_size = "null";
+        reject_descriptor("mlx-missing-group-size", fields,
+                          "group_size must be an integer >= 1");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.group_size = "16";
+        reject_descriptor("mlx-unsupported-group-size", fields,
+                          "group_size must be 32, 64, or 128");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.logical_shape = {2, 33};
+        reject_descriptor("mlx-not-divisible", fields,
+                          "divisible by group_size");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.logical_shape = {0, 32};
+        fields.axis = "0";
+        reject_descriptor("mlx-zero-axis-dimension", fields,
+                          "must be >= 1");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.storage_dtype = "uint8";
+        reject_descriptor("mlx-wrong-storage", fields,
+                          "unsupported storage_dtype");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.scheme = "mlx-affine-uint4/v2";
+        fields.bias_value_id.clear();
+        reject_descriptor("mlx-unknown-version", fields,
+                          "unsupported quantization scheme");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.rounding = "none";
+        reject_descriptor("mlx-wrong-rounding", fields,
+                          "unsupported compute_dtype, rounding, or saturation policy");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.saturation = "none";
+        reject_descriptor("mlx-wrong-saturation", fields,
+                          "unsupported compute_dtype, rounding, or saturation policy");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.compute_dtype = "float16";
+        reject_descriptor("mlx-wrong-compute-dtype", fields,
+                          "unsupported compute_dtype, rounding, or saturation policy");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.block_shape = "[1, 128]";
+        reject_descriptor("mlx-block-shape", fields,
+                          "has unknown field 'block_shape'");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.extra_fields =
+            "\"codebook_value_id\": 12, \"codebook\": \"custom/v1\"";
+        reject_descriptor("mlx-codebook", fields,
+                          "has unknown field 'codebook");
+    }
+    {
+        DescriptorFields fields;
+        fields.extra_fields = "\"bias_value_id\": 13";
+        reject_descriptor("affine-bias-value-id", fields,
+                          "has unknown field 'bias_value_id'");
+    }
+
+    auto write_uint8_case = [&](const std::string &name,
+                                const inferref::IRTensor &scale,
+                                const std::string &scale_dtype,
+                                const inferref::IRTensor &bias,
+                                const std::string &bias_dtype,
+                                const std::vector<int> &codes) {
+        const std::string dir = BeginCase(base, name);
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeUInt8({1, 64}, codes));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor", scale);
+        WriteTensor(dir + "/quantization_parameters/v13.irtensor", bias);
+        DescriptorFields fields;
+        fields.scheme = "mlx-affine-uint8/v1";
+        fields.storage_dtype = "uint8";
+        fields.logical_shape = {1, 64};
+        fields.zero_point_value_id = "null";
+        fields.bias_value_id = "13";
+        fields.granularity = "per_group";
+        fields.axis = "1";
+        fields.group_size = "64";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "uint8",
+                      {1, 64}, descriptor),
+            ValueRecord(100, "uint8", {1, 64}, descriptor) + ", " +
+                ValueRecord(10, scale_dtype, {1, 1}) + ", " +
+                ValueRecord(13, bias_dtype, {1, 1}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor",
+                           scale_dtype, {1, 1}) +
+                ", " +
+                ParameterEntry(13, "quantization_parameters/v13.irtensor",
+                               bias_dtype, {1, 1})));
+        return dir;
+    };
+
+    const std::vector<int> ones(64, 1);
+    {
+        const std::string dir = write_uint8_case(
+            "mlx-nonfinite-scale",
+            MakeBFloat16Bits({1, 1}, {0x7FC0u}), "bfloat16",
+            MakeFloat16Bits({1, 1}, {0x0000u}), "float16", ones);
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "MLX non-finite scale is rejected",
+                                 "scale values must be finite");
+    }
+    {
+        const std::string dir = write_uint8_case(
+            "mlx-nonfinite-bias",
+            MakeFloat32({1, 1}, {0.5f}), "float32",
+            MakeFloat16Bits({1, 1}, {0x7C00u}), "float16", ones);
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "MLX non-finite bias is rejected",
+                                 "bias values must be finite");
+    }
+    {
+        const std::string dir = write_uint8_case(
+            "mlx-overflow",
+            MakeFloat32({1, 1},
+                        {std::numeric_limits<float>::max()}), "float32",
+            MakeFloat32({1, 1}, {0.0f}), "float32",
+            std::vector<int>(64, 2));
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "MLX float32 overflow is rejected",
+                                 "overflow in float32");
+    }
+    {
+        const std::string dir = BeginCase(base, "mlx-wrong-parameter-dtype");
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeUInt8({1, 64}, ones));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeUInt8({1, 1}, {1}));
+        WriteTensor(dir + "/quantization_parameters/v13.irtensor",
+                    MakeFloat32({1, 1}, {0.0f}));
+        DescriptorFields fields;
+        fields.scheme = "mlx-affine-uint8/v1";
+        fields.storage_dtype = "uint8";
+        fields.logical_shape = {1, 64};
+        fields.zero_point_value_id = "null";
+        fields.bias_value_id = "13";
+        fields.granularity = "per_group";
+        fields.axis = "1";
+        fields.group_size = "64";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "uint8",
+                      {1, 64}, descriptor),
+            ValueRecord(100, "uint8", {1, 64}, descriptor) + ", " +
+                ValueRecord(10, "uint8", {1, 1}) + ", " +
+                ValueRecord(13, "float32", {1, 1}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor",
+                           "uint8", {1, 1}) +
+                ", " +
+                ParameterEntry(13, "quantization_parameters/v13.irtensor",
+                               "float32", {1, 1})));
+        ExpectLoadRejected(dir, "MLX uint8 scale dtype is rejected",
+                           "float32, float16 or bfloat16");
+    }
+    {
+        const std::string dir = BeginCase(base, "mlx-wrong-parameter-shape");
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeUInt8({1, 64}, ones));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat32({2}, {0.5f, 0.5f}));
+        WriteTensor(dir + "/quantization_parameters/v13.irtensor",
+                    MakeFloat32({1, 1}, {0.0f}));
+        DescriptorFields fields;
+        fields.scheme = "mlx-affine-uint8/v1";
+        fields.storage_dtype = "uint8";
+        fields.logical_shape = {1, 64};
+        fields.zero_point_value_id = "null";
+        fields.bias_value_id = "13";
+        fields.granularity = "per_group";
+        fields.axis = "1";
+        fields.group_size = "64";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "uint8",
+                      {1, 64}, descriptor),
+            ValueRecord(100, "uint8", {1, 64}, descriptor) + ", " +
+                ValueRecord(10, "float32", {2}) + ", " +
+                ValueRecord(13, "float32", {1, 1}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor",
+                           "float32", {2}) +
+                ", " +
+                ParameterEntry(13, "quantization_parameters/v13.irtensor",
+                               "float32", {1, 1})));
+        ExpectLoadRejected(dir, "MLX parameter shape mismatch is rejected",
+                           "shape [1, 1]");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fail-closed validation rules.
 // ---------------------------------------------------------------------------
@@ -2143,6 +2640,17 @@ void TestGoldenDirectory(const std::string &directory)
               name + ": granularity");
         Check(!testcase.QuantizationParameterIds().empty(),
               name + ": parameters were loaded");
+        if (spec.IsMlxAffine())
+        {
+            Check(spec.has_bias && spec.bias_value_id >= 0,
+                  name + ": MLX descriptor has bias_value_id");
+            Check(!spec.has_zero_point,
+                  name + ": MLX descriptor has null zero point");
+            Check(spec.ParameterValueIds() ==
+                      std::vector<std::int64_t>(
+                          {spec.scale_value_id, spec.bias_value_id}),
+                  name + ": ParameterValueIds returns scale then bias");
+        }
 
         std::vector<std::uint32_t> expected;
         expected.reserve(entry.At("bits").array.size());
@@ -2198,6 +2706,8 @@ int main(int argc, char **argv)
         TestLutQ4PerGroup(base);
         TestScaledFp8(base);
         TestWave1FailClosedRules(base);
+        TestMlxAffine(base);
+        TestMlxAffineFailClosed(base);
         TestFailClosedRules(base);
         if (argc > 1)
             TestGoldenDirectory(argv[1]);

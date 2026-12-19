@@ -4,18 +4,20 @@
 // referenced scale, zero-point, and codebook tensors as ordinary immutable
 // parameters.  This header parses that descriptor strictly (mirroring
 // inferref/quantization/spec.py) and reconstructs logical float32 values for
-// affine-int8/v1, affine-int4/v1, affine-uint4/v1, nf4/v1, lut-q2/v1,
-// lut-q4/v1, scaled-fp8-e4m3fn/v1, and scaled-fp8-e5m2/v1.
+// affine-int8/v1, affine-int4/v1, affine-uint4/v1, mlx-affine-uint4/v1,
+// mlx-affine-uint8/v1, nf4/v1, lut-q2/v1, lut-q4/v1, scaled-fp8-e4m3fn/v1,
+// and scaled-fp8-e5m2/v1.
 //
 // The arithmetic order matches inferref/quantization/reference.py,
 // inferref/quantization/nf4.py, inferref/quantization/lut.py, and
 // inferref/quantization/kv_cache.py exactly: affine is
-// ``(float32(code) - zero_point) * scale``, codebook schemes are
-// ``codebook[index] * scale[flat_index / group_size]``, and scaled FP8 is
-// ``DecodeFloat8(code) * scale`` with per_tensor/per_axis/per_group/per_block
-// scale broadcasting; all in float32. Unrepresentable (infinite)
-// results are rejected rather than returned, like the Python reference's
-// ``errstate(over="raise")``.
+// ``(float32(code) - zero_point) * scale``, MLX affine is
+// ``float32(code) * scale + bias`` with float32/float16/bfloat16 parameters,
+// codebook schemes are ``codebook[index] * scale[flat_index / group_size]``,
+// and scaled FP8 is ``DecodeFloat8(code) * scale`` with
+// per_tensor/per_axis/per_group/per_block scale broadcasting; all in float32.
+// Unrepresentable (infinite) results are rejected rather than returned, like
+// the Python reference's ``errstate(over="raise")``.
 //
 // Header-only and dependency-free: only the C++ standard library and the
 // InferRef JSON/IRTensor headers are used.
@@ -73,6 +75,8 @@ struct QuantizationSpec
     std::int64_t scale_value_id = -1;
     bool has_zero_point = false;
     std::int64_t zero_point_value_id = -1;
+    bool has_bias = false;
+    std::int64_t bias_value_id = -1;
     bool has_codebook = false;
     std::int64_t codebook_value_id = -1;
     std::string codebook;
@@ -100,6 +104,11 @@ struct QuantizationSpec
         return scheme == "scaled-fp8-e4m3fn/v1" ||
                scheme == "scaled-fp8-e5m2/v1";
     }
+    bool IsMlxAffine() const
+    {
+        return scheme == "mlx-affine-uint4/v1" ||
+               scheme == "mlx-affine-uint8/v1";
+    }
 
     // Fixed codebook length for codebook schemes; throws for other schemes.
     std::int64_t CodebookLength() const
@@ -115,6 +124,7 @@ struct QuantizationSpec
         if (storage_dtype == "int8") return {-128, 127};
         if (storage_dtype == "int4") return {-8, 7};
         if (storage_dtype == "uint4") return {0, 15};
+        if (storage_dtype == "uint8") return {0, 255};
         if (storage_dtype == "int2") return {-2, 1};
         if (storage_dtype == "uint2") return {0, 3};
         if (storage_dtype == "float8_e4m3fn" ||
@@ -161,6 +171,16 @@ struct QuantizationSpec
         {
             return {logical_shape[static_cast<std::size_t>(axis)]};
         }
+        if (IsMlxAffine())
+        {
+            if (!has_axis || !has_group_size || group_size < 1 ||
+                static_cast<std::size_t>(axis) >= logical_shape.size())
+                throw QuantizationError(
+                    "MLX affine requires per_group axis and group_size");
+            std::vector<std::int64_t> shape = logical_shape;
+            shape[static_cast<std::size_t>(axis)] /= group_size;
+            return shape;
+        }
         std::vector<std::int64_t> shape = logical_shape;
         const std::size_t index = static_cast<std::size_t>(axis);
         shape[index] = (shape[index] + group_size - 1) / group_size;
@@ -168,13 +188,20 @@ struct QuantizationSpec
     }
 
     // Referenced parameter IDs in canonical order.
-    std::vector<std::int64_t> Dependencies() const
+    std::vector<std::int64_t> ParameterValueIds() const
     {
+        if (IsMlxAffine())
+            return {scale_value_id, bias_value_id};
         if (has_codebook)
             return {scale_value_id, codebook_value_id};
         if (!has_zero_point)
             return {scale_value_id};
         return {scale_value_id, zero_point_value_id};
+    }
+
+    std::vector<std::int64_t> Dependencies() const
+    {
+        return ParameterValueIds();
     }
 
 private:
@@ -198,6 +225,7 @@ inline DataType StorageDataType(const QuantizationSpec &spec)
     if (spec.storage_dtype == "int8") return DataType::kInt8;
     if (spec.storage_dtype == "int4") return DataType::kInt4;
     if (spec.storage_dtype == "uint4") return DataType::kUInt4;
+    if (spec.storage_dtype == "uint8") return DataType::kUInt8;
     if (spec.storage_dtype == "int2") return DataType::kInt2;
     if (spec.storage_dtype == "uint2") return DataType::kUInt2;
     if (spec.storage_dtype == "float8_e4m3fn")
@@ -221,6 +249,8 @@ inline bool QuantizationSpecsEqual(const QuantizationSpec &left,
            left.scale_value_id == right.scale_value_id &&
            left.has_zero_point == right.has_zero_point &&
            left.zero_point_value_id == right.zero_point_value_id &&
+           left.has_bias == right.has_bias &&
+           left.bias_value_id == right.bias_value_id &&
            left.has_codebook == right.has_codebook &&
            left.codebook_value_id == right.codebook_value_id &&
            left.codebook == right.codebook &&
@@ -232,6 +262,18 @@ inline bool QuantizationSpecsEqual(const QuantizationSpec &left,
            left.compute_dtype == right.compute_dtype &&
            left.rounding == right.rounding &&
            left.saturation == right.saturation;
+}
+
+inline bool operator==(const QuantizationSpec &left,
+                       const QuantizationSpec &right)
+{
+    return QuantizationSpecsEqual(left, right);
+}
+
+inline bool operator!=(const QuantizationSpec &left,
+                       const QuantizationSpec &right)
+{
+    return !QuantizationSpecsEqual(left, right);
 }
 
 inline bool IsNf4Codebook(const IRTensor &codebook){
@@ -367,11 +409,15 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
     const bool fp8 = scheme == "scaled-fp8-e4m3fn/v1" ||
                      scheme == "scaled-fp8-e5m2/v1";
     const bool codebook_scheme = nf4 || lut;
+    const bool mlx_affine = scheme == "mlx-affine-uint4/v1" ||
+                            scheme == "mlx-affine-uint8/v1";
     if (codebook_scheme)
     {
         expected.push_back("codebook_value_id");
         expected.push_back("codebook");
     }
+    if (mlx_affine)
+        expected.push_back("bias_value_id");
     // block_shape is an optional scaled FP8 wire field: absent and null are
     // both accepted; non-FP8 descriptors still reject it as unknown.
     if (fp8 && value.Has("block_shape"))
@@ -393,6 +439,8 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
     const std::string expected_dtype = nf4 ? "uint4"
         : scheme == "lut-q2/v1" ? "uint2"
         : scheme == "lut-q4/v1" ? "uint4"
+        : scheme == "mlx-affine-uint4/v1" ? "uint4"
+        : scheme == "mlx-affine-uint8/v1" ? "uint8"
         : scheme == "scaled-fp8-e4m3fn/v1" ? "float8_e4m3fn"
         : scheme == "scaled-fp8-e5m2/v1" ? "float8_e5m2"
         : scheme == "affine-int8/v1" ? "int8"
@@ -487,6 +535,44 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
             }
             spec.block_shape = dims;
         }
+    }
+
+    if (mlx_affine)
+    {
+        if (detail::IsNullField(value, "bias_value_id", context))
+            throw QuantizationError(context +
+                                    ".bias_value_id must be a non-negative integer");
+        spec.has_bias = true;
+        spec.bias_value_id = detail::IntegerValue(
+            value.At("bias_value_id"), context + ".bias_value_id", 0);
+        if (spec.has_zero_point)
+            throw QuantizationError(
+                "MLX affine quantization requires a null zero point");
+        if (spec.bias_value_id == spec.scale_value_id)
+            throw QuantizationError(
+                "scale and bias must have distinct value IDs");
+        if (spec.granularity != "per_group")
+            throw QuantizationError(
+                "MLX affine quantization requires per_group granularity");
+        if (!spec.has_axis)
+            throw QuantizationError("axis must be an integer >= 0");
+        if (static_cast<std::size_t>(spec.axis) >= spec.logical_shape.size())
+            throw QuantizationError("axis must be less than the logical rank");
+        if (!spec.has_group_size)
+            throw QuantizationError("group_size must be an integer >= 1");
+        if (spec.group_size != 32 && spec.group_size != 64 &&
+            spec.group_size != 128)
+            throw QuantizationError(
+                "MLX affine group_size must be 32, 64, or 128");
+        const std::int64_t axis_length =
+            spec.logical_shape[static_cast<std::size_t>(spec.axis)];
+        if (axis_length < 1)
+            throw QuantizationError(
+                "MLX affine logical_shape[axis] must be >= 1");
+        if (axis_length % spec.group_size != 0)
+            throw QuantizationError(
+                "MLX affine logical_shape[axis] must be divisible by group_size");
+        return spec;
     }
 
     if (nf4)
@@ -637,6 +723,25 @@ inline void RequireParameterShape(const IRTensor &tensor, DataType dtype,
     }
 }
 
+inline void RequireMlxParameter(const IRTensor &tensor,
+                                const std::vector<std::int64_t> &shape,
+                                const std::string &label)
+{
+    if (tensor.dtype != DataType::kFloat32 &&
+        tensor.dtype != DataType::kFloat16 &&
+        tensor.dtype != DataType::kBFloat16)
+    {
+        throw QuantizationError(
+            label + " must have dtype float32, float16 or bfloat16 and shape " +
+            ShapeText(shape));
+    }
+    if (tensor.shape != shape)
+    {
+        throw QuantizationError(label + " must have shape " +
+                                ShapeText(shape));
+    }
+}
+
 // Decode signed/unsigned 8-bit or packed 2/4-bit storage codes to int32.
 inline std::vector<std::int32_t> DecodeCodes(const IRTensor &codes)
 {
@@ -645,20 +750,18 @@ inline std::vector<std::int32_t> DecodeCodes(const IRTensor &codes)
     switch (codes.dtype)
     {
     case DataType::kInt8:
-    {
-        for (std::int64_t i = 0; i < count; ++i)
-        {
-            out[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(
-                static_cast<std::int8_t>(codes.data[static_cast<std::size_t>(i)]));
-        }
-        return out;
-    }
     case DataType::kUInt8:
     {
+        if (codes.data.size() != static_cast<std::size_t>(count))
+            throw QuantizationError("8-bit code payload size mismatch");
+        const bool is_unsigned = codes.dtype == DataType::kUInt8;
         for (std::int64_t i = 0; i < count; ++i)
         {
-            out[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(
-                static_cast<std::uint8_t>(codes.data[static_cast<std::size_t>(i)]));
+            out[static_cast<std::size_t>(i)] = is_unsigned
+                ? static_cast<std::int32_t>(
+                      static_cast<std::uint8_t>(codes.data[static_cast<std::size_t>(i)]))
+                : static_cast<std::int32_t>(
+                      static_cast<std::int8_t>(codes.data[static_cast<std::size_t>(i)]));
         }
         return out;
     }
@@ -828,6 +931,45 @@ inline std::vector<float> DequantizeQuantizationFloat32(
                                 " matching the descriptor");
     }
     const std::int64_t count = codes.Numel();
+
+    if (spec.IsMlxAffine())
+    {
+        if (spec.has_zero_point || spec.has_codebook || !spec.has_bias)
+            throw QuantizationError(
+                "MLX affine quantization requires a bias and no zero point");
+        const std::vector<std::int32_t> raw = detail::DecodeCodes(codes);
+        const auto [low, high] = spec.CodeRange();
+        const std::vector<std::int64_t> parameter_shape = spec.ParameterShape();
+        const IRTensor &scale_tensor = detail::Parameter(
+            parameters, spec.scale_value_id, "scale");
+        detail::RequireMlxParameter(scale_tensor, parameter_shape, "scale");
+        const std::vector<float> scale = scale_tensor.AsFloat32();
+        detail::RequireAllFinite(scale,
+                                 "MLX affine scale values must be finite");
+        const IRTensor &bias_tensor = detail::Parameter(
+            parameters, spec.bias_value_id, "bias");
+        detail::RequireMlxParameter(bias_tensor, parameter_shape, "bias");
+        const std::vector<float> bias = bias_tensor.AsFloat32();
+        detail::RequireAllFinite(bias,
+                                 "MLX affine bias values must be finite");
+        std::vector<std::int64_t> coordinates;
+        std::vector<float> out(static_cast<std::size_t>(count));
+        for (std::int64_t i = 0; i < count; ++i)
+        {
+            const std::int32_t code = raw[static_cast<std::size_t>(i)];
+            if (code < low || code > high)
+                throw QuantizationError("codes outside storage range");
+            const std::size_t parameter_index =
+                detail::ParameterIndexForFlatIndex(spec, i, parameter_shape,
+                                                   coordinates);
+            const float product =
+                static_cast<float>(code) * scale[parameter_index];
+            const float value = product + bias[parameter_index];
+            detail::RequireFiniteResult(value);
+            out[static_cast<std::size_t>(i)] = value;
+        }
+        return out;
+    }
 
     if (spec.IsScaledFp8())
     {

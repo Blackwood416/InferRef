@@ -611,3 +611,49 @@ def test_quantization_features_register_lut_tokens_and_codebook_lengths() -> Non
     assert validate_registry(nf4_records).parameter_ids == (10, 11)
     with pytest.raises(QuantizationError, match="expected float32"):
         validate_registry([*nf4_records[:2], {"id": 11, "dtype": "float32", "shape": [4]}])
+
+
+def test_quantization_features_register_mlx_affine_tokens_and_parameters() -> None:
+    from inferref.contracts.schema import FEATURE_VOCABULARY
+    from inferref.quantization.artifacts import (
+        QUANTIZATION_FEATURES,
+        feature,
+        validate_registry,
+    )
+    from inferref.quantization.spec import (
+        MLX_AFFINE_SCHEMES,
+        QuantizationError,
+        QuantizationSpec,
+    )
+
+    for token in (
+        "quantization/mlx-affine/v1",
+        "quantization/mlx-affine-uint4/v1/per_group",
+        "quantization/mlx-affine-uint8/v1/per_group",
+    ):
+        assert token in QUANTIZATION_FEATURES
+        assert token in FEATURE_VOCABULARY
+    for scheme, storage in MLX_AFFINE_SCHEMES.items():
+        spec = QuantizationSpec(
+            logical_shape=(2, 64),
+            scale_value_id=10,
+            bias_value_id=13,
+            scheme=scheme,
+            storage_dtype=storage,
+            granularity="per_group",
+            axis=1,
+            group_size=32,
+        )
+        assert feature(spec) == f"quantization/{scheme}/per_group"
+        records = [
+            {"id": 1, "dtype": storage, "shape": [2, 64], "quantization": spec.to_dict()},
+            {"id": 10, "dtype": "float16", "shape": [2, 2]},
+            {"id": 13, "dtype": "bfloat16", "shape": [2, 2]},
+        ]
+        closure = validate_registry(records)
+        assert closure.quantized_ids == (1,)
+        assert closure.parameter_ids == (10, 13)
+        with pytest.raises(QuantizationError, match="expected float32, float16 or bfloat16"):
+            validate_registry([*records[:2], {"id": 13, "dtype": "int8", "shape": [2, 2]}])
+        with pytest.raises(QuantizationError, match="expected shape"):
+            validate_registry([*records[:2], {"id": 13, "dtype": "bfloat16", "shape": [2, 4]}])
