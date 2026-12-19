@@ -390,6 +390,7 @@ def _host_path_variants(
     for path in paths:
         variants.append(str(path))
         variants.append(path.as_posix())
+        variants.append(json.dumps(str(path))[1:-1])
     return sorted(set(variants))
 
 
@@ -1135,16 +1136,23 @@ def test_alignment_audit_state_machine_rejects_invalid_records(
     valid_records = [
         capabilities,
         init,
-        _record(3, "inferref_alignment_plan", "alignment_plan"),
         _record(
-            4,
+            3,
+            "inferref_alignment_run",
+            "alignment_run",
+            status="error",
+            codes=["invalid_request"],
+        ),
+        _record(4, "inferref_alignment_plan", "alignment_plan"),
+        _record(
+            5,
             "inferref_alignment_run",
             "alignment_run",
             engine_runs=1,
             status="fail",
         ),
         _record(
-            5,
+            6,
             "inferref_verify_patch",
             "verify_patch",
             engine_runs=2,

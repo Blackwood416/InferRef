@@ -944,7 +944,7 @@ class EvaluationSession:
             response,
             operation,
             allowed_codes=frozenset(
-                {"alignment_unavailable", "path_not_allowed", "required_tool_sequence"}
+                {"alignment_unavailable", "path_not_allowed"}
             ),
             fallback="path_not_allowed",
         )
