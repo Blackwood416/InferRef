@@ -1,0 +1,1195 @@
+"""Module/region-level step tracer for the optional MLX frontend (freeze §9.3).
+
+MLX has no dispatch-mode equivalent that is stable enough to intercept every
+``mlx.core`` primitive, so the MLX frontend captures at *module boundaries*:
+one synthetic operator per leaf module invocation, plus nested region spans
+for the selected container modules (``WholeModel``, ``TransformerBlock``,
+``Attention``, ``MLP`` and leaf modules such as ``QuantizedLinear``).
+
+Python special-method lookup reads ``__call__`` from the *class*, never from the
+instance, so calls are intercepted by temporarily replacing ``__call__`` on each
+distinct selected module class with a dispatcher keyed by module identity.
+Every patched class is restored in ``finally``. ``mx.eval`` is called at each
+captured boundary (inputs on enter, outputs on exit) so lazy MLX graphs do not
+accumulate.
+
+Automatic leaf quantization recognises ``mlx.nn.QuantizedLinear`` (or a
+duck-typed module with ``bits``/``group_size``/``mode`` plus
+``weight``/``scales``/``biases``) and attaches the MLX affine
+``QuantizationSpec`` descriptor with unpacked logical codes and raw-preserved
+scale/bias tensors. Unsupported configurations fail closed.
+"""
+
+from __future__ import annotations
+
+import importlib.metadata
+import platform
+import re
+import sys
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from inferref.frontend.mlx import convert
+from inferref.ir.graph import Graph, GraphIO
+from inferref.ir.manifest import (
+    Capture,
+    Determinism,
+    Environment,
+    Execution,
+    Manifest,
+    ModelInfo,
+    NamedVersion,
+    SourcePolicy,
+)
+from inferref.ir.module import ModuleRecord
+from inferref.ir.operator import Annotation, OperatorRecord
+from inferref.ir.package import TracePackage
+from inferref.ir.region import RegionRecord
+from inferref.ir.tensor_value import CaptureInfo, Device, TensorValueRecord
+from inferref.ir.validate import validate_package
+from inferref.ir.values import TensorRef
+from inferref.ir.version import (
+    FORMAT,
+    FORMAT_VERSION,
+    INFERREF_VERSION,
+    QUANTIZED_FORMAT_VERSION,
+)
+from inferref.quantization.importers.mlx import unpack_mlx_uint32_weight
+from inferref.quantization.spec import QuantizationSpec
+from inferref.region.boundary import derive_boundary
+from inferref.tensor import codec
+
+FRONTEND_VERSION = "0.1"
+
+#: Default selector for decoder blocks: a module path ending in
+#: ``layers.<digits>``, optionally below a prefix such as ``model.``.
+DECODER_LAYER_PATTERN = r"(?:^|\.)layers\.\d+$"
+
+#: Leaf projection names that are always captured as ``Linear`` leaves.
+PROJECTION_NAMES = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_a",
+    "in_proj_b",
+    "out_proj",
+)
+
+ATTENTION_NAMES = ("self_attn", "linear_attn", "attention")
+NORM_LEAF_NAMES = ("input_layernorm", "post_attention_layernorm")
+
+WHOLE_MODEL = "WholeModel"
+TRANSFORMER_BLOCK = "TransformerBlock"
+ATTENTION = "Attention"
+MLP = "MLP"
+LINEAR = "Linear"
+EMBEDDING = "Embedding"
+LMHEAD = "LMHead"
+QUANTIZED_LINEAR = "QuantizedLinear"
+NORM = "Norm"
+
+_STEP_ID = re.compile(r"[A-Za-z0-9_.-]+")
+_MLX_BITS = (4, 8)
+_MLX_GROUP_SIZES = (32, 64, 128)
+_PARAMETER_DTYPES = ("float32", "float16", "bfloat16")
+
+
+class HierarchicalTraceError(ValueError):
+    """Raised when an MLX step trace cannot be compiled as requested."""
+
+
+@dataclass(frozen=True)
+class _Selection:
+    """One module that receives a span (and optionally a synthetic operator)."""
+
+    path: str
+    kind: str
+    module: Any
+    module_id: int
+    module_stack: tuple[int, ...]
+    leaf_kind: str | None = None
+
+
+@dataclass(frozen=True)
+class _Span:
+    """An observed module execution over synthetic operator indices."""
+
+    path: str
+    kind: str
+    first_index: int
+    last_index: int
+
+
+@dataclass
+class _QuantizedLeaf:
+    """Resolved MLX affine quantization for one ``QuantizedLinear`` leaf."""
+
+    weight_id: int
+    bias_id: int | None
+    spec: QuantizationSpec
+
+
+@dataclass
+class _Frame:
+    sel: _Selection
+    start_index: int
+    input_ids: list[int] = field(default_factory=list)
+    quant: _QuantizedLeaf | None = None
+
+
+# -- public API ------------------------------------------------------------
+
+
+def compile_mlx_step_trace(
+    model: Any,
+    inputs: Any,
+    *,
+    output_dir: str | Path,
+    step_id: str = "step",
+    output_name: str = "output",
+    granularity: str = "region",
+    include_leaf_quantization: bool = True,
+    layer_pattern: str = DECODER_LAYER_PATTERN,
+    model_name: str = "unknown",
+    seed: int | None = None,
+    mx: Any | None = None,
+) -> TracePackage:
+    """Run one MLX step and compile a module/region hierarchical trace.
+
+    ``inputs`` may be a single MLX array, a mapping of keyword arguments, or a
+    sequence of positional arguments. ``mx`` optionally injects a fake/duck
+    typed adapter for tests without real MLX installed.
+    """
+    if not _STEP_ID.fullmatch(step_id):
+        raise HierarchicalTraceError(
+            f"step_id {step_id!r} must match {_STEP_ID.pattern!r}"
+        )
+    if granularity not in ("region", "module"):
+        raise HierarchicalTraceError(
+            f"unsupported granularity {granularity!r}; expected 'region' or 'module'"
+        )
+    adapter = convert.resolve_mx(mx)
+    named = _named_modules(model)
+    module_records, id_by_path = _module_records(named)
+    selections = _select_modules(
+        named, id_by_path, layer_pattern, include_leaf_quantization
+    )
+
+    root = Path(output_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    execution_device = _execution_device(adapter)
+    table = _ValueTable(root, adapter, _device_from_string(execution_device))
+
+    capture = _StepCapture(
+        adapter=adapter,
+        table=table,
+        include_leaf_quantization=include_leaf_quantization,
+    )
+    dispatcher = _ModuleDispatcher(capture, selections)
+    graph_inputs, invoke = _prepare_inputs(inputs, table)
+
+    dispatcher.attach()
+    try:
+        result = invoke(model)
+    finally:
+        dispatcher.detach()
+
+    if not _is_array(result):
+        raise HierarchicalTraceError(
+            f"step output must be a tensor, got {type(result).__name__}; wrap the "
+            "model in a module that returns the step tensor to trace"
+        )
+    if not capture.operators:
+        raise HierarchicalTraceError(
+            "step trace recorded no leaf module operators; ensure the model has "
+            "recognized leaf modules such as Linear/QuantizedLinear/Embedding/*Norm"
+        )
+    output_id = table.intern_array(result, role="output")
+    graph_outputs = [GraphIO(name=output_name, value=TensorRef(output_id))]
+
+    graph = Graph(
+        operators=list(capture.operators),
+        values=list(table.values),
+        inputs=graph_inputs,
+        outputs=graph_outputs,
+    )
+    graph.recompute_links()
+    regions = _build_regions(graph, capture.spans, step_id)
+
+    has_quantization = any(
+        value.quantization is not None for value in graph.values
+    )
+    manifest = _build_manifest(
+        adapter=adapter,
+        execution_device=execution_device,
+        model_name=model_name,
+        seed=seed,
+        has_quantization=has_quantization,
+    )
+    package = TracePackage(
+        manifest=manifest,
+        graph=graph,
+        modules=module_records,
+        sources=[],
+        regions=regions,
+        storages=[],
+        root=root,
+    )
+    package.save(root)
+    errors = [
+        issue
+        for issue in validate_package(package, check_payloads=True)
+        if issue.severity == "error"
+    ]
+    if errors:
+        raise HierarchicalTraceError(
+            "compiled MLX step trace is invalid: "
+            + "; ".join(str(issue) for issue in errors)
+        )
+    return package
+
+
+# -- array helpers ---------------------------------------------------------
+
+
+def _is_array(value: Any) -> bool:
+    return (
+        hasattr(value, "dtype")
+        and hasattr(value, "shape")
+        and (
+            isinstance(value, np.ndarray)
+            or callable(getattr(value, "__array__", None))
+            or callable(getattr(value, "view", None))
+        )
+    )
+
+
+def _iter_arrays(value: Any) -> Iterator[Any]:
+    if _is_array(value):
+        yield value
+        return
+    if isinstance(value, Mapping):
+        for item in value.values():
+            yield from _iter_arrays(item)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_arrays(item)
+
+
+def _call_eval(adapter: Any | None, arrays: list[Any]) -> None:
+    if adapter is None or not arrays:
+        return
+    eval_fn = getattr(adapter, "eval", None)
+    if callable(eval_fn):
+        mlx_arrays = [item for item in arrays if not isinstance(item, np.ndarray)]
+        if mlx_arrays:
+            eval_fn(*mlx_arrays)
+
+
+# -- module discovery / selection -----------------------------------------
+
+
+def _named_modules(model: Any) -> dict[str, Any]:
+    named_fn = getattr(model, "named_modules", None)
+    if not callable(named_fn):
+        raise HierarchicalTraceError(
+            f"model must provide named_modules(), got {type(model).__name__}"
+        )
+    try:
+        pairs = list(named_fn())
+    except Exception as exc:
+        raise HierarchicalTraceError(
+            f"model.named_modules() failed: {type(exc).__name__}: {exc}"
+        ) from exc
+    if not pairs:
+        raise HierarchicalTraceError("model.named_modules() returned no modules")
+    named: dict[str, Any] = {}
+    for entry in pairs:
+        try:
+            path, module = entry
+        except (TypeError, ValueError) as exc:
+            raise HierarchicalTraceError(
+                "model.named_modules() must yield (path, module) pairs"
+            ) from exc
+        if not isinstance(path, str):
+            raise HierarchicalTraceError(
+                f"module path must be a string, got {type(path).__name__}"
+            )
+        named[path] = module
+    if "" not in named:
+        named = {"": model, **named}
+    return named
+
+
+def _module_type_name(module: Any) -> str:
+    cls = type(module)
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _module_records(
+    named: Mapping[str, Any],
+) -> tuple[list[ModuleRecord], dict[str, int]]:
+    paths = [""] + [path for path in named if path != ""]
+    id_by_path = {path: index for index, path in enumerate(paths)}
+    records: list[ModuleRecord] = []
+    for path in paths:
+        if path == "":
+            parent_id = None
+        else:
+            parent_path = path.rsplit(".", 1)[0] if "." in path else ""
+            parent_id = id_by_path.get(parent_path)
+        records.append(
+            ModuleRecord(
+                id=id_by_path[path],
+                path=path,
+                type=_module_type_name(named[path]),
+                parent_id=parent_id,
+            )
+        )
+    return records, id_by_path
+
+
+def _module_stack(path: str, id_by_path: Mapping[str, int]) -> tuple[int, ...]:
+    if path == "":
+        return (id_by_path[""],)
+    parts = path.split(".")
+    stack: list[int] = [id_by_path[""]]
+    for index in range(1, len(parts) + 1):
+        prefix = ".".join(parts[:index])
+        module_id = id_by_path.get(prefix)
+        if module_id is not None and module_id not in stack:
+            stack.append(module_id)
+    return tuple(stack)
+
+
+def _safe_getattr(module: Any, name: str) -> Any:
+    try:
+        return getattr(module, name)
+    except Exception:
+        return None
+
+
+def _looks_quantized(module: Any) -> bool:
+    class_name = type(module).__name__
+    if class_name in (QUANTIZED_LINEAR, "QuantizedEmbedding"):
+        return True
+    return all(
+        _safe_getattr(module, name) is not None
+        for name in ("bits", "group_size", "mode", "weight", "scales", "biases")
+    )
+
+
+def _leaf_kind(path: str, module: Any, include_leaf_quantization: bool) -> str | None:
+    class_name = type(module).__name__
+    leaf_name = path.rsplit(".", 1)[-1] if path else ""
+    if class_name == QUANTIZED_LINEAR:
+        return QUANTIZED_LINEAR
+    if class_name == "QuantizedEmbedding":
+        return EMBEDDING
+    if include_leaf_quantization and _looks_quantized(module):
+        return QUANTIZED_LINEAR
+    if path and leaf_name == "lm_head":
+        return LMHEAD
+    if class_name == "Linear":
+        return LINEAR
+    if class_name == "Embedding":
+        return EMBEDDING
+    if class_name.endswith("Norm"):
+        return class_name
+    if path and leaf_name in PROJECTION_NAMES:
+        return LINEAR
+    if path and (leaf_name in NORM_LEAF_NAMES or leaf_name.endswith("_norm")):
+        return class_name if class_name.endswith("Norm") else NORM
+    return None
+
+
+def _container_kind(path: str, layer_re: re.Pattern[str]) -> str | None:
+    if layer_re.search(path):
+        return TRANSFORMER_BLOCK
+    leaf_name = path.rsplit(".", 1)[-1]
+    if leaf_name in ATTENTION_NAMES:
+        return ATTENTION
+    if leaf_name == "mlp":
+        return MLP
+    return None
+
+
+def _select_modules(
+    named: Mapping[str, Any],
+    id_by_path: Mapping[str, int],
+    layer_pattern: str,
+    include_leaf_quantization: bool,
+) -> list[_Selection]:
+    try:
+        layer_re = re.compile(layer_pattern)
+    except re.error as exc:
+        raise HierarchicalTraceError(
+            f"invalid layer_pattern {layer_pattern!r}: {exc}"
+        ) from exc
+    paths = [""] + [path for path in named if path != ""]
+    layer_paths = [path for path in paths if path != "" and layer_re.search(path)]
+    if not layer_paths:
+        default_re = re.compile(DECODER_LAYER_PATTERN)
+        has_layers = any(
+            path != "" and default_re.search(path) for path in paths
+        )
+        if has_layers:
+            raise HierarchicalTraceError(
+                f"no decoder layer modules match {layer_pattern!r}; pass "
+                "layer_pattern for a model that does not use 'layers.<i>'"
+            )
+
+    selections: list[_Selection] = []
+    seen_modules: set[int] = set()
+    for path in paths:
+        module = named[path]
+        module_key = id(module)
+        if module_key in seen_modules:
+            continue
+        leaf_kind = _leaf_kind(path, module, include_leaf_quantization)
+        if path == "":
+            kind = WHOLE_MODEL
+        else:
+            container_kind = _container_kind(path, layer_re)
+            if leaf_kind is None and container_kind is None:
+                continue
+            kind = leaf_kind if leaf_kind is not None else container_kind
+        if path != "" and leaf_kind is None and kind is None:
+            continue
+        seen_modules.add(module_key)
+        selections.append(
+            _Selection(
+                path=path,
+                kind=kind or WHOLE_MODEL,
+                module=module,
+                module_id=id_by_path[path],
+                module_stack=_module_stack(path, id_by_path),
+                leaf_kind=leaf_kind,
+            )
+        )
+
+    if not layer_paths and len(selections) == 1 and selections[0].leaf_kind is None:
+        raise HierarchicalTraceError(
+            "model has no selected modules to trace; expected at least one "
+            "Linear/QuantizedLinear/Embedding/*Norm/lm_head/projection leaf or "
+            "a layers.<i> block"
+        )
+    return selections
+
+
+# -- call interception -----------------------------------------------------
+
+
+class _ModuleDispatcher:
+    """Temporarily patches each selected module class's ``__call__``."""
+
+    def __init__(self, capture: _StepCapture, selections: list[_Selection]) -> None:
+        self._capture = capture
+        self._by_id = {id(selection.module): selection for selection in selections}
+        self._patched: list[tuple[type, bool, Any]] = []
+
+    def attach(self) -> None:
+        classes: dict[type, tuple[bool, Any]] = {}
+        for selection in self._by_id.values():
+            cls = type(selection.module)
+            if cls in classes:
+                continue
+            had_own = "__call__" in cls.__dict__
+            original = next(
+                (
+                    base.__dict__["__call__"]
+                    for base in cls.__mro__
+                    if "__call__" in base.__dict__
+                ),
+                None,
+            )
+            if not callable(original):
+                raise HierarchicalTraceError(
+                    f"module class {cls.__name__} has no callable __call__"
+                )
+            classes[cls] = (had_own, original)
+        try:
+            for cls, (had_own, original) in classes.items():
+                dispatcher = self._make_dispatcher(original)
+                try:
+                    cls.__call__ = dispatcher
+                except (AttributeError, TypeError) as exc:
+                    raise HierarchicalTraceError(
+                        f"cannot intercept module class {cls.__name__}: {exc}"
+                    ) from exc
+                self._patched.append((cls, had_own, original))
+        except BaseException:
+            self.detach()
+            raise
+
+    def _make_dispatcher(self, original: Any) -> Any:
+        capture = self._capture
+        by_id = self._by_id
+
+        def __call__(module: Any, *args: Any, **kwargs: Any) -> Any:
+            selection = by_id.get(id(module))
+            if selection is None:
+                return original(module, *args, **kwargs)
+            return capture.invoke(selection, module, original, args, kwargs)
+
+        return __call__
+
+    def detach(self) -> None:
+        while self._patched:
+            cls, had_own, original = self._patched.pop()
+            if had_own:
+                cls.__call__ = original
+            else:
+                try:
+                    delattr(cls, "__call__")
+                except AttributeError:
+                    pass
+
+
+class _StepCapture:
+    """Records spans and synthetic leaf operators for one step."""
+
+    def __init__(
+        self,
+        *,
+        adapter: Any | None,
+        table: _ValueTable,
+        include_leaf_quantization: bool,
+    ) -> None:
+        self.adapter = adapter
+        self.table = table
+        self.include_leaf_quantization = include_leaf_quantization
+        self.operators: list[OperatorRecord] = []
+        self.spans: list[_Span] = []
+        self._frames: dict[int, list[_Frame]] = {}
+
+    def invoke(
+        self,
+        selection: _Selection,
+        module: Any,
+        original: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        frame = self._enter(selection, module, args, kwargs)
+        try:
+            result = original(module, *args, **kwargs)
+        except BaseException:
+            self._pop_frame(module, frame)
+            raise
+        self._exit(selection, module, frame, result)
+        return result
+
+    def _enter(
+        self,
+        selection: _Selection,
+        module: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> _Frame:
+        input_arrays = list(_iter_arrays(args)) + list(_iter_arrays(kwargs))
+        _call_eval(self.adapter, input_arrays)
+        input_ids: list[int] = []
+        quant: _QuantizedLeaf | None = None
+        if selection.leaf_kind is not None:
+            for array in input_arrays:
+                input_ids.append(self.table.intern_array(array, role="activation"))
+            if (
+                selection.leaf_kind in (QUANTIZED_LINEAR, EMBEDDING)
+                and self.include_leaf_quantization
+                and _looks_quantized(module)
+            ):
+                quant = _prepare_quantized_leaf(
+                    selection.path, module, self.adapter, self.table
+                )
+        frame = _Frame(
+            sel=selection,
+            start_index=len(self.operators),
+            input_ids=input_ids,
+            quant=quant,
+        )
+        self._frames.setdefault(id(module), []).append(frame)
+        return frame
+
+    def _pop_frame(self, module: Any, frame: _Frame) -> None:
+        stack = self._frames.get(id(module))
+        if not stack:
+            return
+        if stack and stack[-1] is frame:
+            stack.pop()
+        else:
+            try:
+                stack.remove(frame)
+            except ValueError:
+                pass
+        if not stack:
+            self._frames.pop(id(module), None)
+
+    def _exit(
+        self,
+        selection: _Selection,
+        module: Any,
+        frame: _Frame,
+        result: Any,
+    ) -> None:
+        self._pop_frame(module, frame)
+        _call_eval(self.adapter, list(_iter_arrays(result)))
+        if selection.leaf_kind is not None:
+            if not _is_array(result):
+                raise HierarchicalTraceError(
+                    f"leaf module {selection.path or type(module).__name__} output "
+                    f"must be a single tensor, got {type(result).__name__}"
+                )
+            output_id = self.table.intern_array(result, role="activation")
+            self._emit_leaf_op(selection, frame, output_id)
+        last_index = len(self.operators) - 1
+        if last_index >= frame.start_index:
+            self.spans.append(
+                _Span(
+                    path=selection.path,
+                    kind=selection.kind,
+                    first_index=frame.start_index,
+                    last_index=last_index,
+                )
+            )
+
+    def _emit_leaf_op(
+        self, selection: _Selection, frame: _Frame, output_id: int
+    ) -> None:
+        op_index = len(self.operators)
+        keyword_args: dict[str, Any] = {}
+        if frame.quant is not None:
+            if not frame.input_ids:
+                raise HierarchicalTraceError(
+                    f"quantized leaf {selection.path!r} received no tensor input"
+                )
+            positional = (
+                TensorRef(frame.input_ids[0]),
+                TensorRef(frame.quant.weight_id),
+            )
+            if frame.quant.bias_id is not None:
+                keyword_args["bias"] = TensorRef(frame.quant.bias_id)
+        else:
+            positional = tuple(TensorRef(vid) for vid in frame.input_ids)
+        self.operators.append(
+            OperatorRecord(
+                id=op_index,
+                execution_index=op_index,
+                namespace="mlx",
+                op=selection.leaf_kind or LINEAR,
+                overload="module",
+                positional_args=positional,
+                keyword_args=keyword_args,
+                result=TensorRef(output_id),
+                module_stack=selection.module_stack,
+            )
+        )
+
+
+# -- quantized leaf attachment --------------------------------------------
+
+
+def _qualified_name(path: str, attribute: str) -> str:
+    return f"{path}.{attribute}" if path else attribute
+
+
+def _prepare_quantized_leaf(
+    path: str, module: Any, adapter: Any | None, table: _ValueTable
+) -> _QuantizedLeaf:
+    label = path or type(module).__name__
+    bits = _safe_getattr(module, "bits")
+    group_size = _safe_getattr(module, "group_size")
+    mode = _safe_getattr(module, "mode")
+    weight = _safe_getattr(module, "weight")
+    scales = _safe_getattr(module, "scales")
+    biases = _safe_getattr(module, "biases")
+
+    if type(bits) is not int or bits not in _MLX_BITS:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: unsupported bits {bits!r}; MLX affine "
+            "requires bits in (4, 8)"
+        )
+    if type(group_size) is not int or group_size not in _MLX_GROUP_SIZES:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: unsupported group_size {group_size!r}; "
+            "MLX affine requires group_size in (32, 64, 128)"
+        )
+    if mode != "affine":
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: unsupported mode {mode!r}; only 'affine' "
+            "is supported"
+        )
+    missing = [
+        name
+        for name, value in (
+            ("weight", weight),
+            ("scales", scales),
+            ("biases", biases),
+        )
+        if not _is_array(value)
+    ]
+    if missing:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: missing or non-tensor "
+            + ", ".join(missing)
+            + "; MLX affine quantization requires weight, scales and biases"
+        )
+
+    weight_np, weight_dtype = convert.to_numpy(weight, mx=adapter)
+    if weight_dtype != "uint32":
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: packed weight dtype must be uint32, got "
+            f"{weight_dtype!r}"
+        )
+    try:
+        codes = unpack_mlx_uint32_weight(weight_np, bits=bits)
+    except ValueError as exc:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: cannot unpack MLX affine weight: {exc}"
+        ) from exc
+    logical_shape = tuple(int(dim) for dim in codes.shape)
+    if not logical_shape or logical_shape[-1] % group_size != 0:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: logical shape {logical_shape} is not "
+            f"divisible by group_size {group_size}"
+        )
+    expected_parameter_shape = (
+        *logical_shape[:-1],
+        logical_shape[-1] // group_size,
+    )
+
+    scales_np, scales_dtype = convert.to_numpy(scales, mx=adapter)
+    biases_np, biases_dtype = convert.to_numpy(biases, mx=adapter)
+    for parameter_name, parameter_dtype in (
+        ("scales", scales_dtype),
+        ("biases", biases_dtype),
+    ):
+        if parameter_dtype not in _PARAMETER_DTYPES:
+            raise HierarchicalTraceError(
+                f"quantized leaf {label!r}: {parameter_name} dtype "
+                f"{parameter_dtype!r} is unsupported; expected float32, float16 "
+                "or bfloat16"
+            )
+    if (
+        tuple(scales_np.shape) != expected_parameter_shape
+        or tuple(biases_np.shape) != expected_parameter_shape
+    ):
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: scales/biases shapes "
+            f"{tuple(scales_np.shape)}/{tuple(biases_np.shape)} do not match "
+            f"expected parameter shape {expected_parameter_shape}"
+        )
+
+    scheme = "mlx-affine-uint4/v1" if bits == 4 else "mlx-affine-uint8/v1"
+    storage_dtype = "uint4" if bits == 4 else "uint8"
+    scale_id = table.intern_numpy(
+        scales_np,
+        scales_dtype,
+        role="parameter",
+        qualified_name=_qualified_name(path, "scales"),
+        cache_key=(path, "scales"),
+    )
+    bias_id = table.intern_numpy(
+        biases_np,
+        biases_dtype,
+        role="parameter",
+        qualified_name=_qualified_name(path, "biases"),
+        cache_key=(path, "biases"),
+    )
+    weight_id = table.intern_numpy(
+        codes,
+        storage_dtype,
+        role="parameter",
+        qualified_name=_qualified_name(path, "weight"),
+        cache_key=(path, "weight_codes"),
+    )
+    spec = QuantizationSpec(
+        logical_shape=logical_shape,
+        scale_value_id=scale_id,
+        bias_value_id=bias_id,
+        granularity="per_group",
+        axis=len(logical_shape) - 1,
+        group_size=group_size,
+        scheme=scheme,
+        storage_dtype=storage_dtype,
+    )
+    table.set_quantization(weight_id, spec)
+
+    unquantized_bias = _safe_getattr(module, "bias")
+    unquantized_bias_id: int | None = None
+    if unquantized_bias is not None:
+        if not _is_array(unquantized_bias):
+            raise HierarchicalTraceError(
+                f"quantized leaf {label!r}: bias attribute must be an array"
+            )
+        bias_np, bias_dtype = convert.to_numpy(unquantized_bias, mx=adapter)
+        if bias_dtype not in _PARAMETER_DTYPES:
+            raise HierarchicalTraceError(
+                f"quantized leaf {label!r}: bias dtype {bias_dtype!r} is "
+                "unsupported; expected float32, float16 or bfloat16"
+            )
+        unquantized_bias_id = table.intern_numpy(
+            bias_np,
+            bias_dtype,
+            role="parameter",
+            qualified_name=_qualified_name(path, "bias"),
+            cache_key=(path, "bias"),
+        )
+    return _QuantizedLeaf(
+        weight_id=weight_id, bias_id=unquantized_bias_id, spec=spec
+    )
+
+
+# -- value interning -------------------------------------------------------
+
+
+class _ValueTable:
+    """Interns arrays into full-capture ``TensorValueRecord`` payloads."""
+
+    def __init__(self, root: Path, adapter: Any | None, device: Device) -> None:
+        self.root = root
+        self.adapter = adapter
+        self.device = device
+        self.values: list[TensorValueRecord] = []
+        self._index: dict[int, TensorValueRecord] = {}
+        self._by_identity: dict[int, int] = {}
+        self._keepalive: list[Any] = []
+        self._by_cache_key: dict[tuple[str, str], int] = {}
+        self._next_id = 0
+
+    def intern_array(
+        self,
+        array: Any,
+        *,
+        role: str,
+        qualified_name: str | None = None,
+        cache_key: tuple[str, str] | None = None,
+    ) -> int:
+        if cache_key is not None and cache_key in self._by_cache_key:
+            value_id = self._by_cache_key[cache_key]
+            self._apply_role(self._index[value_id], role, qualified_name)
+            return value_id
+        identity = id(array)
+        if identity in self._by_identity:
+            value_id = self._by_identity[identity]
+            self._apply_role(self._index[value_id], role, qualified_name)
+            if cache_key is not None:
+                self._by_cache_key[cache_key] = value_id
+            return value_id
+        data, dtype = convert.to_numpy(array, mx=self.adapter)
+        value_id = self._write_value(
+            data, dtype, role=role, qualified_name=qualified_name
+        )
+        self._by_identity[identity] = value_id
+        self._keepalive.append(array)
+        if cache_key is not None:
+            self._by_cache_key[cache_key] = value_id
+        return value_id
+
+    def intern_numpy(
+        self,
+        data: np.ndarray,
+        dtype: str,
+        *,
+        role: str,
+        qualified_name: str | None = None,
+        cache_key: tuple[str, str] | None = None,
+    ) -> int:
+        if cache_key is not None and cache_key in self._by_cache_key:
+            value_id = self._by_cache_key[cache_key]
+            self._apply_role(self._index[value_id], role, qualified_name)
+            return value_id
+        value_id = self._write_value(
+            data, dtype, role=role, qualified_name=qualified_name
+        )
+        if cache_key is not None:
+            self._by_cache_key[cache_key] = value_id
+        return value_id
+
+    def _write_value(
+        self,
+        data: np.ndarray,
+        dtype: str,
+        *,
+        role: str,
+        qualified_name: str | None,
+    ) -> int:
+        value_id = self._next_id
+        self._next_id += 1
+        relative = f"tensors/v{value_id:08d}.irtensor"
+        path = self.root / relative
+        try:
+            codec.write_array(path, np.asarray(data), dtype=dtype)
+            header = codec.read_header(path)
+        except Exception as exc:
+            raise HierarchicalTraceError(
+                f"cannot write tensor payload for dtype {dtype!r}: {exc}"
+            ) from exc
+        record = TensorValueRecord(
+            id=value_id,
+            dtype=header.dtype,
+            shape=tuple(header.shape),
+            stride=tuple(header.stride),
+            device=self.device,
+            storage_offset_elements=int(header.storage_offset),
+            contiguous=True,
+            role=role,
+            qualified_name=qualified_name,
+            capture=CaptureInfo(mode="full", payload=relative),
+        )
+        self.values.append(record)
+        self._index[value_id] = record
+        return value_id
+
+    @staticmethod
+    def _apply_role(
+        record: TensorValueRecord, role: str, qualified_name: str | None
+    ) -> None:
+        if role in ("input", "output", "parameter") or record.role in ("activation", "unknown"):
+            record.role = role
+        if qualified_name and record.qualified_name is None:
+            record.qualified_name = qualified_name
+
+    def set_quantization(self, value_id: int, spec: QuantizationSpec) -> None:
+        record = self._index.get(value_id)
+        if record is None:
+            raise HierarchicalTraceError(
+                f"cannot attach quantization to unknown value {value_id}"
+            )
+        record.quantization = spec
+
+
+# -- step inputs -----------------------------------------------------------
+
+
+def _prepare_inputs(inputs: Any, table: _ValueTable) -> tuple[list[GraphIO], Any]:
+    graph_inputs: list[GraphIO] = []
+
+    def mark(name: str, value: Any) -> None:
+        if not _is_array(value):
+            return
+        value_id = table.intern_array(value, role="input")
+        graph_inputs.append(GraphIO(name=name, value=TensorRef(value_id)))
+
+    if isinstance(inputs, Mapping):
+        for name, value in inputs.items():
+            mark(str(name), value)
+
+        def invoke(model: Any) -> Any:
+            return model(**inputs)
+
+        return graph_inputs, invoke
+    if _is_array(inputs):
+        mark("input_0", inputs)
+
+        def invoke(model: Any) -> Any:
+            return model(inputs)
+
+        return graph_inputs, invoke
+    if isinstance(inputs, (list, tuple)):
+        for index, value in enumerate(inputs):
+            mark(f"input_{index}", value)
+
+        def invoke(model: Any) -> Any:
+            return model(*inputs)
+
+        return graph_inputs, invoke
+    raise HierarchicalTraceError(
+        "inputs must be an MLX array, a mapping of keyword arguments, or a "
+        f"sequence of arrays, got {type(inputs).__name__}"
+    )
+
+
+# -- manifest / device -----------------------------------------------------
+
+
+def _normalise_device_type(value: Any, adapter: Any | None = None) -> str:
+    if isinstance(value, str):
+        name = value.strip().lower()
+    else:
+        attr = getattr(value, "name", None)
+        name = attr if isinstance(attr, str) else str(value)
+        name = name.strip().lower()
+    if "." in name:
+        name = name.rsplit(".", 1)[-1]
+    if name == "gpu":
+        name = _mlx_gpu_backend(adapter)
+    if name in ("cpu", "metal", "cuda"):
+        return name
+    return "cpu"
+
+
+def _mlx_gpu_backend(adapter: Any | None) -> str:
+    metal = getattr(adapter, "metal", None) if adapter is not None else None
+    is_available = getattr(metal, "is_available", None)
+    if callable(is_available):
+        try:
+            if is_available():
+                return "metal"
+        except Exception:
+            pass
+    cuda = getattr(adapter, "cuda", None) if adapter is not None else None
+    is_available = getattr(cuda, "is_available", None)
+    if callable(is_available):
+        try:
+            if is_available():
+                return "cuda"
+        except Exception:
+            pass
+    return "metal" if sys.platform == "darwin" else "cuda"
+
+
+def _execution_device(adapter: Any | None) -> str:
+    if adapter is None:
+        return "cpu"
+    default_fn = getattr(adapter, "default_device", None)
+    if not callable(default_fn):
+        return "cpu"
+    try:
+        device = default_fn()
+    except Exception:
+        return "cpu"
+    if isinstance(device, str):
+        raw = device.strip().lower()
+        head, sep, tail = raw.partition(":")
+        kind = _normalise_device_type(head, adapter)
+        if sep and tail.isdigit():
+            return f"{kind}:{int(tail)}"
+        return kind
+    kind = _normalise_device_type(getattr(device, "type", device), adapter)
+    index = getattr(device, "index", None)
+    if isinstance(index, int):
+        return f"{kind}:{index}"
+    return kind
+
+
+def _device_from_string(device: str) -> Device:
+    head, sep, tail = device.partition(":")
+    index = int(tail) if sep and tail.isdigit() else None
+    return Device(type=head or "cpu", index=index)
+
+
+def _mlx_version(adapter: Any | None) -> str | None:
+    if adapter is not None:
+        version = getattr(adapter, "__version__", None)
+        if isinstance(version, str) and version:
+            return version
+    try:
+        return importlib.metadata.version("mlx")
+    except Exception:
+        return None
+
+
+def _mlx_lm_version() -> str | None:
+    module = sys.modules.get("mlx_lm")
+    if module is not None:
+        version = getattr(module, "__version__", None)
+        if isinstance(version, str) and version:
+            return version
+    try:
+        return importlib.metadata.version("mlx-lm")
+    except Exception:
+        return None
+
+
+def _build_manifest(
+    *,
+    adapter: Any | None,
+    execution_device: str,
+    model_name: str,
+    seed: int | None,
+    has_quantization: bool,
+) -> Manifest:
+    packages: dict[str, str] = {"numpy": np.__version__}
+    mlx_version = _mlx_version(adapter)
+    if mlx_version:
+        packages["mlx"] = mlx_version
+    mlx_lm_version = _mlx_lm_version()
+    if mlx_lm_version:
+        packages["mlx-lm"] = mlx_lm_version
+    return Manifest(
+        format=FORMAT,
+        format_version=(
+            QUANTIZED_FORMAT_VERSION if has_quantization else FORMAT_VERSION
+        ),
+        inferref_version=INFERREF_VERSION,
+        frontend=NamedVersion("mlx", FRONTEND_VERSION),
+        reference_framework=NamedVersion("mlx", mlx_version or "unknown"),
+        model=ModelInfo(name=model_name),
+        execution=Execution(mode="inference", device=execution_device),
+        capture=Capture(
+            tensor_policy="full",
+            source_mapping=False,
+            module_mapping=True,
+        ),
+        source_policy=SourcePolicy(path_mode="relative", embed_source_text=False),
+        environment=Environment(
+            python=platform.python_version(),
+            os=platform.system(),
+            architecture=platform.machine(),
+            device_name=execution_device,
+            packages=packages,
+        ),
+        determinism=Determinism(
+            seed=seed,
+            training=False,
+            grad_enabled=False,
+            autocast=False,
+            warnings=(),
+        ),
+    )
+
+
+# -- regions ---------------------------------------------------------------
+
+
+def _build_regions(
+    graph: Graph, spans: list[_Span], step_id: str
+) -> list[RegionRecord]:
+    op_id_by_index = {
+        op.execution_index: op.id for op in graph.ops_in_execution_order()
+    }
+    # Parents open at the same execution index as their first child, so a
+    # longer span sorts first; ties then break on path for reproducibility.
+    ordered = sorted(spans, key=lambda span: (span.first_index, -span.last_index, span.path))
+    regions: list[RegionRecord] = []
+    for span in ordered:
+        node_ids = [
+            op_id_by_index[index]
+            for index in range(span.first_index, span.last_index + 1)
+            if index in op_id_by_index
+        ]
+        if not node_ids:
+            continue
+        inputs, outputs = derive_boundary(graph, node_ids)
+        name = (
+            f"{WHOLE_MODEL}@{step_id}"
+            if span.path == ""
+            else f"{span.kind}@{span.path}"
+        )
+        regions.append(
+            RegionRecord(
+                id=len(regions),
+                name=name,
+                node_ids=tuple(node_ids),
+                inputs=tuple(inputs),
+                outputs=tuple(outputs),
+                semantic=Annotation(
+                    type="semantic", name=span.kind, confidence=1.0
+                ),
+                source_ids=(),
+                creation_method="module",
+            )
+        )
+    return regions

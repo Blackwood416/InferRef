@@ -1,0 +1,1006 @@
+"""Fake-MLX unit coverage for the optional MLX frontend (freeze §9).
+
+Runs in core CI with numpy only: no torch and no real mlx are imported.
+"""
+
+from __future__ import annotations
+
+import builtins
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from inferref.agent.service import alignment_init, alignment_narrow, alignment_plan
+from inferref.frontend.mlx.convert import (
+    MLXConversionError,
+    materialize_array,
+    to_numpy,
+)
+from inferref.frontend.mlx.hierarchical import (
+    HierarchicalTraceError,
+    compile_mlx_step_trace,
+)
+from inferref.ir.manifest import NamedVersion
+from inferref.ir.validate import validate_package
+from inferref.tensor import codec
+from inferref.tensor.dtype_numpy import float32_to_bfloat16_bytes
+
+HIDDEN = 32
+INTERMEDIATE = 64
+GROUP_SIZE = 32
+BITS = 4
+
+
+class FakeArray:
+    """Minimal duck-typed MLX array with an explicit dtype name."""
+
+    def __init__(self, data, dtype_name: str | None = None) -> None:
+        self._data = np.asarray(data)
+        self._dtype_name = dtype_name or str(self._data.dtype)
+
+    @property
+    def dtype(self) -> str:
+        return self._dtype_name
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self._data.shape
+
+    def __array__(self, dtype=None, copy=None):
+        return np.asarray(self._data, dtype=dtype)
+
+    def view(self, dtype):
+        name = dtype if isinstance(dtype, str) else getattr(dtype, "name", str(dtype))
+        return FakeArray(self._data.view(np.uint16), dtype_name=name)
+
+    def __add__(self, other):
+        return FakeArray(
+            self._data + (other._data if isinstance(other, FakeArray) else other),
+            dtype_name="float32",
+        )
+
+    def __mul__(self, other):
+        return FakeArray(
+            self._data * (other._data if isinstance(other, FakeArray) else other),
+            dtype_name="float32",
+        )
+
+    def __rmul__(self, other):
+        return self.__mul__(other)
+
+    def __radd__(self, other):
+        return self.__add__(other)
+
+
+class FakeMx:
+    """Fake mlx.core adapter; records eval calls."""
+
+    __version__ = "0.0-fake"
+    uint16 = "uint16"
+    float32 = "float32"
+    int32 = "int32"
+
+    def __init__(self, device: str = "cpu:0") -> None:
+        self.device = device
+        self.eval_calls: list[tuple[object, ...]] = []
+        self.eval_ids: set[int] = set()
+
+    def eval(self, *arrays) -> None:
+        self.eval_calls.append(arrays)
+        for array in arrays:
+            self.eval_ids.add(id(array))
+
+    def default_device(self):
+        return self.device
+
+
+class FakeModule:
+    def __init__(self) -> None:
+        self._children: dict[str, object] = {}
+
+    def register(self, name: str, module):
+        self._children[name] = module
+        setattr(self, name, module)
+        return module
+
+    def named_modules(self):
+        out = [("", self)]
+        for name, child in self._children.items():
+            for path, module in child.named_modules():
+                out.append((f"{name}.{path}" if path else name, module))
+        return out
+
+
+class FakeNorm(FakeModule):
+    def __init__(self, size: int) -> None:
+        super().__init__()
+        self.weight = FakeArray(np.ones(size, dtype=np.float32))
+
+    def __call__(self, x):
+        self.last_input = x
+        self.last_output = FakeArray(np.array(x) * np.array(self.weight), "float32")
+        return self.last_output
+
+
+class Linear(FakeModule):
+    def __init__(self, out_features: int, in_features: int) -> None:
+        super().__init__()
+        rng = np.random.default_rng(out_features * 1000 + in_features)
+        self.weight = FakeArray(rng.normal(size=(out_features, in_features)).astype(np.float32))
+        self.bias = FakeArray(rng.normal(size=(out_features,)).astype(np.float32))
+
+    def __call__(self, x):
+        self.last_input = x
+        value = np.array(x) @ np.array(self.weight).T + np.array(self.bias)
+        self.last_output = FakeArray(value.astype(np.float32), "float32")
+        return self.last_output
+
+
+class QuantizedLinear(FakeModule):
+    """Fake mlx.nn.QuantizedLinear with optional bfloat16 parameters."""
+
+    def __init__(
+        self,
+        out_features: int,
+        in_features: int,
+        *,
+        bits: int = BITS,
+        group_size: int = GROUP_SIZE,
+        mode: str = "affine",
+        bias: bool = False,
+        scales_dtype: str = "float32",
+    ) -> None:
+        super().__init__()
+        self.bits = bits
+        self.group_size = group_size
+        self.mode = mode
+        rng = np.random.default_rng(7)
+        pack_factor = 32 // bits
+        logical = rng.integers(
+            0, 1 << bits, size=(out_features, in_features)
+        ).astype(np.uint32)
+        reshaped = logical.reshape(out_features, in_features // pack_factor, pack_factor)
+        shifts = np.arange(pack_factor, dtype=np.uint32) * np.uint32(bits)
+        packed = np.sum(reshaped << shifts, axis=-1, dtype=np.uint32).astype(np.uint32)
+        self.weight = FakeArray(packed)
+        scale_values = rng.normal(size=(out_features, in_features // group_size)).astype(
+            np.float32
+        )
+        bias_values = rng.normal(size=(out_features, in_features // group_size)).astype(
+            np.float32
+        )
+        self.scale_values = scale_values
+        self.bias_values = bias_values
+        if scales_dtype == "bfloat16":
+            self.scale_bits = float32_to_bfloat16_bytes(scale_values)
+            self.bias_bits = float32_to_bfloat16_bytes(bias_values)
+            self.scales = FakeArray(self.scale_bits, "bfloat16")
+            self.biases = FakeArray(self.bias_bits, "bfloat16")
+        else:
+            self.scale_bits = None
+            self.bias_bits = None
+            self.scales = FakeArray(scale_values, scales_dtype)
+            self.biases = FakeArray(bias_values, scales_dtype)
+        if bias:
+            self.bias = FakeArray(rng.normal(size=(out_features,)).astype(np.float32))
+
+    def __call__(self, x):
+        self.last_input = x
+        xnp = np.array(x, dtype=np.float32)
+        out_features, packed_cols = self.weight.shape
+        pack_factor = 32 // self.bits
+        words = np.array(self.weight)
+        codes = np.zeros((out_features, packed_cols * pack_factor), dtype=np.float32)
+        for slot in range(pack_factor):
+            codes[:, slot::pack_factor] = (
+                (words >> np.uint32(slot * self.bits)) & np.uint32((1 << self.bits) - 1)
+            ).astype(np.float32)
+        scales = np.repeat(self.scale_values, self.group_size, axis=1)
+        biases = np.repeat(self.bias_values, self.group_size, axis=1)
+        value = xnp @ (codes * scales + biases).T
+        if hasattr(self, "bias"):
+            value = value + np.array(self.bias)
+        self.last_output = FakeArray(value.astype(np.float32), "float32")
+        return self.last_output
+
+
+class FakeAttention(FakeModule):
+    def __init__(self, quantized: bool = True, bias: bool = True) -> None:
+        super().__init__()
+        if quantized:
+            self.q_proj = self.register(
+                "q_proj",
+                QuantizedLinear(
+                    HIDDEN, HIDDEN, bias=bias, scales_dtype="bfloat16"
+                ),
+            )
+        else:
+            self.q_proj = self.register("q_proj", Linear(HIDDEN, HIDDEN))
+        self.k_proj = self.register("k_proj", Linear(HIDDEN, HIDDEN))
+        self.o_proj = self.register("o_proj", Linear(HIDDEN, HIDDEN))
+
+    def __call__(self, x):
+        query = self.q_proj(x)
+        key = self.k_proj(x)
+        out = self.o_proj(query)
+        return FakeArray(np.array(out) + np.array(key), "float32")
+
+
+class FakeMLP(FakeModule):
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate_proj = self.register("gate_proj", Linear(INTERMEDIATE, HIDDEN))
+        self.down_proj = self.register("down_proj", Linear(HIDDEN, INTERMEDIATE))
+
+    def __call__(self, x):
+        return self.down_proj(self.gate_proj(x))
+
+
+class FakeBlock(FakeModule):
+    def __init__(self, quantized: bool = True, bias: bool = True) -> None:
+        super().__init__()
+        self.input_layernorm = self.register("input_layernorm", FakeNorm(HIDDEN))
+        self.self_attn = self.register(
+            "self_attn", FakeAttention(quantized, bias=bias)
+        )
+        self.mlp = self.register("mlp", FakeMLP())
+
+    def __call__(self, x):
+        hidden = self.input_layernorm(x)
+        hidden = FakeArray(np.array(x) + np.array(self.self_attn(hidden)), "float32")
+        return FakeArray(np.array(hidden) + np.array(self.mlp(hidden)), "float32")
+
+
+class FakeLayers(FakeModule):
+    def __init__(self, num_layers: int, quantized: bool = True) -> None:
+        super().__init__()
+        self._list = [
+            FakeBlock(quantized=quantized, bias=(index == 0))
+            for index in range(num_layers)
+        ]
+
+    def named_modules(self):
+        out = [("", self)]
+        for index, block in enumerate(self._list):
+            for path, module in block.named_modules():
+                out.append((f"{index}.{path}" if path else str(index), module))
+        return out
+
+    def __call__(self, x):
+        for block in self._list:
+            x = block(x)
+        return x
+
+
+class FakeModel(FakeModule):
+    def __init__(self, num_layers: int = 2, quantized: bool = True) -> None:
+        super().__init__()
+        self.layers = FakeLayers(num_layers, quantized)
+        self.lm_head = Linear(HIDDEN, HIDDEN)
+        self.last_output = None
+
+    def named_modules(self):
+        out = [("", self)]
+        for path, module in self.layers.named_modules():
+            out.append((f"layers.{path}" if path else "layers", module))
+        out.append(("lm_head", self.lm_head))
+        return out
+
+    def __call__(self, x):
+        hidden = self.layers(x)
+        self.last_output = self.lm_head(hidden)
+        return self.last_output
+
+
+def build_fake_model(
+    *, num_layers: int = 2, quantized: bool = True
+) -> tuple[FakeModel, FakeArray, FakeMx]:
+    model = FakeModel(num_layers=num_layers, quantized=quantized)
+    x = FakeArray(
+        np.random.default_rng(3).normal(size=(2, HIDDEN)).astype(np.float32)
+    )
+    return model, x, FakeMx()
+
+
+def compile_fake(tmp_path: Path, **kwargs):
+    model, x, mx = build_fake_model(
+        num_layers=kwargs.pop("num_layers", 2),
+        quantized=kwargs.pop("quantized", True),
+    )
+    package = compile_mlx_step_trace(
+        model,
+        x,
+        output_dir=tmp_path / "trace",
+        step_id="prefill",
+        model_name="fake-model",
+        seed=123,
+        mx=mx,
+        **kwargs,
+    )
+    return model, x, mx, package
+
+
+# -- convert -----------------------------------------------------------------
+
+
+def test_convert_maps_supported_dtypes_and_returns_owned_contiguous() -> None:
+    mx = FakeMx()
+    cases = [
+        ("float32", np.float32),
+        ("float16", np.float16),
+        ("uint8", np.uint8),
+        ("uint32", np.uint32),
+        ("int32", np.int32),
+        ("int64", np.int64),
+        ("bool", np.bool_),
+    ]
+    for name, numpy_dtype in cases:
+        if name == "bool":
+            values = np.array([[True, False], [False, True]])
+        else:
+            values = np.arange(6, dtype=numpy_dtype).reshape(2, 3)
+        array = FakeArray(values, name)
+        data, dtype = to_numpy(array, mx=mx)
+        assert dtype == name
+        assert data.dtype == np.dtype(numpy_dtype)
+        assert data.flags.c_contiguous and data.flags.owndata
+        assert np.array_equal(data, values)
+
+    # A non-contiguous source is copied into canonical C order.
+    transposed = np.arange(6, dtype=np.float32).reshape(3, 2).T
+    assert not transposed.flags.c_contiguous
+    data, dtype = to_numpy(FakeArray(transposed, "float32"), mx=mx)
+    assert dtype == "float32"
+    assert data.flags.c_contiguous and data.flags.owndata
+    assert np.array_equal(data, transposed)
+    assert data.base is None
+
+
+def test_convert_bfloat16_preserves_raw_uint16_bits() -> None:
+    bits = float32_to_bfloat16_bytes(np.array([1.0, -2.5, 0.125], dtype=np.float32))
+    array = FakeArray(bits, "bfloat16")
+    data, dtype = to_numpy(array, mx=FakeMx())
+    assert dtype == "bfloat16"
+    assert data.dtype == np.dtype("uint16")
+    assert np.array_equal(data, bits)
+    assert materialize_array(array, mx=FakeMx())[1] == "bfloat16"
+
+
+def test_convert_rejects_unsupported_dtype() -> None:
+    for name in ("float64", "int8", "uint16", "complex64"):
+        array = FakeArray(np.zeros((2,), dtype=np.float64), name)
+        with pytest.raises(MLXConversionError, match="unsupported MLX dtype"):
+            to_numpy(array, mx=FakeMx())
+
+
+def test_convert_evals_before_numpy_conversion() -> None:
+    mx = FakeMx()
+
+    class StrictArray(FakeArray):
+        def __array__(self, dtype=None, copy=None):
+            if id(self) not in mx.eval_ids:
+                raise AssertionError("array was read before mx.eval")
+            return super().__array__(dtype=dtype, copy=copy)
+
+    array = StrictArray(np.array([1.0, 2.0], dtype=np.float32), "float32")
+    data, dtype = to_numpy(array, mx=mx)
+    assert dtype == "float32"
+    assert np.array_equal(data, [1.0, 2.0])
+    assert id(array) in mx.eval_ids
+
+
+# -- hierarchical trace ------------------------------------------------------
+
+
+def test_compile_mlx_step_trace_emits_nested_regions_and_payloads(tmp_path) -> None:
+    model, x, mx, package = compile_fake(tmp_path)
+
+    assert validate_package(package, check_payloads=True) == []
+    assert package.manifest.format_version == "1.0"
+    assert package.manifest.frontend == NamedVersion("mlx", "0.1")
+    assert package.manifest.reference_framework == NamedVersion("mlx", "0.0-fake")
+    assert package.manifest.model.name == "fake-model"
+    assert package.manifest.execution.device == "cpu:0"
+    assert package.manifest.capture.tensor_policy == "full"
+    assert package.manifest.capture.source_mapping is False
+    assert package.manifest.capture.module_mapping is True
+    assert package.manifest.environment.packages["mlx"] == "0.0-fake"
+    assert package.manifest.determinism.seed == 123
+
+    region_names = [region.name for region in package.regions]
+    expected_prefix = [
+        "WholeModel@prefill",
+        "TransformerBlock@layers.0",
+        "FakeNorm@layers.0.input_layernorm",
+        "Attention@layers.0.self_attn",
+        "QuantizedLinear@layers.0.self_attn.q_proj",
+        "Linear@layers.0.self_attn.k_proj",
+        "Linear@layers.0.self_attn.o_proj",
+        "MLP@layers.0.mlp",
+        "Linear@layers.0.mlp.gate_proj",
+        "Linear@layers.0.mlp.down_proj",
+        "TransformerBlock@layers.1",
+    ]
+    assert region_names[: len(expected_prefix)] == expected_prefix
+    assert "LMHead@lm_head" in region_names
+    assert [region.id for region in package.regions] == list(
+        range(len(package.regions))
+    )
+    for region in package.regions:
+        assert region.creation_method == "module"
+        assert region.source_ids == ()
+        assert region.semantic is not None
+        assert region.semantic.type == "semantic"
+        assert region.semantic.confidence == 1.0
+
+    # Every region is extractable and boundary-consistent.
+    whole = package.regions[0]
+    assert whole.node_ids == tuple(
+        op.id for op in package.graph.ops_in_execution_order()
+    )
+    assert len(package.graph.operators) == 13  # 2 layers * 6 leaves + lm_head
+    for index, op in enumerate(package.graph.ops_in_execution_order()):
+        assert op.id == op.execution_index == index
+        assert op.namespace == "mlx"
+        assert op.overload == "module"
+        assert op.canonical_name == f"mlx.{op.op}.module"
+
+    # Full-capture payloads exist for every value and inputs/outputs are marked.
+    assert package.root is not None
+    for value in package.graph.values:
+        assert value.capture.mode == "full"
+        assert value.capture.payload is not None
+        payload = package.tensor_payload_path(value.capture.payload)
+        assert payload.is_file()
+        assert payload.name == f"v{value.id:08d}.irtensor"
+    roles = {value.role for value in package.graph.values}
+    assert {"input", "output", "activation", "parameter"} <= roles
+    assert len(package.graph.inputs) == 1
+    assert package.graph.inputs[0].name == "input_0"
+    assert package.graph.inputs[0].value.value_id == package.graph.value(0).id
+    assert package.graph.value(package.graph.inputs[0].value.value_id).role == "input"
+    output_value = package.graph.value(package.graph.outputs[0].value.value_id)
+    assert output_value.role == "output"
+
+    input_view = codec.read(package.tensor_payload_path(package.graph.value(0).capture.payload))
+    assert np.array_equal(input_view.data, np.array(x))
+    output_view = codec.read(
+        package.tensor_payload_path(output_value.capture.payload)
+    )
+    assert np.array_equal(output_view.data, np.array(model.last_output))
+
+    # Module records and module_stack follow the model hierarchy.
+    op = next(op for op in package.graph.operators if op.op == "QuantizedLinear")
+    assert package.module_path(op.module_stack) == "layers.0.self_attn.q_proj"
+    assert len(op.module_stack) == 5  # root, layers, layers.0, self_attn, q_proj
+    assert package.module(op.module_stack[0]).path == ""
+
+    # mx.eval is called at captured boundaries (external input and outputs).
+    assert id(x) in mx.eval_ids
+    assert id(model.last_output) in mx.eval_ids
+    leaf_outputs = [
+        module.last_output
+        for module in (
+            model.layers._list[0].input_layernorm,
+            model.layers._list[0].self_attn.q_proj,
+            model.lm_head,
+        )
+    ]
+    for output in leaf_outputs:
+        assert id(output) in mx.eval_ids
+
+
+def test_quantized_linear_leaf_quantization_and_bfloat16_preservation(tmp_path) -> None:
+    model, _x, _mx, package = compile_fake(tmp_path)
+    q_proj = model.layers._list[0].self_attn.q_proj
+    assert isinstance(q_proj, QuantizedLinear)
+
+    quantized_values = [
+        value for value in package.graph.values if value.quantization is not None
+    ]
+    assert len(quantized_values) == 2  # one per layer
+
+    by_qname = {value.qualified_name: value for value in quantized_values}
+    weight = by_qname["layers.0.self_attn.q_proj.weight"]
+    assert weight.dtype == "uint4"
+    assert weight.shape == (HIDDEN, HIDDEN)
+    assert weight.role == "parameter"
+    spec = weight.quantization
+    assert spec is not None
+    assert spec.scheme == "mlx-affine-uint4/v1"
+    assert spec.storage_dtype == "uint4"
+    assert spec.logical_shape == (HIDDEN, HIDDEN)
+    assert spec.granularity == "per_group"
+    assert spec.axis == 1
+    assert spec.group_size == GROUP_SIZE
+
+    scales = package.graph.value(spec.scale_value_id)
+    biases = package.graph.value(spec.bias_value_id)
+    assert scales.qualified_name == "layers.0.self_attn.q_proj.scales"
+    assert biases.qualified_name == "layers.0.self_attn.q_proj.biases"
+    assert scales.role == biases.role == "parameter"
+    assert scales.shape == biases.shape == (HIDDEN, HIDDEN // GROUP_SIZE)
+    assert scales.dtype == "bfloat16"
+    assert biases.dtype == "bfloat16"
+
+    scale_view = codec.read(
+        package.tensor_payload_path(scales.capture.payload)
+    )
+    bias_view = codec.read(package.tensor_payload_path(biases.capture.payload))
+    assert scale_view.dtype == "bfloat16"
+    assert scale_view.data.dtype == np.dtype("uint16")
+    assert np.array_equal(scale_view.data, q_proj.scale_bits)
+    assert np.array_equal(bias_view.data, q_proj.bias_bits)
+
+    op = next(
+        op
+        for op in package.graph.operators
+        if op.op == "QuantizedLinear"
+        and package.module_path(op.module_stack) == "layers.0.self_attn.q_proj"
+    )
+    assert len(op.positional_args) == 2
+    assert op.positional_args[1].value_id == weight.id
+    assert "bias" in op.keyword_args
+    bias_value = package.graph.value(op.keyword_args["bias"].value_id)
+    assert bias_value.qualified_name == "layers.0.self_attn.q_proj.bias"
+    assert bias_value.role == "parameter"
+
+    # Second layer has no unquantized bias keyword argument.
+    op1 = next(
+        op
+        for op in package.graph.operators
+        if op.op == "QuantizedLinear"
+        and package.module_path(op.module_stack) == "layers.1.self_attn.q_proj"
+    )
+    assert len(op1.positional_args) == 2
+    assert "bias" not in op1.keyword_args
+
+
+def test_include_leaf_quantization_false_keeps_plain_trace(tmp_path) -> None:
+    _model, _x, _mx, package = compile_fake(
+        tmp_path, include_leaf_quantization=False
+    )
+    assert package.manifest.format_version == "0.1"
+    assert all(value.quantization is None for value in package.graph.values)
+    assert validate_package(package, check_payloads=True) == []
+    op = next(op for op in package.graph.operators if op.op == "QuantizedLinear")
+    assert len(op.positional_args) == 1
+
+
+def test_execution_device_normalisation(tmp_path) -> None:
+    model, x, mx = build_fake_model(num_layers=1, quantized=False)
+    mx.device = "metal:1"
+    package = compile_mlx_step_trace(
+        model, x, output_dir=tmp_path / "trace", mx=mx
+    )
+    assert package.manifest.execution.device == "metal:1"
+    assert package.manifest.format_version == "0.1"
+
+
+def test_flat_model_with_linear_child_is_allowed(tmp_path) -> None:
+    class Flat(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = self.register("proj", Linear(4, 8))
+
+        def __call__(self, x):
+            return self.proj(x)
+
+    model = Flat()
+    x = FakeArray(np.ones((2, 8), dtype=np.float32))
+    package = compile_mlx_step_trace(
+        model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+    )
+    assert [region.name for region in package.regions] == [
+        "WholeModel@step",
+        "Linear@proj",
+    ]
+    assert validate_package(package, check_payloads=True) == []
+
+
+def test_alignment_service_init_plan_narrow_on_compiled_trace(tmp_path) -> None:
+    _model, _x, _mx, package = compile_fake(tmp_path, num_layers=2)
+    assert package.root is not None
+    engine = tmp_path / "engine.py"
+    engine.write_text(
+        "import sys, shutil\n"
+        "from pathlib import Path\n"
+        "tc, out = Path(sys.argv[1]), Path(sys.argv[2])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "shutil.copytree(tc / 'reference', out, dirs_exist_ok=True)\n",
+        encoding="utf-8",
+    )
+    adapter = tmp_path / "adapter.json"
+    adapter.write_text(
+        json.dumps(
+            {
+                "format": "inferref-engine-adapter",
+                "format_version": "0.2",
+                "name": "mlx-copy-engine",
+                "target_device": "cpu",
+                "capabilities": {
+                    "device_types": ["cpu"],
+                    "dtypes": ["float32"],
+                    "max_rank": 4,
+                },
+                "command": [
+                    "{python}",
+                    str(engine),
+                    "{testcase}",
+                    "{output}",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    session_dir = tmp_path / "session"
+    init = alignment_init(
+        package.root, adapter, session_dir=session_dir, name="mlx-fake"
+    )
+    assert init.status == "pass"
+    plan = alignment_plan(session_dir)
+    assert plan.status == "ok"
+    assert plan.data["recommended_boundary"]
+    narrow = alignment_narrow(session_dir)
+    assert narrow.status == "ok"
+    assert "narrowing" in narrow.data
+    assert "classification" in narrow.data
+
+
+def test_class_call_is_restored_when_model_raises(tmp_path) -> None:
+    class Broken(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = self.register("proj", Linear(4, 8))
+
+        def __call__(self, x):
+            self.proj(x)
+            raise RuntimeError("boom")
+
+    model = Broken()
+    x = FakeArray(np.ones((2, 8), dtype=np.float32))
+    original_model_call = type(model).__dict__["__call__"]
+    original_linear_call = Linear.__dict__["__call__"]
+    with pytest.raises(RuntimeError, match="boom"):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+    assert type(model).__dict__["__call__"] is original_model_call
+    assert Linear.__dict__["__call__"] is original_linear_call
+
+
+def test_class_call_is_restored_when_quantized_validation_fails(tmp_path) -> None:
+    model, x, mx = build_fake_model(num_layers=1, quantized=True)
+    model.layers._list[0].self_attn.q_proj.bits = 3
+    original_model_call = type(model).__dict__["__call__"]
+    original_quant_call = QuantizedLinear.__dict__["__call__"]
+    with pytest.raises(HierarchicalTraceError, match="unsupported bits"):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=mx
+        )
+    assert type(model).__dict__["__call__"] is original_model_call
+    assert QuantizedLinear.__dict__["__call__"] is original_quant_call
+
+
+# -- error cases -------------------------------------------------------------
+
+
+def test_layer_pattern_mismatch_raises(tmp_path) -> None:
+    model, x, mx = build_fake_model(num_layers=1, quantized=False)
+    with pytest.raises(HierarchicalTraceError, match="no decoder layer modules"):
+        compile_mlx_step_trace(
+            model,
+            x,
+            output_dir=tmp_path / "trace",
+            layer_pattern=r"(?:^|\.)blocks\.\d+$",
+            mx=mx,
+        )
+
+
+def test_model_without_selected_modules_raises(tmp_path) -> None:
+    class Unknown(FakeModule):
+        def __call__(self, x):
+            return x
+
+    class Root(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.helper = self.register("helper", Unknown())
+
+        def __call__(self, x):
+            return self.helper(x)
+
+    with pytest.raises(HierarchicalTraceError, match="no selected modules"):
+        compile_mlx_step_trace(
+            Root(),
+            FakeArray(np.ones((2, 4), dtype=np.float32)),
+            output_dir=tmp_path / "trace",
+            mx=FakeMx(),
+        )
+
+
+def _single_quantized_model() -> tuple[FakeModule, FakeArray]:
+    class Root(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = self.register("proj", QuantizedLinear(4, GROUP_SIZE))
+
+        def __call__(self, x):
+            return self.proj(x)
+
+    model = Root()
+    x = FakeArray(np.ones((2, GROUP_SIZE), dtype=np.float32))
+    return model, x
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value", "match"),
+    [
+        ("bits", 3, "unsupported bits"),
+        ("group_size", 16, "unsupported group_size"),
+        ("mode", "mxfp4", "unsupported mode"),
+        ("biases", None, "missing or non-tensor biases"),
+        ("weight", None, "missing or non-tensor weight"),
+    ],
+)
+def test_invalid_quantized_leaf_fails_closed(tmp_path, attribute, value, match) -> None:
+    model, x = _single_quantized_model()
+    setattr(model.proj, attribute, value)
+    with pytest.raises(HierarchicalTraceError, match=match):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+def test_non_tensor_step_output_raises(tmp_path) -> None:
+    class Container(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = self.register("proj", Linear(4, 8))
+
+        def __call__(self, x):
+            return (self.proj(x),)
+
+    with pytest.raises(HierarchicalTraceError, match="must be a tensor"):
+        compile_mlx_step_trace(
+            Container(),
+            FakeArray(np.ones((2, 8), dtype=np.float32)),
+            output_dir=tmp_path / "trace",
+            mx=FakeMx(),
+        )
+
+
+def test_non_tensor_leaf_output_raises(tmp_path) -> None:
+    class BadNorm(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = FakeArray(np.ones(4, dtype=np.float32))
+
+        def __call__(self, x):
+            return 1.0
+
+    class Root(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = self.register("norm", BadNorm())
+
+        def __call__(self, x):
+            return self.norm(x)
+
+    with pytest.raises(HierarchicalTraceError, match="leaf module .* single tensor"):
+        compile_mlx_step_trace(
+            Root(),
+            FakeArray(np.ones((2, 4), dtype=np.float32)),
+            output_dir=tmp_path / "trace",
+            mx=FakeMx(),
+        )
+
+
+# -- lazy package exports and mlx_lm helper ---------------------------------
+
+
+def test_lazy_exports_raise_guidance_when_mlx_missing(monkeypatch) -> None:
+    import inferref.frontend.mlx as mlx_pkg
+
+    real_import = builtins.__import__
+
+    def blocked_import(name, *args, **kwargs):
+        if name == "mlx" or name.startswith("mlx."):
+            raise ImportError("blocked for test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked_import)
+    with pytest.raises(ImportError, match=r"inferref\[mlx\]"):
+        _ = mlx_pkg.compile_mlx_step_trace
+    with pytest.raises(ImportError, match=r"inferref\[mlx\]"):
+        _ = mlx_pkg.trace_mlx_lm_step
+    assert callable(mlx_pkg.to_numpy)
+
+
+def test_trace_mlx_lm_step_fake_prefill_and_decode(tmp_path, monkeypatch) -> None:
+    import types
+
+    from inferref.frontend.mlx import mlx_lm
+
+    fake_mlx_lm = types.ModuleType("mlx_lm")
+    fake_mlx_lm.__version__ = "0.0-fake"
+    monkeypatch.setitem(sys.modules, "mlx_lm", fake_mlx_lm)
+
+    class TinyLm(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = FakeLayers(1, quantized=False)
+
+        def named_modules(self):
+            out = [("", self)]
+            for path, module in self.layers.named_modules():
+                out.append((f"layers.{path}" if path else "layers", module))
+            return out
+
+        def __call__(self, inputs, cache=None):
+            self.received_cache = cache
+            self.received_inputs = inputs
+            hidden = self.layers(FakeArray(np.ones((1, HIDDEN), dtype=np.float32)))
+            return (hidden, cache)
+
+    model = TinyLm()
+    mx = FakeMx()
+    tokens = FakeArray(np.zeros((1, 4), dtype=np.int32), "int32")
+    package = mlx_lm.trace_mlx_lm_step(
+        model,
+        tokens,
+        output_dir=tmp_path / "prefill",
+        step_id="prefill",
+        model_name="tiny-lm",
+        mx=mx,
+    )
+    assert package.manifest.model.name == "tiny-lm"
+    assert validate_package(package, check_payloads=True) == []
+    assert "WholeModel@prefill" in [region.name for region in package.regions]
+    assert model.received_cache is None
+
+    cache = object()
+    decode_tokens = FakeArray(np.zeros((1, 1), dtype=np.int32), "int32")
+    decode = mlx_lm.trace_mlx_lm_step(
+        model,
+        decode_tokens,
+        cache=cache,
+        output_dir=tmp_path / "decode",
+        step_id="decode",
+        model_name="tiny-lm",
+        mx=FakeMx(),
+    )
+    assert model.received_cache is cache
+    assert validate_package(decode, check_payloads=True) == []
+    assert "WholeModel@decode" in [region.name for region in decode.regions]
+
+
+def test_trace_mlx_lm_step_reports_platform_limitation(monkeypatch, tmp_path) -> None:
+    from inferref.frontend.mlx import mlx_lm
+
+    real_import = builtins.__import__
+
+    def blocked_import(name, *args, **kwargs):
+        if name == "mlx_lm":
+            raise ModuleNotFoundError("No module named 'resource'", name="resource")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked_import)
+    with pytest.raises(ImportError) as excinfo:
+        mlx_lm.trace_mlx_lm_step(
+            object(),
+            object(),
+            output_dir=tmp_path / "trace",
+        )
+    message = str(excinfo.value)
+    assert "inferref[mlx-lm]" in message
+    assert "Windows" in message or "POSIX" in message
+
+
+def test_layers_without_recognized_leaf_ops_raises(tmp_path) -> None:
+    class Opaque(FakeModule):
+        def __call__(self, x):
+            return x
+
+    class Block(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.self_attn = self.register("self_attn", Opaque())
+
+        def __call__(self, x):
+            return self.self_attn(x)
+
+    class Layers(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.block = Block()
+
+        def named_modules(self):
+            out = [("", self), ("0", self.block)]
+            out.extend(
+                (f"0.{path}" if path else "0", module)
+                for path, module in self.block.named_modules()
+                if path
+            )
+            return out
+
+        def __call__(self, x):
+            return self.block(x)
+
+    class Model(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = Layers()
+
+        def named_modules(self):
+            return [("", self)] + [
+                (f"layers.{path}" if path else "layers", module)
+                for path, module in self.layers.named_modules()
+            ]
+
+        def __call__(self, x):
+            return self.layers(x)
+
+    x = FakeArray(np.zeros((2, HIDDEN), dtype=np.float32))
+    with pytest.raises(HierarchicalTraceError, match="no leaf module operators"):
+        compile_mlx_step_trace(
+            Model(), x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+def test_quantized_embedding_maps_to_embedding_and_attaches_quantization(
+    tmp_path,
+) -> None:
+    class QuantizedEmbedding(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bits = 4
+            self.group_size = 32
+            self.mode = "affine"
+            rng = np.random.default_rng(5)
+            logical = rng.integers(0, 16, size=(8, 64)).astype(np.uint32)
+            reshaped = logical.reshape(8, 8, 8)
+            shifts = np.arange(8, dtype=np.uint32) * np.uint32(4)
+            packed = np.sum(reshaped << shifts, axis=-1, dtype=np.uint32).astype(
+                np.uint32
+            )
+            self.weight = FakeArray(packed)
+            self.scales = FakeArray(
+                rng.normal(size=(8, 2)).astype(np.float32)
+            )
+            self.biases = FakeArray(
+                rng.normal(size=(8, 2)).astype(np.float32)
+            )
+
+        def __call__(self, indices):
+            rows = int(np.asarray(indices).shape[0])
+            return FakeArray(np.zeros((rows, 64), dtype=np.float32))
+
+    class Model(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = self.register(
+                "embed_tokens", QuantizedEmbedding()
+            )
+
+        def __call__(self, indices):
+            return self.embed_tokens(indices)
+
+    indices = FakeArray(np.array([0, 1], dtype=np.int32), "int32")
+    package = compile_mlx_step_trace(
+        Model(),
+        indices,
+        output_dir=tmp_path / "trace",
+        step_id="prefill",
+        mx=FakeMx(),
+    )
+    assert "Embedding@embed_tokens" in [region.name for region in package.regions]
+    quantized = [
+        value for value in package.graph.values if value.quantization is not None
+    ]
+    assert len(quantized) == 1
+    assert quantized[0].quantization.scheme == "mlx-affine-uint4/v1"
+    assert validate_package(package, check_payloads=True) == []
