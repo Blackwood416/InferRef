@@ -1,14 +1,19 @@
-"""Documentation / entrypoint parity gates for 0.13.2."""
+"""Documentation / entrypoint parity gates for 0.14.0."""
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
-from inferref.agent.evaluation import ATTESTATION_VERSION, EVALUATION_VERSION
+from inferref.agent.evaluation import (
+    ATTESTATION_VERSION,
+    EVALUATION_TOOLS,
+    EVALUATION_VERSION,
+)
 from inferref.agent.protocol import ENGINE_ADAPTER_VERSION
 from inferref.cli.main import build_parser
 from inferref.contracts.builtin import builtin_contracts
+from inferref.ir.version import INFERREF_VERSION
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -19,6 +24,13 @@ def _read(relative: str) -> str:
 
 def _mcp_tools_from_source() -> list[str]:
     text = _read("inferref/agent/mcp_server.py")
+    return re.findall(
+        r"@server\.tool\(\)\s*\n\s*def\s+(inferref_[a-z_]+)\s*\(", text
+    )
+
+
+def _evaluation_mcp_tools_from_source() -> list[str]:
+    text = _read("inferref/agent/evaluation_mcp.py")
     return re.findall(
         r"@server\.tool\(\)\s*\n\s*def\s+(inferref_[a-z_]+)\s*\(", text
     )
@@ -35,9 +47,32 @@ def test_mcp_tool_parity() -> None:
         assert tool in protocol, f"protocol.md is missing MCP tool {tool}"
 
 
+def test_evaluation_mcp_tool_parity() -> None:
+    tools = _evaluation_mcp_tools_from_source()
+    assert len(tools) == 12, tools
+    assert tuple(tools) == EVALUATION_TOOLS
+    assert len(set(tools)) == len(tools)
+    for relative in (
+        "skills/inferref/references/protocol.md",
+        "skills/inferref/references/cli.md",
+        "README.md",
+    ):
+        text = _read(relative)
+        missing = [tool for tool in EVALUATION_TOOLS if tool not in text]
+        assert not missing, (
+            f"{relative} is missing evaluation MCP tool(s): {missing}"
+        )
+
+
 def test_builtin_contract_parity() -> None:
     contract_ids = [contract.id for contract in builtin_contracts()]
-    assert len(contract_ids) >= 21
+    assert len(contract_ids) >= 25
+    assert {
+        "linear/mlx-affine-w4a16/v1",
+        "linear/mlx-affine-w4a16-bf16/v1",
+        "linear/mlx-affine-w8a16/v1",
+        "linear/mlx-affine-w8a16-bf16/v1",
+    } <= set(contract_ids)
     corpus_parts = [
         _read("docs/AGENT_WORKFLOW.md"),
     ]
@@ -59,6 +94,13 @@ def test_version_constant_parity() -> None:
     assert f"Attestation v{ATTESTATION_VERSION}" in readme
     assert f"Engine Adapter v{ENGINE_ADAPTER_VERSION}" in adapter
     assert f'"format_version": "{ENGINE_ADAPTER_VERSION}"' in adapter
+    pyproject = _read("pyproject.toml")
+    match = re.search(r'^version = "([^"]+)"', pyproject, flags=re.MULTILINE)
+    assert match is not None, "pyproject.toml version is missing"
+    assert match.group(1) == INFERREF_VERSION
+    assert (REPO_ROOT / "docs" / "releases" / f"{INFERREF_VERSION}.md").is_file()
+    assert f"docs/releases/{INFERREF_VERSION}.md" in readme
+    assert f"inferref-skill-{INFERREF_VERSION}.tar.gz" in readme
 
 
 def test_cli_alignment_verify_patch_parity() -> None:

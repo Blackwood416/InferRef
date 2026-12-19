@@ -122,8 +122,115 @@ In full-mode compare output, inspect `diagnostic_fingerprints` (for example
 `sign_inversion`, `group_boundary_periodic`, `single_slice_localized`) to guide
 the fix; they are omitted in `status_only` evaluation responses.
 
+## 6. MLX affine import and MLX frontend trace
+
+MLX affine schemes are `mlx-affine-uint4/v1` and `mlx-affine-uint8/v1`
+(`w = q * scale + bias`; `uint4`/`uint8` storage; `per_group` only;
+`group_size` 32/64/128 with exact divisibility; float `bias_value_id`;
+`scale`/`bias` dtypes float32/float16/bfloat16). The built-in contracts are
+`linear/mlx-affine-w4a16/v1`, `linear/mlx-affine-w4a16-bf16/v1`,
+`linear/mlx-affine-w8a16/v1`, and `linear/mlx-affine-w8a16-bf16/v1`, with
+capability tokens `quantization/mlx-affine/v1`,
+`quantization/mlx-affine-uint4/v1/per_group`, and
+`quantization/mlx-affine-uint8/v1/per_group`.
+
+Check the MLX backend before tracing:
+
+```powershell
+inferref doctor --frontend mlx --json
+inferref doctor --device metal --json
+```
+
+Import an MLX affine layer offline and write a standalone v0.4 testcase.
+Pass explicit `bits`/`group_size` from `config.json` when the packed weight and
+scales shapes are ambiguous (for example packed `[4096, 128]` with scales
+`[4096, 16]` matches both 4-bit/64 and 8-bit/32); ambiguity fails closed.
+
+```python
+from inferref.quantization.importers.mlx import (
+    import_mlx_affine_linear_testcase,
+    import_mlx_affine_weight,
+    read_safetensors,
+    unpack_mlx_uint32_weight,
+)
+
+result = import_mlx_affine_linear_testcase(
+    x,
+    "model.safetensors",
+    layer_prefix="model.layers.0.self_attn.q_proj",
+    bits=4,
+    group_size=64,
+    x_dtype="float16",
+    output_dir="cases/mlx-q_proj",
+)
+```
+
+The imported testcase carries a stable `mlx-affine-importer[:prefix]` origin
+and binds the matching `linear/mlx-affine-*` contract. The same functions are
+lazily exported from `inferref.quantization`.
+
+Trace an MLX model at module/region level (no op-level `mlx.core`
+interception; synthetic `mlx.<kind>.module` operators; `bfloat16` preserved as
+raw uint16; `QuantizedLinear`/`QuantizedEmbedding` auto-attach MLX affine
+descriptors; quantized trace `format_version` `1.0`, plain `0.1`):
+
+```python
+from inferref.frontend.mlx import compile_mlx_step_trace, trace_mlx_lm_step
+
+package = compile_mlx_step_trace(
+    model,
+    inputs,
+    output_dir="trace-mlx/",
+    step_id="step",
+    output_name="output",
+)
+```
+
+`trace_mlx_lm_step` wraps one `mlx-lm` prefill or decode step. It requires
+`inferref[mlx-lm]` and raises clear platform guidance on Windows, where
+upstream `mlx_lm` imports the POSIX-only `resource` module. Feed the resulting
+trace into the normal alignment loop:
+
+```powershell
+inferref align init trace-mlx/ adapter.json --dir alignment/ --json
+inferref align plan alignment/ --json
+inferref align run alignment/ --boundary region:1 --json
+inferref align narrow alignment/ --json
+```
+
+## 7. Evaluation MCP alignment and verify loop
+
+The blind evaluation proxy `evaluation_mcp.py` exposes 12 tools: 3 core tools
+(`inferref_capabilities`, `inferref_context`, `inferref_run_engine`) plus 9
+alignment/verification tools (`inferref_alignment_init`,
+`inferref_alignment_plan`, `inferref_alignment_run`,
+`inferref_alignment_status`, `inferref_alignment_summary`,
+`inferref_alignment_narrow`, `inferref_alignment_note`,
+`inferref_alignment_report`, `inferref_verify_patch`). A benchmark opts in with
+an `alignment` block:
+
+```json
+"alignment": {
+  "trace": "trace",
+  "adapter": "adapter.json",
+  "scenario": "scenario",
+  "session_name": "alignment"
+}
+```
+
+`trace` and `adapter` must be entries of `workspace_template`; `scenario` and
+`session_name` are optional. The proxy addresses inputs only through opaque
+`eval://alignment/{trace,adapter,scenario,session}` URIs. Single-testcase
+benchmarks return `alignment_unavailable` / `required_tool_sequence` for
+alignment calls; each `alignment_run` executes one boundary and consumes one
+engine run (`limit != 1` returns `invalid_request`), and `verify_patch`
+consumes one engine run. Responses are scrubbed of host paths and reference
+payloads in full and `status_only` modes.
+
 ## Deeper docs
 
+- [0.14 MLX quantization and frontend](../../../docs/spec/InferRef_0.14_MLX_Quantization_and_Frontend.md)
+- [0.14 MLX affine and evaluation MCP freeze](../../../docs/spec/InferRef_0.14_MLX_Affine_Contract.md)
 - [0.13 quantization and Agent loop](../../../docs/spec/InferRef_0.13_Quantization_and_Agent_Loop.md)
 - [0.13 2D alignment and Adapter v0.3](../../../docs/spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md)
 - [0.13 Evaluation v0.3](../../../docs/spec/InferRef_0.13_Evaluation_v0.3.md)

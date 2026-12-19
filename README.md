@@ -19,6 +19,8 @@ Check the local frontend and accelerator before tracing:
 inferref doctor                 # inventory the installation
 inferref doctor --device xpu    # require an Intel XPU and test host capture
 inferref doctor --device cuda   # require CUDA/ROCm-as-CUDA
+inferref doctor --device metal  # require an Apple Metal backend (MLX)
+inferref doctor --frontend mlx  # require the optional MLX frontend
 inferref doctor --verify-plugins # explicitly import and validate detector plugins
 ```
 
@@ -68,7 +70,19 @@ Install the tracing frontend separately:
 pip install "inferref[torch]"        # tracing frontend
 pip install "inferref[hf]"          # PyTorch + Hugging Face transformers
 pip install "inferref[agent]"       # MCP server for Agent integration
+pip install "inferref[mlx]"         # optional MLX module/region frontend
+pip install "inferref[mlx-lm]"      # MLX frontend + mlx-lm step helper
 ```
+
+The `mlx` and `mlx-lm` extras require Python 3.11 or newer while the core
+package remains Python 3.10 or newer. The extras select the platform backend:
+on macOS Apple Silicon `mlx` uses Metal; on Linux `mlx[cpu]` is installed (CUDA
+users can add `mlx[cuda12]` or `mlx[cuda13]` separately); on Windows the extras
+install `mlx` together with the explicit `mlx-cpu` backend because the upstream
+`mlx` wrapper does not pull `mlx-cpu` automatically there. `mlx-lm` is
+POSIX-oriented: importing it currently fails on Windows because upstream
+imports the POSIX-only `resource` module, and `trace_mlx_lm_step` raises clear
+platform guidance instead of leaking that import error.
 
 PyTorch is required solely for the tracing frontend. This is enforced by the test suite: a
 subprocess blocks `import torch` outright and then loads a trace, decodes payloads, extracts a
@@ -95,7 +109,7 @@ the PyPI wheel or sdist.
 
 The Trace IR represents `bool`, signed/unsigned 8/16/32/64-bit integers,
 `float16`, `bfloat16`, `float32`, `float64`, `complex64`, and `complex128`.
-The 0.13.x line supports native `float8_e4m3fn` and `float8_e5m2` payloads
+The 0.13.x and 0.14.x lines support native `float8_e4m3fn` and `float8_e5m2` payloads
 with numpy-only and dependency-free C++ decoding. FP8 comparison uses decoded
 values with exact tolerances by default; adapters must explicitly declare the
 exact FP8 dtype. FNUZ variants are not supported.
@@ -115,6 +129,38 @@ exact FP8 dtype. FNUZ variants are not supported.
   `Q4_K`, `Q2_K`), AWQ (explicit `pack_order`), GPTQ (explicit `gptq_version`),
   and TorchAO affine INT8/INT4.
 
+0.14 adds MLX affine quantization (`w = q * scale + bias`):
+
+- schemes `mlx-affine-uint4/v1` and `mlx-affine-uint8/v1` with `uint4`/`uint8`
+  storage, `per_group` granularity only, `group_size` in `{32, 64, 128}` with
+  exact divisibility along the group axis, float `bias_value_id`, and
+  `scale`/`bias` dtypes `float32`, `float16` or `bfloat16` (uint16 carrier).
+  `zero_point_value_id`, codebook fields and `block_shape` must be absent;
+  non-MLX descriptors never emit `bias_value_id`;
+- four built-in contracts: `linear/mlx-affine-w4a16/v1`,
+  `linear/mlx-affine-w4a16-bf16/v1`, `linear/mlx-affine-w8a16/v1` and
+  `linear/mlx-affine-w8a16-bf16/v1`, plus capability tokens
+  `quantization/mlx-affine/v1`, `quantization/mlx-affine-uint4/v1/per_group`
+  and `quantization/mlx-affine-uint8/v1/per_group`;
+- Python reference helpers `dequantize_mlx_affine`,
+  `mlx_affine_linear_w4a16`, `mlx_affine_linear_w4a16_bf16`,
+  `mlx_affine_linear_w8a16` and `mlx_affine_linear_w8a16_bf16`, with bit-exact
+  C++ header parity (`QuantizationSpec.has_bias`/`bias_value_id`,
+  `IsMlxAffine`, `DequantizeInputToFloat32`, and the `testcase.hpp` MLX
+  dependency branch);
+- an offline, numpy-only importer in `inferref.quantization.importers.mlx`
+  (`unpack_mlx_uint32_weight`, `import_mlx_affine_weight`,
+  `import_mlx_affine_linear_testcase`, and a minimal numpy/stdlib
+  `read_safetensors` reader). Lazy exports are also available from
+  `inferref.quantization` while core import stays stdlib-only until accessed.
+  Pass explicit `bits`/`group_size` from `config.json` when shapes are
+  ambiguous (for example packed `[4096, 128]` with scales `[4096, 16]` matches
+  both 4-bit/64 and 8-bit/32); ambiguous inference fails closed. Imported
+  testcases carry a stable `mlx-affine-importer[:prefix]` origin and a v0.4
+  testcase with the matching contract.
+
+No wire format or format-version bump is required for MLX affine.
+
 Explicit affine INT8 descriptors carry scale/zero-point semantics through
 trace extraction, adapter preflight, comparison, Agent, Suite and Alignment.
 This is float32 computation with dequantized INT8 weights; hardware integer
@@ -129,20 +175,54 @@ Unknown profiles and deeper nesting are rejected. See the
 and the
 [quantization implementation plan](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_Quantization.md).
 
-**0.13.2 scope:** entrypoint and documentation parity with the 0.13 surface:
-`inferref align verify-patch`, lazy offline-importer exports, synced
-`skills/inferref/` and `docs/AGENT_WORKFLOW.md` (Adapter v0.3, 15 MCP tools,
-2D alignment, diagnostic fingerprints, Evaluation v0.3/Attestation v0.6), and
-an automated doc/entrypoint parity gate. Wire formats are unchanged from
-0.13.1. See the
-[0.13.2 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.13.2.md).
+**0.14.0 scope:** MLX affine 4-bit/8-bit quantization ABI, contracts and C++
+parity; the offline MLX importer; the optional `inferref[mlx]`/`inferref[mlx-lm]`
+module/region frontend and `inferref doctor --frontend` diagnostics; and
+evaluation MCP parity with 12 tools (3 core + 9 alignment/verify) behind opaque
+`eval://alignment/*` URIs. Wire formats are unchanged from 0.13.2. See the
+[0.14.0 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.14.0.md).
 
-The 0.13.x package provides a standalone, numpy-only quantization reference
-API (`inferref.quantization`) for affine INT8/INT4/UINT4, NF4, LUT, scaled FP8,
-and W8A8 dequantization and float32 Linear evaluation. Try
+The 0.13.x and 0.14.x packages provide a standalone, numpy-only quantization reference
+API (`inferref.quantization`) for affine INT8/INT4/UINT4, MLX affine uint4/uint8,
+NF4, LUT, scaled FP8, and W8A8 dequantization and float32 Linear evaluation. Try
 `python examples/quantization/int8_reference.py`. For a complete torch-free
 trace → testcase → independent engine workflow, including injected-error
 debugging, see the [INT8 Linear example](https://github.com/Blackwood416/InferRef/blob/main/examples/quantization/README.md).
+
+### MLX frontend (optional)
+
+The optional `inferref[mlx]` extra adds a module/region-level MLX frontend that
+produces a standard `TracePackage` for `inferref alignment`, `inspect` and
+`extract`:
+
+```python
+from inferref.frontend.mlx import compile_mlx_step_trace, trace_mlx_lm_step
+
+package = compile_mlx_step_trace(
+    model,
+    inputs,
+    output_dir="trace-mlx/",
+    step_id="step",
+    output_name="output",
+)
+```
+
+`compile_mlx_step_trace(model, inputs, *, output_dir, step_id=..., output_name=..., granularity="region", include_leaf_quantization=True, layer_pattern=..., model_name=..., seed=None, mx=None)`
+records one synthetic `mlx.<kind>.module` operator per leaf module, nested
+`WholeModel`/`TransformerBlock`/`Attention`/`MLP`/`Norm`/`Embedding`/`LMHead`/`QuantizedLinear`
+regions, restores class-level `__call__` interception in `finally`, calls
+`mx.eval` at captured boundaries, and preserves `bfloat16` as its raw uint16
+carrier. `QuantizedLinear` and `QuantizedEmbedding` leaves automatically attach
+an MLX affine descriptor and fail closed on invalid bits, group size, mode or
+missing attributes. A quantized trace uses `format_version` `1.0`; a plain trace
+uses `0.1`. `trace_mlx_lm_step(model, prompt_tokens, *, cache=None, output_dir, ...)`
+is a guarded `mlx-lm` prefill/decode helper; as noted above, `mlx-lm` currently
+cannot import on Windows because upstream imports the POSIX-only `resource`
+module, and the helper raises clear guidance. Known limitations: the frontend is
+module/region-level only (no op-level `mlx.core` tracing); plain non-quantized
+leaf weights are not interned as parameter values (only `QuantizedLinear`/
+`QuantizedEmbedding` weights/scales/biases and quantized leaf parameters); and
+`granularity="module"` is currently an alias of region selection.
 
 ### Trace and compare
 
@@ -312,8 +392,23 @@ omitted, both policies default to the server's current working directory.
 These path checks prevent accidental and static lexical/resolve-based escapes;
 they are not a strong sandbox boundary against a same-user process racing
 directory symlinks or Windows reparse points. The blind evaluation proxy
-(`evaluation_mcp.py`) intentionally exposes only `inferref_capabilities`,
-`inferref_context`, and `inferref_run_engine`.
+(`evaluation_mcp.py`) now registers 12 tools: the 3 core tools
+(`inferref_capabilities`, `inferref_context`, `inferref_run_engine`) plus the 9
+alignment and verification tools (`inferref_alignment_init`,
+`inferref_alignment_plan`, `inferref_alignment_run`,
+`inferref_alignment_status`, `inferref_alignment_summary`,
+`inferref_alignment_narrow`, `inferref_alignment_note`,
+`inferref_alignment_report`, `inferref_verify_patch`). Alignment access is
+behind opaque `eval://alignment/{trace,adapter,scenario,session}` URIs; an
+optional benchmark `alignment` block names `trace`, `adapter`, optional
+`scenario` and optional `session_name`. `candidate.required_tools` must contain
+the core three and may include any of the 12. Single-testcase benchmarks return
+clean structured errors (`alignment_unavailable` / `required_tool_sequence`)
+for alignment tools; each `alignment_run` executes one boundary and consumes
+one engine run (`limit != 1` returns `invalid_request`), and `verify_patch`
+consumes one engine run. Full and `status_only` responses are scrubbed of host
+paths and reference payloads, and the audit state machine validates the 12
+tools.
 
 Adapter JSON is executable configuration: InferRef uses an argv array and
 `shell=False`, but the configured process must still be trusted. The complete
@@ -344,7 +439,7 @@ duplicating their content. Release builds also attach
 working outside a source checkout:
 
 ```powershell
-tar -xzf inferref-skill-0.13.2.tar.gz -C "$HOME\.codex\skills"
+tar -xzf inferref-skill-0.14.0.tar.gz -C "$HOME\.codex\skills"
 ```
 
 ### Blind Agent repair evaluation
@@ -640,6 +735,7 @@ cpp/build/inferref_compare ref.irtensor actual.irtensor
 | `inferref/adapter/` | stdlib | Adapter scaffold generator |
 | `inferref/cli/` | stdlib | argparse CLI; imports torch only for `trace` |
 | `inferref/frontend/pytorch/` | torch | Dispatcher-level runtime tracer |
+| `inferref/frontend/mlx/` | optional `mlx` | Module/region-level MLX tracer |
 | `cpp/include/inferref/` | — | Header-only C++ reader + comparator |
 
 ## Notes on the tracing implementation
@@ -683,6 +779,7 @@ The suite is hermetic — no downloads, no network — and split along the depen
 | --- | --- | --- |
 | `tests/core` | No | Trace IR, `.irtensor` codec, comparator, validation, semantic detection |
 | `tests/frontend` | Yes | Tracing semantics, testcases, regions, CLI, end-to-end |
+| `tests/mlx` | Optional `mlx` | MLX frontend integration (`@pytest.mark.mlx`, skips cleanly) |
 
 `tests/core` is verified to run with `import torch` hard-blocked, which is how Trace IR §57
 criterion 10 is enforced rather than assumed. All ten acceptance criteria are covered.
