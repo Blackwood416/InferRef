@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -14,10 +15,10 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import numpy as np
@@ -44,7 +45,7 @@ from inferref.compare.compare import (
     compare_tensors,
 )
 from inferref.compare.tolerance import TolerancePolicy
-from inferref.ir.paths import resolve_contained_path
+from inferref.ir.paths import resolve_allowed_path, resolve_contained_path
 from inferref.tensor import codec
 from inferref.tensor.codec import TensorView
 from inferref.tensor.dtype_numpy import inferref_dtype_for_numpy
@@ -61,10 +62,34 @@ ATTESTATION_READ_VERSIONS = ("0.5", "0.6")
 VISIBLE_URI = "eval://visible"
 CANDIDATE_URI = "eval://candidate"
 RUNS_URI = "eval://runs"
+ALIGNMENT_TRACE_URI = "eval://alignment/trace"
+ALIGNMENT_ADAPTER_URI = "eval://alignment/adapter"
+ALIGNMENT_SCENARIO_URI = "eval://alignment/scenario"
+ALIGNMENT_SESSION_URI = "eval://alignment/session"
+# Internal opaque replacements for host directories that are not named by the
+# public capability contract but can still appear in service responses.
+EVALUATION_WORKSPACE_URI = "eval://workspace"
+EVALUATION_ROOT_URI = "eval://root"
+EVALUATION_BENCHMARK_URI = "eval://benchmark"
 REQUIRED_TOOLS = (
     "inferref_capabilities",
     "inferref_context",
     "inferref_run_engine",
+)
+ALIGNMENT_TOOLS = (
+    "inferref_alignment_init",
+    "inferref_alignment_plan",
+    "inferref_alignment_run",
+    "inferref_alignment_status",
+    "inferref_alignment_summary",
+    "inferref_alignment_narrow",
+    "inferref_alignment_note",
+    "inferref_alignment_report",
+    "inferref_verify_patch",
+)
+EVALUATION_TOOLS = REQUIRED_TOOLS + ALIGNMENT_TOOLS
+BLOCKED_AUDIT_CODES = frozenset(
+    {"required_tool_sequence", "path_not_allowed", "budget_exhausted"}
 )
 BENCHMARK_KINDS = frozenset(
     {
@@ -231,6 +256,24 @@ class EvaluationSuccessPolicy:
 
 
 @dataclass(frozen=True)
+class AlignmentSpec:
+    """Optional benchmark-declared alignment inputs within the workspace template."""
+
+    trace: str
+    adapter: str
+    scenario: str | None = None
+    session_name: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "trace": self.trace,
+            "adapter": self.adapter,
+            "scenario": self.scenario,
+            "session_name": self.session_name,
+        }
+
+
+@dataclass(frozen=True)
 class EvaluationBenchmark:
     source: Path
     source_sha256: str
@@ -248,6 +291,7 @@ class EvaluationBenchmark:
     holdout_cases: tuple[EvaluationCase, ...]
     drivers: dict[str, AgentDriverSpec]
     success: EvaluationSuccessPolicy
+    alignment: AlignmentSpec | None = None
 
     @classmethod
     def load(cls, path: str | Path) -> EvaluationBenchmark:
@@ -288,9 +332,17 @@ class EvaluationBenchmark:
         required = _string_array(
             candidate.get("required_tools"), "candidate.required_tools"
         )
-        if set(required) != set(REQUIRED_TOOLS):
+        unknown_tools = sorted(set(required) - set(EVALUATION_TOOLS))
+        if unknown_tools:
             raise AgentProtocolError(
-                "candidate.required_tools must contain exactly the three InferRef evaluation tools"
+                "candidate.required_tools contains unknown evaluation tool(s): "
+                + ", ".join(unknown_tools)
+            )
+        missing_core = [tool for tool in REQUIRED_TOOLS if tool not in required]
+        if missing_core:
+            raise AgentProtocolError(
+                "candidate.required_tools must contain the core InferRef evaluation "
+                "tools: " + ", ".join(missing_core)
             )
         max_runs = _bounded_integer(candidate, "max_engine_runs", minimum=1, maximum=32)
         max_wall = _bounded_integer(
@@ -328,6 +380,11 @@ class EvaluationBenchmark:
         success = EvaluationSuccessPolicy.from_dict(
             data.get("success"), configured_agents=len(drivers)
         )
+        alignment = _parse_alignment_spec(
+            data.get("alignment"),
+            templates=templates,
+            directory=source.parent,
+        )
         return cls(
             source=source,
             source_sha256=hashlib.sha256(source_bytes).hexdigest(),
@@ -345,11 +402,22 @@ class EvaluationBenchmark:
             holdout_cases=holdouts,
             drivers=drivers,
             success=success,
+            alignment=alignment,
         )
 
     @property
     def directory(self) -> Path:
         return self.source.parent
+
+
+@dataclass(frozen=True)
+class _AlignmentPaths:
+    """Host-side paths resolved from opaque evaluation alignment URIs."""
+
+    trace: Path
+    adapter: Path
+    scenario: Path | None
+    session: Path
 
 
 @dataclass
@@ -362,6 +430,8 @@ class EvaluationSession:
     engine_runs: int = 0
     call_counts: dict[str, int] = field(default_factory=dict)
     successful_tools: set[str] = field(default_factory=set)
+    alignment_initialized: bool = False
+    alignment_ran: bool = False
     _audit_records: int = field(default=0, init=False, repr=False)
     _audit_digest: Any = field(default_factory=hashlib.sha256, init=False, repr=False)
     _audit_lines: list[bytes] = field(default_factory=list, init=False, repr=False)
@@ -449,12 +519,31 @@ class EvaluationSession:
 
         base = capabilities()
         data = dict(base.data)
-        data["mcp_tools"] = list(REQUIRED_TOOLS)
-        data["operations"] = [
+        data["mcp_tools"] = list(EVALUATION_TOOLS)
+        operations = [
             item
             for item in data.get("operations", [])
             if item.get("name") in {"context", "run_engine"}
         ]
+        alignment_available = self.benchmark.alignment is not None
+        if alignment_available:
+            alignment_operations = {
+                "alignment_init",
+                "alignment_plan",
+                "alignment_run",
+                "alignment_status",
+                "alignment_summary",
+                "alignment_narrow",
+                "alignment_note",
+                "alignment_report",
+                "verify_patch",
+            }
+            operations.extend(
+                item
+                for item in base.data.get("operations", [])
+                if item.get("name") in alignment_operations
+            )
+        data["operations"] = operations
         data["evaluation"] = {
             "format": EVALUATION_FORMAT,
             "version": EVALUATION_VERSION,
@@ -466,6 +555,8 @@ class EvaluationSession:
             "max_engine_runs": self.benchmark.max_engine_runs,
             "diagnostic_mode": self.diagnostic_mode,
             "oracle_isolation": "reference_payloads_not_materialized",
+            "alignment_available": alignment_available,
+            "alignment_uris": self._alignment_uris(),
         }
         return AgentResponse(
             operation=base.operation,
@@ -584,6 +675,671 @@ class EvaluationSession:
             code=status,
             data=result,
         )
+
+    def _alignment_uris(self) -> dict[str, str | None] | None:
+        alignment = self.benchmark.alignment
+        if alignment is None:
+            return None
+        return {
+            "trace": ALIGNMENT_TRACE_URI,
+            "adapter": ALIGNMENT_ADAPTER_URI,
+            **({"scenario": ALIGNMENT_SCENARIO_URI} if alignment.scenario else {}),
+            "session": ALIGNMENT_SESSION_URI,
+        }
+
+    def _alignment_paths(self) -> _AlignmentPaths:
+        alignment = self.benchmark.alignment
+        if alignment is None:
+            raise ValueError(
+                "benchmark does not provide a visible hierarchical trace"
+            )
+        trace = resolve_contained_path(
+            self.workspace, alignment.trace, kind="alignment trace"
+        )
+        adapter = resolve_contained_path(
+            self.workspace, alignment.adapter, kind="alignment adapter"
+        )
+        scenario = (
+            resolve_contained_path(
+                self.workspace, alignment.scenario, kind="alignment scenario"
+            )
+            if alignment.scenario
+            else None
+        )
+        session = (self.root / "alignment-session").resolve()
+        return _AlignmentPaths(
+            trace=trace,
+            adapter=adapter,
+            scenario=scenario,
+            session=session,
+        )
+
+    def _alignment_sequence_error(
+        self,
+        operation: str,
+        *,
+        require_init: bool = True,
+        require_ran: bool = False,
+    ) -> AgentResponse | None:
+        if "inferref_capabilities" not in self.successful_tools:
+            return AgentResponse.error(
+                operation,
+                f"inferref_capabilities must succeed before {operation}",
+                code="required_tool_sequence",
+            )
+        if require_init and not self.alignment_initialized:
+            return AgentResponse.error(
+                operation,
+                f"inferref_alignment_init must succeed before {operation}",
+                code="required_tool_sequence",
+            )
+        if require_ran and not self.alignment_ran:
+            return AgentResponse.error(
+                operation,
+                "inferref_alignment_run must execute before inferref_verify_patch",
+                code="required_tool_sequence",
+            )
+        return None
+
+    @staticmethod
+    def _alignment_uri_error(
+        operation: str,
+        value: Any,
+        expected: str,
+        label: str,
+        *,
+        allow_none: bool = False,
+    ) -> AgentResponse | None:
+        if value is None and allow_none:
+            return None
+        if value != expected:
+            return AgentResponse.error(
+                operation,
+                f"{label} must be {expected!r}",
+                code="path_not_allowed",
+            )
+        return None
+
+    def _alignment_access_policy(
+        self, paths: _AlignmentPaths
+    ) -> Callable[[Any, str], Path]:
+        """Restrict service reads to alignment inputs and writes to session state."""
+
+        def policy(path: Any, kind: str = "path") -> Path:
+            resolved = Path(path).resolve()
+            if kind == "alignment session":
+                return resolve_allowed_path(resolved, (paths.session,), kind=kind)
+            if kind in {"report output", "sidecar output"}:
+                return resolve_allowed_path(
+                    resolved, (paths.session / "reports",), kind=kind
+                )
+            if kind == "trace input":
+                return resolve_allowed_path(resolved, (paths.trace,), kind=kind)
+            if kind == "adapter":
+                return resolve_allowed_path(resolved, (paths.adapter,), kind=kind)
+            if kind == "scenario input":
+                if paths.scenario is None:
+                    raise ValueError(
+                        "scenario input is outside configured allowed roots"
+                    )
+                return resolve_allowed_path(
+                    resolved, (paths.scenario,), kind=kind
+                )
+            raise ValueError(f"{kind} is outside configured allowed roots")
+
+        return policy
+
+    def _alignment_build_policy(
+        self, paths: _AlignmentPaths
+    ) -> Callable[[Any, str], Path]:
+        """Restrict verify_patch build writes to session state and adapter outputs."""
+
+        roots = (paths.session, paths.adapter.parent)
+
+        def policy(path: Any, kind: str = "path") -> Path:
+            return resolve_allowed_path(Path(path).resolve(), roots, kind=kind)
+
+        return policy
+
+    def alignment_init(
+        self,
+        trace: str,
+        adapter: str,
+        session_dir: str | None = None,
+        name: str | None = None,
+        force: bool = False,
+        scenario: str | None = None,
+    ) -> AgentResponse:
+        operation = "alignment_init"
+        sequence_error = self._alignment_sequence_error(
+            operation, require_init=False
+        )
+        if sequence_error is not None:
+            return sanitize_alignment_response(sequence_error, self)
+        alignment = self.benchmark.alignment
+        if alignment is None:
+            return sanitize_alignment_response(
+                AgentResponse.error(
+                    operation,
+                    "benchmark does not provide a visible hierarchical trace",
+                    code="alignment_unavailable",
+                ),
+                self,
+            )
+        for value, expected, label, allow_none in (
+            (trace, ALIGNMENT_TRACE_URI, "trace", False),
+            (adapter, ALIGNMENT_ADAPTER_URI, "adapter", False),
+            (session_dir, ALIGNMENT_SESSION_URI, "session_dir", True),
+        ):
+            uri_error = self._alignment_uri_error(
+                operation, value, expected, label, allow_none=allow_none
+            )
+            if uri_error is not None:
+                return sanitize_alignment_response(uri_error, self)
+        if scenario is not None and (
+            scenario != ALIGNMENT_SCENARIO_URI or alignment.scenario is None
+        ):
+            return sanitize_alignment_response(
+                AgentResponse.error(
+                    operation,
+                    f"scenario must be {ALIGNMENT_SCENARIO_URI!r} and be available",
+                    code="path_not_allowed",
+                ),
+                self,
+            )
+        try:
+            paths = self._alignment_paths()
+        except Exception as exc:
+            return sanitize_alignment_response(
+                AgentResponse.error(operation, str(exc), code="path_not_allowed"),
+                self,
+            )
+        scenario_path = paths.scenario if scenario is not None else None
+        existed = (paths.session / "alignment.json").is_file()
+        if existed and not force:
+            from inferref.alignment import AlignmentStore
+
+            try:
+                store = AlignmentStore.load(paths.session)
+            except Exception:
+                store = None
+            if store is None:
+                return sanitize_alignment_response(
+                    AgentResponse.error(
+                        operation,
+                        "existing alignment session is not usable",
+                        code="path_not_allowed",
+                    ),
+                    self,
+                )
+            snapshot = store.snapshot
+            stored_trace = (
+                snapshot.source.get("trace", {}).get("path")
+                if isinstance(snapshot.source, Mapping)
+                else None
+            )
+            stored_adapter = (
+                snapshot.target.get("adapter", {}).get("path")
+                if isinstance(snapshot.target, Mapping)
+                else None
+            )
+            stored_scenario = (
+                snapshot.scenario.get("path")
+                if isinstance(snapshot.scenario, Mapping)
+                else None
+            )
+            matches = (
+                isinstance(stored_trace, str)
+                and Path(stored_trace).resolve() == paths.trace
+                and isinstance(stored_adapter, str)
+                and Path(stored_adapter).resolve() == paths.adapter
+                and (
+                    (stored_scenario is None and scenario_path is None)
+                    or (
+                        isinstance(stored_scenario, str)
+                        and scenario_path is not None
+                        and Path(stored_scenario).resolve() == scenario_path
+                    )
+                )
+            )
+            if not matches:
+                return sanitize_alignment_response(
+                    AgentResponse.error(
+                        operation,
+                        "alignment session already exists for different inputs; "
+                        "pass force=true to reinitialize",
+                        code="path_not_allowed",
+                    ),
+                    self,
+                )
+            self.alignment_initialized = True
+            response = AgentResponse(
+                operation=operation,
+                status="pass",
+                data=snapshot.to_dict(),
+                next_actions=(
+                    {
+                        "operation": "alignment_plan",
+                        "reason": "Inspect boundary candidates and recommendation.",
+                    },
+                ),
+            )
+            return sanitize_alignment_response(response, self)
+        from inferref.agent.service import alignment_init as service_alignment_init
+
+        if force:
+            self.alignment_initialized = False
+            self.alignment_ran = False
+        effective_name = name if name is not None else alignment.session_name
+        response = service_alignment_init(
+            paths.trace,
+            paths.adapter,
+            session_dir=paths.session,
+            name=effective_name,
+            force=force,
+            access_policy=self._alignment_access_policy(paths),
+            scenario=scenario_path,
+        )
+        response = _normalize_alignment_error(
+            response,
+            operation,
+            allowed_codes=frozenset(
+                {"alignment_unavailable", "path_not_allowed"}
+            ),
+            fallback="path_not_allowed",
+        )
+        if response.status in {"ok", "pass"}:
+            self.alignment_initialized = True
+            self.alignment_ran = False
+        return sanitize_alignment_response(response, self)
+
+    def alignment_plan(
+        self,
+        session: str | None = None,
+        trace: str | None = None,
+        adapter: str | None = None,
+    ) -> AgentResponse:
+        operation = "alignment_plan"
+        sequence_error = self._alignment_sequence_error(operation)
+        if sequence_error is not None:
+            return sanitize_alignment_response(sequence_error, self)
+        for value, expected, label, allow_none in (
+            (session, ALIGNMENT_SESSION_URI, "session", True),
+            (trace, ALIGNMENT_TRACE_URI, "trace", True),
+            (adapter, ALIGNMENT_ADAPTER_URI, "adapter", True),
+        ):
+            uri_error = self._alignment_uri_error(
+                operation, value, expected, label, allow_none=allow_none
+            )
+            if uri_error is not None:
+                return sanitize_alignment_response(uri_error, self)
+        try:
+            paths = self._alignment_paths()
+        except Exception as exc:
+            return sanitize_alignment_response(
+                AgentResponse.error(operation, str(exc), code="path_not_allowed"),
+                self,
+            )
+        from inferref.agent.service import alignment_plan as service_alignment_plan
+
+        response = service_alignment_plan(
+            session_dir=paths.session,
+            trace_path=paths.trace if trace is not None else None,
+            adapter_path=paths.adapter if adapter is not None else None,
+            access_policy=self._alignment_access_policy(paths),
+        )
+        response = _normalize_alignment_error(
+            response,
+            operation,
+            allowed_codes=frozenset(
+                {"required_tool_sequence", "path_not_allowed", "alignment_unavailable"}
+            ),
+            fallback="alignment_unavailable",
+        )
+        return sanitize_alignment_response(response, self)
+
+    def alignment_run(
+        self,
+        session: str,
+        adapter: str,
+        limit: int = 1,
+        boundaries: list[str] | None = None,
+        continue_on_fail: bool = False,
+        engine_revision: str | None = None,
+        external_testcase: str | None = None,
+        fixture_kind: str | None = None,
+        fixture_tags: list[str] | None = None,
+        comparator: str | None = None,
+        atol: float | None = None,
+        rtol: float | None = None,
+        ignore_stride: bool = False,
+        strict_layout: bool = False,
+    ) -> AgentResponse:
+        operation = "alignment_run"
+        sequence_error = self._alignment_sequence_error(operation)
+        if sequence_error is not None:
+            return sanitize_alignment_response(sequence_error, self)
+        for value, expected, label, allow_none in (
+            (session, ALIGNMENT_SESSION_URI, "session", False),
+            (adapter, ALIGNMENT_ADAPTER_URI, "adapter", False),
+        ):
+            uri_error = self._alignment_uri_error(
+                operation, value, expected, label, allow_none=allow_none
+            )
+            if uri_error is not None:
+                return sanitize_alignment_response(uri_error, self)
+        if external_testcase is not None:
+            return sanitize_alignment_response(
+                AgentResponse.error(
+                    operation,
+                    "external_testcase is not available in blind evaluation",
+                    code="path_not_allowed",
+                ),
+                self,
+            )
+        if isinstance(limit, bool) or limit != 1:
+            return sanitize_alignment_response(
+                AgentResponse.error(
+                    operation,
+                    "evaluation alignment_run executes exactly one boundary per call",
+                    code="invalid_request",
+                ),
+                self,
+            )
+        if self.engine_runs >= self.benchmark.max_engine_runs:
+            return sanitize_alignment_response(
+                AgentResponse.error(
+                    operation,
+                    f"engine run budget exhausted at {self.benchmark.max_engine_runs}",
+                    code="budget_exhausted",
+                    data={
+                        "engine_runs": self.engine_runs,
+                        "max_engine_runs": self.benchmark.max_engine_runs,
+                    },
+                ),
+                self,
+            )
+        try:
+            paths = self._alignment_paths()
+        except Exception as exc:
+            return sanitize_alignment_response(
+                AgentResponse.error(operation, str(exc), code="path_not_allowed"),
+                self,
+            )
+        from inferref.agent.service import alignment_run as service_alignment_run
+
+        self.engine_runs += 1
+        self.alignment_ran = True
+        response = service_alignment_run(
+            paths.session,
+            paths.adapter,
+            limit=1,
+            boundary_ids=tuple(boundaries or ()),
+            continue_on_fail=continue_on_fail,
+            engine_revision=engine_revision,
+            external_testcase=None,
+            fixture_kind=fixture_kind,
+            fixture_tags=tuple(fixture_tags or ()),
+            comparator=comparator,
+            atol=atol,
+            rtol=rtol,
+            ignore_stride=ignore_stride,
+            strict_layout=strict_layout,
+            access_policy=self._alignment_access_policy(paths),
+        )
+        response = _normalize_executed_alignment_response(response, operation)
+        return sanitize_alignment_response(response, self)
+
+    def alignment_status(self, session: str) -> AgentResponse:
+        operation = "alignment_status"
+        sequence_error = self._alignment_sequence_error(operation)
+        if sequence_error is not None:
+            return sanitize_alignment_response(sequence_error, self)
+        uri_error = self._alignment_uri_error(
+            operation, session, ALIGNMENT_SESSION_URI, "session"
+        )
+        if uri_error is not None:
+            return sanitize_alignment_response(uri_error, self)
+        try:
+            paths = self._alignment_paths()
+        except Exception as exc:
+            return sanitize_alignment_response(
+                AgentResponse.error(operation, str(exc), code="path_not_allowed"),
+                self,
+            )
+        from inferref.agent.service import alignment_status as service_alignment_status
+
+        response = service_alignment_status(
+            paths.session, access_policy=self._alignment_access_policy(paths)
+        )
+        response = _normalize_alignment_error(
+            response,
+            operation,
+            allowed_codes=frozenset(
+                {"required_tool_sequence", "path_not_allowed", "alignment_unavailable"}
+            ),
+            fallback="alignment_unavailable",
+        )
+        return sanitize_alignment_response(response, self)
+
+    def alignment_summary(self, session: str) -> AgentResponse:
+        operation = "alignment_summary"
+        sequence_error = self._alignment_sequence_error(operation)
+        if sequence_error is not None:
+            return sanitize_alignment_response(sequence_error, self)
+        uri_error = self._alignment_uri_error(
+            operation, session, ALIGNMENT_SESSION_URI, "session"
+        )
+        if uri_error is not None:
+            return sanitize_alignment_response(uri_error, self)
+        try:
+            paths = self._alignment_paths()
+        except Exception as exc:
+            return sanitize_alignment_response(
+                AgentResponse.error(operation, str(exc), code="path_not_allowed"),
+                self,
+            )
+        from inferref.agent.service import (
+            alignment_summary as service_alignment_summary,
+        )
+
+        response = service_alignment_summary(
+            paths.session, access_policy=self._alignment_access_policy(paths)
+        )
+        response = _normalize_alignment_error(
+            response,
+            operation,
+            allowed_codes=frozenset(
+                {"required_tool_sequence", "path_not_allowed", "alignment_unavailable"}
+            ),
+            fallback="alignment_unavailable",
+        )
+        return sanitize_alignment_response(response, self)
+
+    def alignment_narrow(
+        self, session: str, boundary: str | None = None
+    ) -> AgentResponse:
+        operation = "alignment_narrow"
+        sequence_error = self._alignment_sequence_error(operation)
+        if sequence_error is not None:
+            return sanitize_alignment_response(sequence_error, self)
+        uri_error = self._alignment_uri_error(
+            operation, session, ALIGNMENT_SESSION_URI, "session"
+        )
+        if uri_error is not None:
+            return sanitize_alignment_response(uri_error, self)
+        try:
+            paths = self._alignment_paths()
+        except Exception as exc:
+            return sanitize_alignment_response(
+                AgentResponse.error(operation, str(exc), code="path_not_allowed"),
+                self,
+            )
+        from inferref.agent.service import alignment_narrow as service_alignment_narrow
+
+        response = service_alignment_narrow(
+            paths.session,
+            boundary_id=boundary,
+            access_policy=self._alignment_access_policy(paths),
+        )
+        response = _normalize_alignment_error(
+            response,
+            operation,
+            allowed_codes=frozenset(
+                {"required_tool_sequence", "path_not_allowed", "alignment_unavailable"}
+            ),
+            fallback="alignment_unavailable",
+        )
+        return sanitize_alignment_response(response, self)
+
+    def alignment_note(
+        self,
+        session: str,
+        boundary: str,
+        category: str,
+        text: str,
+        duration_minutes: float | None = None,
+        milestone: str | None = None,
+        target: str | None = None,
+        author: str = "agent",
+    ) -> AgentResponse:
+        operation = "alignment_note"
+        sequence_error = self._alignment_sequence_error(operation)
+        if sequence_error is not None:
+            return sanitize_alignment_response(sequence_error, self)
+        uri_error = self._alignment_uri_error(
+            operation, session, ALIGNMENT_SESSION_URI, "session"
+        )
+        if uri_error is not None:
+            return sanitize_alignment_response(uri_error, self)
+        try:
+            paths = self._alignment_paths()
+        except Exception as exc:
+            return sanitize_alignment_response(
+                AgentResponse.error(operation, str(exc), code="path_not_allowed"),
+                self,
+            )
+        from inferref.agent.service import alignment_note as service_alignment_note
+
+        response = service_alignment_note(
+            paths.session,
+            boundary_id=boundary,
+            category=category,
+            text=text,
+            duration_minutes=duration_minutes,
+            milestone=milestone,
+            target=target,
+            author=author,
+            access_policy=self._alignment_access_policy(paths),
+        )
+        response = _normalize_alignment_error(
+            response,
+            operation,
+            allowed_codes=frozenset(
+                {"required_tool_sequence", "path_not_allowed", "alignment_unavailable"}
+            ),
+            fallback="alignment_unavailable",
+        )
+        return sanitize_alignment_response(response, self)
+
+    def alignment_report(
+        self,
+        session: str,
+        output: str | None = None,
+        json_sidecar: str | None = None,
+    ) -> AgentResponse:
+        operation = "alignment_report"
+        sequence_error = self._alignment_sequence_error(operation)
+        if sequence_error is not None:
+            return sanitize_alignment_response(sequence_error, self)
+        uri_error = self._alignment_uri_error(
+            operation, session, ALIGNMENT_SESSION_URI, "session"
+        )
+        if uri_error is not None:
+            return sanitize_alignment_response(uri_error, self)
+        if output is not None or json_sidecar is not None:
+            return sanitize_alignment_response(
+                AgentResponse.error(
+                    operation,
+                    "alignment_report outputs are restricted to the host session reports directory",
+                    code="path_not_allowed",
+                ),
+                self,
+            )
+        try:
+            paths = self._alignment_paths()
+        except Exception as exc:
+            return sanitize_alignment_response(
+                AgentResponse.error(operation, str(exc), code="path_not_allowed"),
+                self,
+            )
+        from inferref.agent.service import alignment_report as service_alignment_report
+
+        response = service_alignment_report(
+            paths.session,
+            output=None,
+            json_sidecar=None,
+            access_policy=self._alignment_access_policy(paths),
+        )
+        response = _normalize_alignment_error(
+            response,
+            operation,
+            allowed_codes=frozenset(
+                {"required_tool_sequence", "path_not_allowed", "alignment_unavailable"}
+            ),
+            fallback="alignment_unavailable",
+        )
+        return sanitize_alignment_response(response, self)
+
+    def verify_patch(
+        self,
+        session: str,
+        rebuild: bool = False,
+        include_neighbors: bool = True,
+    ) -> AgentResponse:
+        operation = "verify_patch"
+        sequence_error = self._alignment_sequence_error(
+            operation, require_ran=True
+        )
+        if sequence_error is not None:
+            return sanitize_alignment_response(sequence_error, self)
+        uri_error = self._alignment_uri_error(
+            operation, session, ALIGNMENT_SESSION_URI, "session"
+        )
+        if uri_error is not None:
+            return sanitize_alignment_response(uri_error, self)
+        if self.engine_runs >= self.benchmark.max_engine_runs:
+            return sanitize_alignment_response(
+                AgentResponse.error(
+                    operation,
+                    f"engine run budget exhausted at {self.benchmark.max_engine_runs}",
+                    code="budget_exhausted",
+                    data={
+                        "engine_runs": self.engine_runs,
+                        "max_engine_runs": self.benchmark.max_engine_runs,
+                    },
+                ),
+                self,
+            )
+        try:
+            paths = self._alignment_paths()
+        except Exception as exc:
+            return sanitize_alignment_response(
+                AgentResponse.error(operation, str(exc), code="path_not_allowed"),
+                self,
+            )
+        from inferref.agent.service import verify_patch as service_verify_patch
+
+        self.engine_runs += 1
+        response = service_verify_patch(
+            paths.session,
+            rebuild=rebuild,
+            include_neighbors=include_neighbors,
+            access_policy=self._alignment_access_policy(paths),
+            build_policy=self._alignment_build_policy(paths),
+        )
+        response = _normalize_executed_alignment_response(response, operation)
+        return sanitize_alignment_response(response, self)
 
 
 def rope_arrays(
@@ -1024,7 +1780,10 @@ def prepare_workspace(benchmark: EvaluationBenchmark, destination: Path) -> Path
         )
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
+        if source.is_dir():
+            shutil.copytree(source, target, dirs_exist_ok=True)
+        else:
+            shutil.copy2(source, target)
     return destination
 
 
@@ -1133,6 +1892,8 @@ def load_audit(path: Path) -> AuditLog:
     previous_runs = 0
     capabilities_succeeded = False
     context_succeeded = False
+    alignment_initialized = False
+    alignment_ran = False
     for index, record in enumerate(records, start=1):
         error = _validate_audit_record(
             record,
@@ -1140,14 +1901,26 @@ def load_audit(path: Path) -> AuditLog:
             previous_runs=previous_runs,
             capabilities_succeeded=capabilities_succeeded,
             context_succeeded=context_succeeded,
+            alignment_initialized=alignment_initialized,
+            alignment_ran=alignment_ran,
         )
         if error is not None:
             return AuditLog(records=records, error=error, footer=footer)
+        run_delta = record["engine_runs"] - previous_runs
         previous_runs = record["engine_runs"]
+        codes = record.get("diagnostic_codes") or []
         if record["tool"] == "inferref_capabilities" and record["status"] == "ok":
             capabilities_succeeded = True
         elif record["tool"] == "inferref_context" and record["status"] == "ok":
             context_succeeded = True
+        elif (
+            record["tool"] == "inferref_alignment_init"
+            and record["status"] in {"ok", "pass"}
+            and not codes
+        ):
+            alignment_initialized = True
+        elif record["tool"] == "inferref_alignment_run" and run_delta == 1:
+            alignment_ran = True
     return AuditLog(records=records, valid=True, footer=footer)
 
 
@@ -1165,6 +1938,8 @@ def _validate_audit_record(
     previous_runs: int,
     capabilities_succeeded: bool,
     context_succeeded: bool,
+    alignment_initialized: bool = False,
+    alignment_ran: bool = False,
 ) -> str | None:
     if record.get("type") != "tool_call":
         return f"audit record {index} has an invalid type"
@@ -1193,13 +1968,22 @@ def _validate_audit_record(
         "inferref_capabilities": "capabilities",
         "inferref_context": "context",
         "inferref_run_engine": "run_engine",
+        "inferref_alignment_init": "alignment_init",
+        "inferref_alignment_plan": "alignment_plan",
+        "inferref_alignment_run": "alignment_run",
+        "inferref_alignment_status": "alignment_status",
+        "inferref_alignment_summary": "alignment_summary",
+        "inferref_alignment_narrow": "alignment_narrow",
+        "inferref_alignment_note": "alignment_note",
+        "inferref_alignment_report": "alignment_report",
+        "inferref_verify_patch": "verify_patch",
     }
     if tool not in operation_by_tool:
         return f"audit record {index}.tool is not an evaluation tool"
     if operation != operation_by_tool[tool]:
         return f"audit record {index} has an invalid tool/operation pairing"
 
-    blocked_codes = {"required_tool_sequence", "path_not_allowed", "budget_exhausted"}
+    blocked_codes = BLOCKED_AUDIT_CODES
     blocked = bool(blocked_codes.intersection(codes))
     if tool == "inferref_capabilities":
         if status != "ok" or codes or run_delta != 0:
@@ -1220,7 +2004,7 @@ def _validate_audit_record(
                 return f"audit record {index} has invalid rejected context semantics"
         else:
             return f"audit record {index} has invalid context status"
-    else:
+    elif tool == "inferref_run_engine":
         prerequisites_met = capabilities_succeeded and context_succeeded
         if run_delta == 1:
             if (
@@ -1239,6 +2023,92 @@ def _validate_audit_record(
                 return f"audit record {index} has invalid rejected run semantics"
         else:  # guarded by the monotonicity check, kept explicit for the FSM.
             return f"audit record {index} has an invalid engine run transition"
+    elif tool == "inferref_alignment_init":
+        if run_delta != 0:
+            return f"audit record {index} changes engine_runs outside alignment_run"
+        if status in {"ok", "pass"}:
+            if not capabilities_succeeded or codes:
+                return f"audit record {index} has invalid successful alignment_init semantics"
+        elif status == "error":
+            expected = (
+                {"required_tool_sequence"}
+                if not capabilities_succeeded
+                else {"alignment_unavailable", "path_not_allowed"}
+            )
+            if len(codes) != 1 or codes[0] not in expected:
+                return f"audit record {index} has invalid rejected alignment_init semantics"
+        else:
+            return f"audit record {index} has invalid alignment_init status"
+    elif tool in {
+        "inferref_alignment_plan",
+        "inferref_alignment_status",
+        "inferref_alignment_summary",
+        "inferref_alignment_narrow",
+        "inferref_alignment_note",
+        "inferref_alignment_report",
+    }:
+        if run_delta != 0:
+            return f"audit record {index} changes engine_runs outside alignment_run"
+        if status in {"ok", "pass"}:
+            if (
+                not capabilities_succeeded
+                or not alignment_initialized
+                or codes
+            ):
+                return f"audit record {index} has invalid successful alignment semantics"
+        elif status == "error":
+            allowed = {
+                "required_tool_sequence",
+                "path_not_allowed",
+                "alignment_unavailable",
+            }
+            if len(codes) != 1 or codes[0] not in allowed:
+                return f"audit record {index} has invalid rejected alignment semantics"
+        else:
+            return f"audit record {index} has invalid alignment status"
+    elif tool == "inferref_alignment_run":
+        if run_delta == 1:
+            if (
+                not capabilities_succeeded
+                or not alignment_initialized
+                or blocked
+                or status not in {"ok", "pass", "fail", "error"}
+            ):
+                return f"audit record {index} has invalid executed alignment_run semantics"
+        elif run_delta == 0:
+            allowed = {
+                "required_tool_sequence",
+                "path_not_allowed",
+                "budget_exhausted",
+                # The evaluation proxy rejects limit != 1 with invalid_request
+                # before any engine run; that clean rejection must stay valid
+                # audit evidence rather than poisoning the trial.
+                "invalid_request",
+            }
+            if status != "error" or len(codes) != 1 or codes[0] not in allowed:
+                return f"audit record {index} has invalid rejected alignment_run semantics"
+        else:
+            return f"audit record {index} has an invalid alignment run transition"
+    else:  # inferref_verify_patch
+        if run_delta == 1:
+            if (
+                not capabilities_succeeded
+                or not alignment_initialized
+                or not alignment_ran
+                or blocked
+                or status not in {"pass", "fail", "error"}
+            ):
+                return f"audit record {index} has invalid executed verify_patch semantics"
+        elif run_delta == 0:
+            allowed = {
+                "required_tool_sequence",
+                "path_not_allowed",
+                "budget_exhausted",
+            }
+            if status != "error" or len(codes) != 1 or codes[0] not in allowed:
+                return f"audit record {index} has invalid rejected verify_patch semantics"
+        else:
+            return f"audit record {index} has an invalid verify_patch transition"
     return None
 
 
@@ -1634,6 +2504,239 @@ def _validate_case(
     raise AgentProtocolError(f"unsupported benchmark kind {kind!r}")
 
 
+_ALIGNMENT_PAYLOAD_KEYS = frozenset(
+    {
+        "values",
+        "reference_values",
+        "reference_payload",
+        "raw_values",
+        "raw_reference",
+        "tensor_values",
+        "tensor_payload",
+        "payload_data",
+        "payload",
+        "inputs_data",
+    }
+)
+_WINDOWS_PATH_RE = re.compile(r"(?<![\w])[A-Za-z]:[\\/][^\s\"'`,;)\]]*")
+_UNC_PATH_RE = re.compile(r"\\\\[^\s\"'`,;)\]]+")
+_POSIX_PATH_RE = re.compile(
+    r"(?<![\w:/])/(?:[^\s\"'`,;)\]]+/)+[^\s\"'`,;)\]]+"
+)
+
+
+def _alignment_error_code(response: AgentResponse) -> str | None:
+    for item in response.diagnostics:
+        if isinstance(item, Mapping):
+            code = item.get("code")
+            if isinstance(code, str) and code:
+                return code
+    return None
+
+
+def _alignment_error_message(response: AgentResponse) -> str:
+    for item in response.diagnostics:
+        if isinstance(item, Mapping) and isinstance(item.get("message"), str):
+            return item["message"]
+    return "alignment operation failed"
+
+
+def _normalize_alignment_error(
+    response: AgentResponse,
+    operation: str,
+    *,
+    allowed_codes: frozenset[str],
+    fallback: str,
+) -> AgentResponse:
+    if response.status != "error":
+        return response
+    code = _alignment_error_code(response)
+    if code in allowed_codes:
+        return response
+    return AgentResponse.error(
+        operation, _alignment_error_message(response), code=fallback
+    )
+
+
+def _normalize_executed_alignment_response(
+    response: AgentResponse, operation: str
+) -> AgentResponse:
+    if response.status != "error":
+        return response
+    code = _alignment_error_code(response)
+    if code in BLOCKED_AUDIT_CODES:
+        return AgentResponse.error(
+            operation,
+            _alignment_error_message(response),
+            code="invalid_request",
+            data=response.data,
+        )
+    return response
+
+
+def _alignment_path_replacements(
+    session: EvaluationSession,
+) -> list[tuple[str, str]]:
+    replacements: dict[str, str] = {}
+
+    def add(path: Path | None, uri: str) -> None:
+        if path is None:
+            return
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        for variant in (str(resolved), resolved.as_posix()):
+            if variant and variant not in replacements:
+                replacements[variant] = uri
+
+    alignment = session.benchmark.alignment
+    if alignment is not None:
+        try:
+            trace = resolve_contained_path(
+                session.workspace, alignment.trace, kind="alignment trace"
+            )
+            adapter = resolve_contained_path(
+                session.workspace, alignment.adapter, kind="alignment adapter"
+            )
+            scenario = (
+                resolve_contained_path(
+                    session.workspace, alignment.scenario, kind="alignment scenario"
+                )
+                if alignment.scenario
+                else None
+            )
+        except Exception:
+            trace = adapter = scenario = None
+        add(trace, ALIGNMENT_TRACE_URI)
+        add(adapter, ALIGNMENT_ADAPTER_URI)
+        add(scenario, ALIGNMENT_SCENARIO_URI)
+        add(session.root / "alignment-session", ALIGNMENT_SESSION_URI)
+    add(session.workspace, EVALUATION_WORKSPACE_URI)
+    add(session.root, EVALUATION_ROOT_URI)
+    add(session.benchmark.directory, EVALUATION_BENCHMARK_URI)
+    return sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True)
+
+
+def _is_absolute_path_text(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped.startswith(("/", "\\")):
+        return True
+    return bool(re.match(r"^[A-Za-z]:[\\/]", stripped))
+
+
+def _redact_embedded_absolute_paths(text: str) -> str:
+    text = _WINDOWS_PATH_RE.sub("[path]", text)
+    text = _UNC_PATH_RE.sub("[path]", text)
+    return _POSIX_PATH_RE.sub("[path]", text)
+
+
+def _scrub_alignment_string(
+    text: str, replacements: list[tuple[str, str]]
+) -> str | None:
+    rewritten = text
+    for prefix, uri in replacements:
+        if prefix in rewritten:
+            rewritten = rewritten.replace(prefix, uri)
+        if os.name == "nt":
+            pattern = re.compile(re.escape(prefix), re.IGNORECASE)
+            if pattern.search(rewritten):
+                rewritten = pattern.sub(lambda _match, value=uri: value, rewritten)
+    if "eval://" in rewritten:
+        rewritten = rewritten.replace("\\", "/")
+    if _is_absolute_path_text(rewritten):
+        return None
+    return _redact_embedded_absolute_paths(rewritten)
+
+
+def _looks_like_numeric_matrix(value: Any) -> bool:
+    if not isinstance(value, (list, tuple)) or not value:
+        return False
+    return all(
+        isinstance(row, (list, tuple))
+        and bool(row)
+        and all(
+            isinstance(item, (int, float)) and not isinstance(item, bool)
+            for item in row
+        )
+        for row in value
+    )
+
+
+def _scrub_alignment_value(
+    value: Any, replacements: list[tuple[str, str]]
+) -> Any:
+    if isinstance(value, Mapping):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = _scrub_alignment_string(str(key), replacements)
+            if key_text is None:
+                continue
+            if key_text in _ALIGNMENT_PAYLOAD_KEYS:
+                continue
+            if key_text in {"cwd", "output_dir"} and isinstance(item, str):
+                rewritten = _scrub_alignment_string(item, replacements)
+                if rewritten is not None and rewritten.startswith("eval://"):
+                    result[key_text] = rewritten
+                continue
+            rewritten_item = _scrub_alignment_value(item, replacements)
+            if rewritten_item is None and isinstance(
+                item, (str, Path, bytes, bytearray, memoryview)
+            ):
+                continue
+            result[key_text] = rewritten_item
+        return result
+    if isinstance(value, (list, tuple)):
+        if _looks_like_numeric_matrix(value):
+            return {"redacted": "numeric_payload", "rows": len(value)}
+        items: list[Any] = []
+        for item in value:
+            rewritten = _scrub_alignment_value(item, replacements)
+            if rewritten is None and isinstance(
+                item, (str, Path, bytes, bytearray, memoryview)
+            ):
+                continue
+            items.append(rewritten)
+        return items
+    if isinstance(value, Path):
+        return _scrub_alignment_string(str(value), replacements)
+    if isinstance(value, str):
+        return _scrub_alignment_string(value, replacements)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return None
+    if isinstance(value, np.ndarray):
+        return {"redacted": "numeric_payload", "shape": list(value.shape)}
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _scrub_alignment_string(str(value), replacements)
+
+
+def sanitize_alignment_response(
+    response: AgentResponse, session: EvaluationSession
+) -> AgentResponse:
+    """Rewrite resolved host paths and drop reference payloads from a response."""
+
+    replacements = _alignment_path_replacements(session)
+    data = _scrub_alignment_value(response.data, replacements)
+    diagnostics_raw = _scrub_alignment_value(list(response.diagnostics), replacements)
+    actions_raw = _scrub_alignment_value(list(response.next_actions), replacements)
+    diagnostics = tuple(
+        item for item in diagnostics_raw if isinstance(item, Mapping)
+    )
+    next_actions = tuple(
+        item for item in actions_raw if isinstance(item, Mapping)
+    )
+    return AgentResponse(
+        operation=response.operation,
+        status=response.status,
+        data=data if isinstance(data, Mapping) else {},
+        diagnostics=diagnostics,
+        next_actions=next_actions,
+    )
+
+
 def sanitize_evaluation_response(
     response: AgentResponse, mode: str
 ) -> AgentResponse:
@@ -1691,6 +2794,8 @@ def _status_only_data(operation: str, data: Mapping[str, Any]) -> dict[str, Any]
                     "runs_root",
                     "max_engine_runs",
                     "diagnostic_mode",
+                    "alignment_available",
+                    "alignment_uris",
                 )
                 if key in evaluation
             }
@@ -1752,7 +2857,228 @@ def _status_only_data(operation: str, data: Mapping[str, Any]) -> dict[str, Any]
                 else None
             ),
         }
+    if operation == "alignment_init":
+        boundaries = data.get("boundaries")
+        return {
+            "session_id": data.get("session_id"),
+            "status": data.get("status"),
+            "session_version": data.get("session_version"),
+            "format_version": data.get("format_version"),
+            "boundary_count": len(boundaries) if isinstance(boundaries, Mapping) else 0,
+        }
+    if operation == "alignment_plan":
+        candidates = data.get("candidates")
+        candidate_boundaries = (
+            [
+                item["boundary"]
+                for item in candidates
+                if isinstance(item, Mapping) and isinstance(item.get("boundary"), str)
+            ]
+            if isinstance(candidates, list)
+            else []
+        )
+        result: dict[str, Any] = {
+            "recommended_boundary": data.get("recommended_boundary"),
+            "current_failure": data.get("current_failure"),
+            "causal_confidence": data.get("causal_confidence"),
+            "candidate_boundaries": candidate_boundaries,
+            "candidate_count": len(candidate_boundaries),
+        }
+        two_d = data.get("two_d")
+        if isinstance(two_d, Mapping):
+            result["two_d"] = _status_only_two_d(two_d)
+        return result
+    if operation == "alignment_run":
+        results = data.get("results")
+        reduced_results = (
+            [
+                {"boundary": item.get("boundary"), "status": item.get("status")}
+                for item in results
+                if isinstance(item, Mapping)
+            ]
+            if isinstance(results, list)
+            else []
+        )
+        snapshot = data.get("snapshot")
+        result = {
+            "results": reduced_results,
+            "result_count": len(reduced_results),
+            "session_id": snapshot.get("session_id") if isinstance(snapshot, Mapping) else None,
+            "session_status": snapshot.get("status") if isinstance(snapshot, Mapping) else None,
+        }
+        if "engine_runs" in data:
+            result["engine_runs"] = data.get("engine_runs")
+        if "max_engine_runs" in data:
+            result["max_engine_runs"] = data.get("max_engine_runs")
+        return result
+    if operation == "alignment_status":
+        return {
+            "session_id": data.get("session_id"),
+            "status": data.get("status"),
+            "counts": _status_only_counts(data.get("counts")),
+            "active_failure": data.get("active_failure"),
+            "smallest_confirmed_failure": data.get("smallest_confirmed_failure"),
+            "classification": _status_only_classification_domains(
+                data.get("classification")
+            ),
+        }
+    if operation == "alignment_summary":
+        current_failure = data.get("current_failure")
+        reduced_failure = None
+        if isinstance(current_failure, Mapping):
+            fixtures = current_failure.get("fixtures")
+            reduced_failure = {
+                "boundary": current_failure.get("boundary"),
+                "name": current_failure.get("name"),
+                "fixtures": (
+                    {
+                        str(key): value
+                        for key, value in fixtures.items()
+                        if isinstance(key, str) and isinstance(value, str)
+                    }
+                    if isinstance(fixtures, Mapping)
+                    else {}
+                ),
+            }
+        metrics = data.get("metrics")
+        reduced_metrics = {
+            key: metrics.get(key)
+            for key in ("tfcm_seconds", "adoption_ratio", "validation_steps")
+            if isinstance(metrics, Mapping) and key in metrics
+        }
+        return {
+            "status": data.get("status"),
+            "counts": _status_only_counts(data.get("counts")),
+            "current_failure": reduced_failure,
+            "classification": _status_only_classification_domains(
+                data.get("classification_candidates")
+            ),
+            "metrics": reduced_metrics,
+        }
+    if operation == "alignment_narrow":
+        narrowing = data.get("narrowing")
+        reduced_narrowing: dict[str, Any] = {}
+        if isinstance(narrowing, Mapping):
+            for key in (
+                "current_failure",
+                "smallest_confirmed_failure",
+                "failing_descendants",
+                "verified_exclusions",
+                "uncovered_causal_nodes",
+                "next_candidates",
+                "interaction_gap",
+                "confidence",
+            ):
+                if key in narrowing:
+                    reduced_narrowing[key] = narrowing[key]
+        result = {
+            "narrowing": reduced_narrowing,
+            "classification": _status_only_classification_domains(
+                data.get("classification")
+            ),
+        }
+        two_d = data.get("two_d")
+        if isinstance(two_d, Mapping):
+            result["two_d"] = _status_only_two_d(two_d)
+        return result
+    if operation == "alignment_note":
+        subject = data.get("subject")
+        note = data.get("note")
+        return {
+            "id": data.get("id"),
+            "type": data.get("type"),
+            "result": data.get("result"),
+            "boundary": subject.get("boundary") if isinstance(subject, Mapping) else None,
+            "category": note.get("category") if isinstance(note, Mapping) else None,
+        }
+    if operation == "alignment_report":
+        matrix = data.get("matrix")
+        narrowing = data.get("narrowing")
+        return {
+            "session_id": data.get("session_id"),
+            "status": data.get("status"),
+            "counts": _status_only_counts(
+                matrix.get("counts") if isinstance(matrix, Mapping) else None
+            ),
+            "smallest_confirmed_failure": (
+                narrowing.get("smallest_confirmed_failure")
+                if isinstance(narrowing, Mapping)
+                else None
+            ),
+            "classification": _status_only_classification_domains(
+                data.get("classification")
+            ),
+        }
+    if operation == "verify_patch":
+        regressions = [
+            {
+                "boundary": item.get("boundary"),
+                "previous_status": item.get("previous_status"),
+                "current_status": item.get("current_status"),
+            }
+            for item in data.get("regressions", [])
+            if isinstance(item, Mapping)
+        ] if isinstance(data.get("regressions"), list) else []
+        neighbors = [
+            {"boundary": item.get("boundary"), "status": item.get("status")}
+            for item in data.get("neighbor_results", [])
+            if isinstance(item, Mapping)
+        ] if isinstance(data.get("neighbor_results"), list) else []
+        identity = data.get("engine_identity")
+        result = {
+            "boundary": data.get("boundary"),
+            "binary_changed": data.get("binary_changed"),
+            "previous_status": data.get("previous_status"),
+            "current_status": data.get("current_status"),
+            "first_failure_moved": data.get("first_failure_moved"),
+            "regressions": regressions,
+            "neighbor_results": neighbors,
+            "engine_revision": (
+                identity.get("revision") if isinstance(identity, Mapping) else None
+            ),
+        }
+        if "engine_runs" in data:
+            result["engine_runs"] = data.get("engine_runs")
+        if "max_engine_runs" in data:
+            result["max_engine_runs"] = data.get("max_engine_runs")
+        return result
     return {}
+
+
+def _status_only_counts(value: Any) -> dict[str, int]:
+    if not isinstance(value, Mapping):
+        return {}
+    return {
+        str(key): item
+        for key, item in value.items()
+        if isinstance(key, str)
+        and isinstance(item, int)
+        and not isinstance(item, bool)
+    }
+
+
+def _status_only_classification_domains(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [
+        item["domain"]
+        for item in value
+        if isinstance(item, Mapping) and isinstance(item.get("domain"), str)
+    ]
+
+
+def _status_only_two_d(value: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: value[key]
+        for key in (
+            "phase",
+            "next_probe",
+            "isolated_step",
+            "isolated_region",
+            "boundary_evaluations",
+        )
+        if key in value
+    }
 
 
 def _status_only_tensors(value: Any) -> list[dict[str, Any]]:
@@ -1765,6 +3091,106 @@ def _status_only_tensors(value: Any) -> list[dict[str, Any]]:
         for item in value
         if isinstance(item, Mapping)
     ] if isinstance(value, list) else []
+
+
+def _normalize_template_relative(value: str, *, where: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise AgentProtocolError(f"{where} must be a non-empty relative path")
+    text = value.strip().replace("\\", "/")
+    posix = PurePosixPath(text)
+    if (
+        posix.is_absolute()
+        or ".." in posix.parts
+        or any(part in ("", ".") for part in posix.parts)
+    ):
+        raise AgentProtocolError(
+            f"{where} must be a relative path inside workspace_template"
+        )
+    return posix.as_posix()
+
+
+def _template_covers(
+    relative: str,
+    *,
+    templates: tuple[str, ...],
+    directory: Path,
+    where: str,
+) -> str:
+    normalized = _normalize_template_relative(relative, where=where)
+    for entry in templates:
+        entry_normalized = _normalize_template_relative(
+            entry, where="workspace_template entry"
+        )
+        if normalized == entry_normalized:
+            return normalized
+        if normalized.startswith(entry_normalized + "/"):
+            candidate = directory / entry
+            if candidate.is_dir() or not candidate.exists():
+                return normalized
+    raise AgentProtocolError(
+        f"{where} must be a workspace_template entry or inside a template directory"
+    )
+
+
+def _parse_alignment_spec(
+    value: Any,
+    *,
+    templates: tuple[str, ...],
+    directory: Path,
+) -> AlignmentSpec | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise AgentProtocolError("alignment must be an object")
+    allowed = {"trace", "adapter", "scenario", "session_name"}
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise AgentProtocolError(
+            "alignment contains unknown field(s): " + ", ".join(unknown)
+        )
+    trace = _template_covers(
+        _required_string(value, "trace"),
+        templates=templates,
+        directory=directory,
+        where="alignment.trace",
+    )
+    adapter = _template_covers(
+        _required_string(value, "adapter"),
+        templates=templates,
+        directory=directory,
+        where="alignment.adapter",
+    )
+    scenario: str | None = None
+    if value.get("scenario") is not None:
+        scenario = _template_covers(
+            _required_string(value, "scenario"),
+            templates=templates,
+            directory=directory,
+            where="alignment.scenario",
+        )
+    session_name: str | None = None
+    if value.get("session_name") is not None:
+        session_name = _required_string(value, "session_name")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", session_name):
+            raise AgentProtocolError(
+                "alignment.session_name must contain only portable id characters"
+            )
+    trace_source = directory / trace
+    if trace_source.exists() and not trace_source.is_dir():
+        raise AgentProtocolError("alignment.trace must name a directory")
+    adapter_source = directory / adapter
+    if adapter_source.exists() and not adapter_source.is_file():
+        raise AgentProtocolError("alignment.adapter must name a file")
+    if scenario is not None:
+        scenario_source = directory / scenario
+        if scenario_source.exists() and not scenario_source.is_dir():
+            raise AgentProtocolError("alignment.scenario must name a directory")
+    return AlignmentSpec(
+        trace=trace,
+        adapter=adapter,
+        scenario=scenario,
+        session_name=session_name,
+    )
 
 
 def _required_string(data: dict[str, Any], name: str) -> str:

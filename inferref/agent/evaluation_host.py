@@ -2197,6 +2197,21 @@ def _protected_host_paths(
         "benchmark/TASK.md": benchmark.directory / benchmark.task,
         "benchmark/engine.py": benchmark.directory / benchmark.editable_paths[0],
     }
+    if benchmark.alignment is not None:
+        for label, relative in (
+            ("trace", benchmark.alignment.trace),
+            ("adapter", benchmark.alignment.adapter),
+            ("scenario", benchmark.alignment.scenario),
+        ):
+            if not relative:
+                continue
+            source = (benchmark.directory / relative).resolve()
+            if source.is_dir():
+                for name, entry in workspace_hashes(source).items():
+                    if entry.kind == "file":
+                        paths[f"benchmark/alignment/{label}/{name}"] = source / name
+            elif source.is_file():
+                paths[f"benchmark/alignment/{label}"] = source
     if extra_paths:
         paths.update(extra_paths)
     for name, entry in workspace_hashes(package_root).items():
