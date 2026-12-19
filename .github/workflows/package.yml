@@ -73,7 +73,8 @@ jobs:
               "frontend-linux-qwen35-fixed", "frontend-windows-generic-fixed-daily",
               "core-windows-py3.10-tag", "core-windows-py3.12-tag", "core-windows-py3.13-tag",
               "frontend-windows-py3.10-torch-min-tag", "frontend-windows-py3.12-torch-current-tag",
-              "frontend-windows-generic-fixed-tag", "cpp-windows-tag")}
+              "frontend-windows-generic-fixed-tag", "cpp-windows-tag",
+              "mlx-windows-daily", "mlx-windows-tag")}
           passed = {item["context"] for item in status["statuses"] if item["state"] == "success"}
           if status["state"] != "success" or not required <= passed:
               raise SystemExit("Branch and release-tag qualification must finish green before asset upload")

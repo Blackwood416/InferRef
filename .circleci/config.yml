@@ -313,6 +313,32 @@ jobs:
           shell: bash.exe
           command: ./.venv/Scripts/python.exe -m pytest tests/core -m slow -q
 
+  mlx-windows:
+    parameters:
+      python:
+        type: string
+    executor:
+      name: win/default
+      size: medium
+    steps:
+      - checkout
+      - install-windows-python:
+          version: << parameters.python >>
+      - run:
+          name: Install core, dev and MLX CPU backend
+          shell: bash.exe
+          command: |
+            ./.venv/Scripts/python.exe -m pip install --upgrade pip
+            ./.venv/Scripts/python.exe -m pip install -e ".[dev,mlx]"
+      - run:
+          name: Assert PyTorch really is absent
+          shell: bash.exe
+          command: ./.venv/Scripts/python.exe .circleci/check_ci.py no-torch --message "torch is installed; MLX job must run without it"
+      - run:
+          name: Run MLX integration suite
+          shell: bash.exe
+          command: ./.venv/Scripts/python.exe -m pytest -m mlx tests/mlx -q
+
   agent-linux:
     docker:
       - image: cimg/python:3.12
@@ -658,7 +684,12 @@ workflows:
           filters:
             branches:
               only: /.+/
-
+      - mlx-windows:
+          name: mlx-windows-daily
+          filters:
+            branches:
+              only: /.+/
+          python: "3.12"
       # PyTorch nightly warning: main pushes only. The Monday schedule is
       # defined in the separate `nightly` workflow below; a workflow with a
       # `triggers: schedule` key runs only on schedule and never on VCS
@@ -730,6 +761,14 @@ workflows:
               ignore: /.*/
             tags:
               only: /^v.*/
+      - mlx-windows:
+          name: mlx-windows-tag
+          filters:
+            branches:
+              ignore: /.*/
+            tags:
+              only: /^v.*/
+          python: "3.12"
 
   nightly:
     # PyTorch nightly warning: Mondays at 06:17 UTC only. GitHub App pipelines
