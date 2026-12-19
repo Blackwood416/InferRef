@@ -417,6 +417,29 @@ private:
             for (const std::int64_t dependency : spec.Dependencies())
             {
                 const ValueRecord &record = values.at(dependency);
+                const std::vector<std::int64_t> expected_shape =
+                    dependency == spec.codebook_value_id
+                        ? std::vector<std::int64_t>({spec.CodebookLength()})
+                        : spec.ParameterShape();
+                if (spec.IsMlxAffine())
+                {
+                    // MLX affine scale and bias are unquantized floating
+                    // tensors; float16 and bfloat16 (uint16 carrier) are
+                    // widened exactly to float32 by IRTensor::AsFloat32.
+                    if ((record.dtype != "float32" &&
+                         record.dtype != "float16" &&
+                         record.dtype != "bfloat16") ||
+                        record.shape != expected_shape)
+                    {
+                        throw QuantizationError(
+                            "parameter " + std::to_string(dependency) +
+                            " must have dtype float32, float16 or bfloat16 "
+                            "and shape " +
+                            detail::ShapeText(expected_shape) + " for " +
+                            spec.scheme);
+                    }
+                    continue;
+                }
                 const DataType expected_dtype = dependency == spec.scale_value_id
                     ? DataType::kFloat32
                     : dependency == spec.codebook_value_id
@@ -424,10 +447,6 @@ private:
                         : (spec.ZeroPointDtype() == "uint8"
                                ? DataType::kUInt8
                                : DataType::kInt8);
-                const std::vector<std::int64_t> expected_shape =
-                    dependency == spec.codebook_value_id
-                        ? std::vector<std::int64_t>({spec.CodebookLength()})
-                        : spec.ParameterShape();
                 if (record.dtype != DataTypeName(expected_dtype) ||
                     record.shape != expected_shape)
                 {

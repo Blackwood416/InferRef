@@ -298,13 +298,14 @@ def _affine_w4_weight_issues(
 
     from inferref.quantization.spec import (
         LUT_SCHEMES,
+        MLX_AFFINE_SCHEMES,
         QuantizationError,
         QuantizationSpec,
     )
 
     try:
         spec = QuantizationSpec.from_dict(weight.get("quantization"))
-        if spec.scheme == "nf4/v1" or spec.scheme in LUT_SCHEMES or spec.storage_dtype not in {"int4", "uint4"} or len(spec.logical_shape) != 2 or weight.get("dtype") != spec.storage_dtype:
+        if spec.scheme in MLX_AFFINE_SCHEMES or spec.scheme == "nf4/v1" or spec.scheme in LUT_SCHEMES or spec.storage_dtype not in {"int4", "uint4"} or len(spec.logical_shape) != 2 or weight.get("dtype") != spec.storage_dtype:
             return ["weight must be affine INT4/UINT4 [out_features, in_features]"]
         if x_shape and x_shape[-1] != spec.logical_shape[1]:
             return ["x last dimension must equal weight in_features"]
@@ -428,6 +429,156 @@ def _lut_q2_bf16_relation(inputs, outputs) -> Sequence[str]:
     if y.get("dtype") != "bfloat16" or "quantization" in y:
         return ["LUT-Q2 bf16 y must be ordinary bfloat16"]
     return _linear_output_shape_issues(inputs, outputs)
+
+
+def _mlx_affine_activation_issues(
+    inputs: Mapping[str, dict[str, Any]], *, dtype: str, label: str
+) -> list[str]:
+    x = inputs.get("x", {})
+    if x.get("dtype") != dtype or not _shape(x) or "quantization" in x:
+        return [f"{label} x must be ordinary {dtype} with rank >= 1"]
+    return []
+
+
+def _mlx_affine_weight_issues(
+    weight: Mapping[str, Any],
+    x_shape: list[int] | None,
+    *,
+    scheme: str,
+    storage: str,
+    label: str,
+) -> list[str]:
+    """MLX affine weight checks shared by the float16 and bf16 profiles."""
+
+    from inferref.quantization.spec import QuantizationError, QuantizationSpec
+
+    try:
+        spec = QuantizationSpec.from_dict(weight.get("quantization"))
+        if (
+            spec.scheme != scheme
+            or spec.storage_dtype != storage
+            or len(spec.logical_shape) != 2
+            or weight.get("dtype") != storage
+        ):
+            return [
+                f"{label} weight must use {scheme} with {storage} storage "
+                "[out_features, in_features]"
+            ]
+        if _shape(weight) != list(spec.logical_shape):
+            return ["weight shape must equal its quantization logical_shape"]
+        if x_shape and x_shape[-1] != spec.logical_shape[1]:
+            return ["x last dimension must equal weight in_features"]
+    except QuantizationError as exc:
+        return [str(exc)]
+    return []
+
+
+def _mlx_affine_inputs(
+    inputs: Mapping[str, dict[str, Any]],
+    *,
+    dtype: str,
+    scheme: str,
+    storage: str,
+    label: str,
+) -> Sequence[str]:
+    return [
+        *_mlx_affine_activation_issues(inputs, dtype=dtype, label=label),
+        *_mlx_affine_weight_issues(
+            inputs.get("weight", {}),
+            _shape(inputs.get("x")),
+            scheme=scheme,
+            storage=storage,
+            label=label,
+        ),
+    ]
+
+
+def _mlx_affine_relation(
+    inputs: Mapping[str, dict[str, Any]],
+    outputs: Mapping[str, dict[str, Any]],
+    *,
+    dtype: str,
+    label: str,
+) -> Sequence[str]:
+    y = outputs.get("y", {})
+    if y.get("dtype") != dtype or "quantization" in y:
+        return [f"{label} y must be ordinary {dtype}"]
+    x_shape = _shape(inputs.get("x"))
+    out_features = _linear_out_features(inputs.get("weight", {}))
+    if (
+        x_shape
+        and out_features is not None
+        and y.get("shape") != x_shape[:-1] + [out_features]
+    ):
+        return [
+            f"{label} y shape must equal x leading dimensions plus "
+            "weight out_features"
+        ]
+    return []
+
+
+def _mlx_w4a16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="float16",
+        scheme="mlx-affine-uint4/v1",
+        storage="uint4",
+        label="MLX affine W4A16",
+    )
+
+
+def _mlx_w4a16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="float16", label="MLX affine W4A16"
+    )
+
+
+def _mlx_w4a16_bf16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="bfloat16",
+        scheme="mlx-affine-uint4/v1",
+        storage="uint4",
+        label="MLX affine W4A16 bf16",
+    )
+
+
+def _mlx_w4a16_bf16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="bfloat16", label="MLX affine W4A16 bf16"
+    )
+
+
+def _mlx_w8a16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="float16",
+        scheme="mlx-affine-uint8/v1",
+        storage="uint8",
+        label="MLX affine W8A16",
+    )
+
+
+def _mlx_w8a16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="float16", label="MLX affine W8A16"
+    )
+
+
+def _mlx_w8a16_bf16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="bfloat16",
+        scheme="mlx-affine-uint8/v1",
+        storage="uint8",
+        label="MLX affine W8A16 bf16",
+    )
+
+
+def _mlx_w8a16_bf16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="bfloat16", label="MLX affine W8A16 bf16"
+    )
 
 
 def _w8a8_operand(
@@ -1625,6 +1776,30 @@ def _build_builtin_contracts() -> tuple[ExecutableContract, ...]:
                     validate_inputs=_lut_q2_bf16_inputs, validate_relation=_lut_q2_bf16_relation,
                     features=("quantization/lut-q2/v1",),
                     description="Bfloat16 x, LUT-Q2 codebook/block scales, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-affine-w4a16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_w4a16_inputs, validate_relation=_mlx_w4a16_relation,
+                    features=("quantization/mlx-affine/v1",),
+                    description="Float16 x, MLX affine uint4 per-group scale/bias, float32 dequant/matmul, float16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-affine-w4a16-bf16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_w4a16_bf16_inputs, validate_relation=_mlx_w4a16_bf16_relation,
+                    features=("quantization/mlx-affine/v1",),
+                    description="Bfloat16 x, MLX affine uint4 per-group scale/bias, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-affine-w8a16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_w8a16_inputs, validate_relation=_mlx_w8a16_relation,
+                    features=("quantization/mlx-affine/v1",),
+                    description="Float16 x, MLX affine uint8 per-group scale/bias, float32 dequant/matmul, float16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-affine-w8a16-bf16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_w8a16_bf16_inputs, validate_relation=_mlx_w8a16_bf16_relation,
+                    features=("quantization/mlx-affine/v1",),
+                    description="Bfloat16 x, MLX affine uint8 per-group scale/bias, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
                 ),
                 ExecutableContract(
                     id="linear/w8a8-int32-accum/v1", inputs=("x", "weight"), outputs=("y",),

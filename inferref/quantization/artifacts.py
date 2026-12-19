@@ -13,6 +13,7 @@ from inferref.quantization.spec import (
     AFFINE_SCHEMES,
     FP8_SCHEMES,
     LUT_SCHEMES,
+    MLX_AFFINE_SCHEMES,
     QuantizationError,
     QuantizationSpec,
 )
@@ -35,6 +36,9 @@ QUANTIZATION_FEATURES = frozenset(
 ) | {
     f"quantization/{scheme}" for scheme in LUT_SCHEMES
 } | {
+    f"quantization/{scheme}/per_group" for scheme in MLX_AFFINE_SCHEMES
+} | {
+    "quantization/mlx-affine/v1",
     "quantization/nf4/v1/per_block",
     "quantization/scaled-fp8/v1",
     # Contract-level capability (freeze §1): an engine that declares it can run
@@ -69,8 +73,19 @@ def validate_registry(records: list[dict[str, Any]], roots: Iterable[int] | None
         record, spec = registry[value_id], specs[value_id]
         if record.get("dtype") != spec.storage_dtype or record.get("shape") != list(spec.logical_shape):
             raise QuantizationError(f"value {value_id}: storage dtype/shape differs from quantization descriptor")
+        mlx_affine = spec.scheme in MLX_AFFINE_SCHEMES
         for parameter_id in spec.dependencies:
             parameter = registry[parameter_id]
+            if mlx_affine:
+                if parameter.get("dtype") not in ("float32", "float16", "bfloat16"):
+                    raise QuantizationError(
+                        f"parameter {parameter_id}: expected float32, float16 or bfloat16"
+                    )
+                if parameter.get("shape") != list(spec.parameter_shape):
+                    raise QuantizationError(
+                        f"parameter {parameter_id}: expected shape {spec.parameter_shape}"
+                    )
+                continue
             dtype = "float32" if parameter_id == spec.scale_value_id else spec.zero_point_dtype
             shape = spec.parameter_shape
             if parameter_id == spec.codebook_value_id:

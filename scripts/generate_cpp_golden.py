@@ -26,7 +26,10 @@ from inferref.ir.dtypes import FLOAT8_DTYPES
 from inferref.quantization import QuantizationSpec, dequantize
 from inferref.quantization.nf4 import NF4_CODEBOOK
 from inferref.tensor import codec
-from inferref.tensor.dtype_numpy import float8_bytes_to_float32
+from inferref.tensor.dtype_numpy import (
+    float8_bytes_to_float32,
+    float32_to_bfloat16_bytes,
+)
 from inferref.testcase.requirements import derive_requirements
 from inferref.testcase.validate import validate_testcase
 
@@ -40,6 +43,7 @@ _OUTPUT_ID = 101
 _SCALE_ID = 10
 _ZERO_ID = 11
 _CODEBOOK_ID = 12
+_BIAS_ID = 13
 
 _AFFINE_STORAGE = {
     "affine-int8/v1": "int8",
@@ -49,6 +53,8 @@ _AFFINE_STORAGE = {
 
 _SCHEME_STORAGE = {
     **_AFFINE_STORAGE,
+    "mlx-affine-uint4/v1": "uint4",
+    "mlx-affine-uint8/v1": "uint8",
     "nf4/v1": "uint4",
     "lut-q2/v1": "uint2",
     "lut-q4/v1": "uint4",
@@ -116,6 +122,9 @@ class QuantizationCase:
     rounding: str | None = None
     saturation: str | None = None
     block_shape: tuple[int, int] | None = None
+    bias: np.ndarray | None = None
+    scale_dtype: str = "float32"
+    bias_dtype: str = "float32"
 
 
 def _canonical_stride(shape: tuple[int, ...]) -> list[int]:
@@ -169,6 +178,14 @@ def _uint4_codes(shape: tuple[int, ...]) -> np.ndarray:
     values = (np.arange(count, dtype=np.int64) * 5 + 2) % 16
     values[0] = 0
     values[-1] = 15
+    return values.astype(np.uint8).reshape(shape)
+
+
+def _uint8_codes(shape: tuple[int, ...]) -> np.ndarray:
+    count = int(np.prod(shape))
+    values = (np.arange(count, dtype=np.int64) * 29 + 7) % 256
+    values[0] = 0
+    values[-1] = 255
     return values.astype(np.uint8).reshape(shape)
 
 
@@ -481,7 +498,59 @@ def _quantization_cases() -> list[QuantizationCase]:
             _fp8_codes((2, 3), roll=9, scheme="scaled-fp8-e5m2/v1"),
             _cycle([0.5, 1.0], (2, 1)),
         ),
+        *_mlx_affine_cases(),
     ]
+
+
+def _mlx_affine_case(
+    scheme: str,
+    storage: str,
+    group_size: int,
+    scale_dtype: str,
+    bias_dtype: str,
+) -> QuantizationCase:
+    shape = (2, group_size * 2)
+    codes = _uint4_codes(shape) if storage == "uint4" else _uint8_codes(shape)
+    parameter_shape = (shape[0], shape[1] // group_size)
+    scale = _cycle([0.5, -0.25, 1.5, 0.125], parameter_shape)
+    bias = _cycle([-1.0, 0.75, 0.25, -0.5], parameter_shape)
+    dtype_tag = {"float32": "fp32", "float16": "fp16", "bfloat16": "bf16"}
+    name = (
+        f"mlx-affine-{storage}-g{group_size}-"
+        f"s{dtype_tag[scale_dtype]}-b{dtype_tag[bias_dtype]}"
+    )
+    return QuantizationCase(
+        name,
+        scheme,
+        "per_group",
+        shape,
+        codes,
+        scale,
+        axis=1,
+        group_size=group_size,
+        bias=bias,
+        scale_dtype=scale_dtype,
+        bias_dtype=bias_dtype,
+    )
+
+
+def _mlx_affine_cases() -> list[QuantizationCase]:
+    """MLX affine coverage: both schemes, all group sizes and parameter dtypes."""
+
+    cases: list[QuantizationCase] = []
+    dtypes = ("float32", "float16", "bfloat16")
+    for scheme, storage in (
+        ("mlx-affine-uint4/v1", "uint4"),
+        ("mlx-affine-uint8/v1", "uint8"),
+    ):
+        for scale_dtype in dtypes:
+            for bias_dtype in dtypes:
+                cases.append(
+                    _mlx_affine_case(scheme, storage, 64, scale_dtype, bias_dtype)
+                )
+        cases.append(_mlx_affine_case(scheme, storage, 32, "float16", "bfloat16"))
+        cases.append(_mlx_affine_case(scheme, storage, 128, "bfloat16", "float16"))
+    return cases
 
 
 def _codebook_identity(case: QuantizationCase) -> str | None:
@@ -502,6 +571,7 @@ def _spec_for(
     zero_id: int | None,
     codebook_id: int | None,
     codebook_identity: str | None,
+    bias_id: int | None = None,
 ) -> QuantizationSpec:
     codebook_scheme = case.scheme in ("nf4/v1", "lut-q2/v1", "lut-q4/v1")
     default_rounding = "none" if codebook_scheme else "nearest_even"
@@ -510,6 +580,7 @@ def _spec_for(
         logical_shape=case.shape,
         scale_value_id=scale_id,
         zero_point_value_id=zero_id,
+        bias_value_id=bias_id,
         granularity=case.granularity,
         axis=case.axis,
         group_size=case.group_size,
@@ -534,8 +605,12 @@ def _write_parameter(
     parameter_values: dict[int, object],
 ) -> None:
     path = directory / "quantization_parameters" / f"v{value_id}.irtensor"
-    array = np.asarray(value, dtype=dtype)
-    codec.write_array(path, array)
+    if dtype == "bfloat16":
+        source = np.asarray(value, dtype=np.float32)
+        array = float32_to_bfloat16_bytes(source).reshape(source.shape)
+    else:
+        array = np.asarray(value, dtype=dtype)
+    codec.write_array(path, array, dtype=dtype)
     parameter_values[value_id] = codec.read(path)
     parameter_records.append((value_id, path, dtype, array.shape))
 
@@ -553,6 +628,7 @@ def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
     identity = _codebook_identity(case)
     primary_zero_id = _ZERO_ID if case.zero is not None else None
     primary_codebook_id = _CODEBOOK_ID if codebook_scheme else None
+    primary_bias_id = _BIAS_ID if case.bias is not None else None
     spec = _spec_for(
         case,
         storage,
@@ -560,6 +636,7 @@ def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
         zero_id=primary_zero_id,
         codebook_id=primary_codebook_id,
         codebook_identity=identity,
+        bias_id=primary_bias_id,
     )
     descriptor = spec.to_dict()
     directory = root / "cases" / case.name
@@ -569,7 +646,8 @@ def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
     parameter_values: dict[int, object] = {}
     parameter_records: list[tuple[int, Path, str, tuple[int, ...]]] = []
     _write_parameter(
-        directory, _SCALE_ID, case.scale, "float32", parameter_records, parameter_values
+        directory, _SCALE_ID, case.scale, case.scale_dtype,
+        parameter_records, parameter_values,
     )
     if case.zero is not None:
         _write_parameter(
@@ -577,6 +655,15 @@ def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
             _ZERO_ID,
             case.zero,
             spec.zero_point_dtype,
+            parameter_records,
+            parameter_values,
+        )
+    if case.bias is not None:
+        _write_parameter(
+            directory,
+            _BIAS_ID,
+            case.bias,
+            case.bias_dtype,
             parameter_records,
             parameter_values,
         )

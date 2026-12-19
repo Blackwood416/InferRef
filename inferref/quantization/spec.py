@@ -13,6 +13,11 @@ FORMAT = "inferref-quantization"
 FORMAT_VERSION = "1.0"
 SCHEME = "affine-int8/v1"
 AFFINE_SCHEMES = {"affine-int8/v1": "int8", "affine-int4/v1": "int4", "affine-uint4/v1": "uint4"}
+#: MLX affine ``q * scale + bias`` schemes and their unsigned storage dtypes.
+MLX_AFFINE_SCHEMES = {
+    "mlx-affine-uint4/v1": "uint4",
+    "mlx-affine-uint8/v1": "uint8",
+}
 FP8_SCHEMES = {
     "scaled-fp8-e4m3fn/v1": "float8_e4m3fn",
     "scaled-fp8-e5m2/v1": "float8_e5m2",
@@ -65,6 +70,7 @@ class QuantizationSpec:
     logical_shape: tuple[int, ...]
     scale_value_id: int
     zero_point_value_id: int | None = None
+    bias_value_id: int | None = None
     granularity: str = "per_tensor"
     axis: int | None = None
     group_size: int | None = None
@@ -81,12 +87,27 @@ class QuantizationSpec:
         nf4 = self.scheme == "nf4/v1"
         fp8 = isinstance(self.scheme, str) and self.scheme in FP8_SCHEMES
         lut = isinstance(self.scheme, str) and self.scheme in LUT_SCHEMES
+        mlx_affine = isinstance(self.scheme, str) and self.scheme in MLX_AFFINE_SCHEMES
         if not isinstance(self.scheme, str) or (
-            self.scheme not in AFFINE_SCHEMES and not nf4 and not fp8 and not lut
+            self.scheme not in AFFINE_SCHEMES
+            and not nf4
+            and not fp8
+            and not lut
+            and not mlx_affine
         ):
             raise QuantizationError(f"unsupported scheme: {self.scheme!r}")
+        if not mlx_affine and self.bias_value_id is not None:
+            raise QuantizationError("bias_value_id is only supported for MLX affine schemes")
         expected_storage = (
-            "uint4" if nf4 else LUT_SCHEMES[self.scheme] if lut else FP8_SCHEMES[self.scheme] if fp8 else AFFINE_SCHEMES[self.scheme]
+            MLX_AFFINE_SCHEMES[self.scheme]
+            if mlx_affine
+            else "uint4"
+            if nf4
+            else LUT_SCHEMES[self.scheme]
+            if lut
+            else FP8_SCHEMES[self.scheme]
+            if fp8
+            else AFFINE_SCHEMES[self.scheme]
         )
         if self.storage_dtype != expected_storage:
             raise QuantizationError(f"unsupported storage_dtype {self.storage_dtype!r} for {self.scheme}")
@@ -124,6 +145,32 @@ class QuantizationSpec:
                 raise QuantizationError("block_shape must be a tuple of two positive integers")
             for dim in self.block_shape:
                 _integer(dim, "block_shape dimension", minimum=1)
+        if mlx_affine:
+            if self.granularity != "per_group":
+                raise QuantizationError("MLX affine quantization requires per_group granularity")
+            _integer(self.axis, "axis")
+            assert self.axis is not None
+            if self.axis >= len(self.logical_shape):
+                raise QuantizationError("axis must be less than the logical rank")
+            _integer(self.group_size, "group_size", minimum=1)
+            assert self.group_size is not None
+            if self.group_size not in (32, 64, 128):
+                raise QuantizationError("MLX affine group_size must be 32, 64, or 128")
+            if self.zero_point_value_id is not None:
+                raise QuantizationError("MLX affine quantization requires a null zero point")
+            if self.codebook_value_id is not None or self.codebook is not None:
+                raise QuantizationError("MLX affine quantization cannot declare a codebook")
+            _integer(self.bias_value_id, "bias_value_id")
+            if self.bias_value_id == self.scale_value_id:
+                raise QuantizationError("scale and bias must have distinct value IDs")
+            axis_length = self.logical_shape[self.axis]
+            if axis_length < 1:
+                raise QuantizationError("MLX affine logical_shape[axis] must be >= 1")
+            if axis_length % self.group_size != 0:
+                raise QuantizationError(
+                    "MLX affine logical_shape[axis] must be divisible by group_size"
+                )
+            return
         if nf4:
             _integer(self.codebook_value_id, "codebook_value_id")
             if self.codebook_value_id == self.scale_value_id or self.codebook != "bitsandbytes-nf4/v1":
@@ -197,7 +244,7 @@ class QuantizationSpec:
     @property
     def code_range(self) -> tuple[int, int]:
         return {"int8": (-128, 127), "int4": (-8, 7), "uint4": (0, 15),
-                "int2": (-2, 1), "uint2": (0, 3),
+                "uint8": (0, 255), "int2": (-2, 1), "uint2": (0, 3),
                 "float8_e4m3fn": (0, 255), "float8_e5m2": (0, 255)}[self.storage_dtype]
 
     @property
@@ -223,6 +270,11 @@ class QuantizationSpec:
             assert self.block_shape is not None
             return tuple((dim + block - 1) // block
                          for dim, block in zip(self.logical_shape, self.block_shape, strict=True))
+        if self.scheme in MLX_AFFINE_SCHEMES:
+            assert self.axis is not None and self.group_size is not None
+            shape = list(self.logical_shape)
+            shape[self.axis] = shape[self.axis] // self.group_size
+            return tuple(shape)
         if self.granularity == "per_tensor":
             return ()
         assert self.axis is not None
@@ -235,6 +287,9 @@ class QuantizationSpec:
 
     @property
     def dependencies(self) -> tuple[int, ...]:
+        if self.scheme in MLX_AFFINE_SCHEMES:
+            assert self.bias_value_id is not None
+            return (self.scale_value_id, self.bias_value_id)
         if self.codebook_value_id is not None:
             return (self.scale_value_id, self.codebook_value_id)
         if self.zero_point_value_id is None:
@@ -252,6 +307,7 @@ class QuantizationSpec:
             "logical_shape": list(self.logical_shape),
             "scale_value_id": self.scale_value_id,
             "zero_point_value_id": self.zero_point_value_id,
+            **({"bias_value_id": self.bias_value_id} if self.bias_value_id is not None else {}),
             "granularity": self.granularity,
             "axis": self.axis,
             "group_size": self.group_size,
@@ -273,6 +329,8 @@ class QuantizationSpec:
         }
         if _is_codebook_scheme(data.get("scheme")):
             expected.update(("codebook_value_id", "codebook"))
+        if isinstance(data.get("scheme"), str) and data["scheme"] in MLX_AFFINE_SCHEMES:
+            expected.add("bias_value_id")
         if "block_shape" in data:
             expected.add("block_shape")
         if set(data) != expected:

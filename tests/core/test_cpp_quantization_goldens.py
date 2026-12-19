@@ -28,6 +28,9 @@ GENERATOR = REPO_ROOT / "scripts" / "generate_cpp_golden.py"
 FIXTURE_ROOT = REPO_ROOT / "tests" / "fixtures" / "cpp_quantization_goldens"
 SCALED_FP8_SCHEMES = ("scaled-fp8-e4m3fn/v1", "scaled-fp8-e5m2/v1")
 SCALED_FP8_GRANULARITIES = ("per_tensor", "per_axis", "per_group", "per_block")
+MLX_AFFINE_SCHEMES = ("mlx-affine-uint4/v1", "mlx-affine-uint8/v1")
+MLX_GROUP_SIZES = (32, 64, 128)
+MLX_PARAMETER_DTYPES = ("float32", "float16", "bfloat16")
 
 
 def _generate(destination: Path) -> Path:
@@ -197,6 +200,65 @@ def test_scaled_fp8_golden_coverage() -> None:
                 for dim, block in zip(shape, block_shape)
             )
     assert rounding_pairs == {("nearest_even", "clamp"), ("none", "none")}
+
+
+def test_mlx_affine_golden_coverage() -> None:
+    cases = _golden_cases()
+    schemes: set[str] = set()
+    group_sizes: set[int] = set()
+    scale_dtypes: set[str] = set()
+    bias_dtypes: set[str] = set()
+    cross: dict[str, set[tuple[str, str]]] = {scheme: set() for scheme in MLX_AFFINE_SCHEMES}
+    for case in cases:
+        manifest = _case_manifest(case)
+        descriptor = _input_descriptor(manifest)
+        if case["scheme"] not in MLX_AFFINE_SCHEMES:
+            assert "bias_value_id" not in descriptor, case["name"]
+            continue
+        assert descriptor["scheme"] == case["scheme"]
+        assert descriptor["storage_dtype"] == (
+            "uint4" if case["scheme"] == "mlx-affine-uint4/v1" else "uint8"
+        )
+        assert descriptor["granularity"] == "per_group"
+        assert descriptor["zero_point_value_id"] is None
+        assert isinstance(descriptor["bias_value_id"], int)
+        assert descriptor["bias_value_id"] != descriptor["scale_value_id"]
+        assert "block_shape" not in descriptor
+        assert "codebook_value_id" not in descriptor
+        group_size = descriptor["group_size"]
+        assert group_size in MLX_GROUP_SIZES
+        axis = descriptor["axis"]
+        assert axis == 1
+        logical_shape = descriptor["logical_shape"]
+        assert logical_shape[axis] % group_size == 0
+        expected_parameter_shape = list(logical_shape)
+        expected_parameter_shape[axis] //= group_size
+        parameters = {
+            item["value_id"]: item for item in manifest["quantization_parameters"]
+        }
+        scale = parameters[descriptor["scale_value_id"]]
+        bias = parameters[descriptor["bias_value_id"]]
+        assert scale["dtype"] in MLX_PARAMETER_DTYPES, case["name"]
+        assert bias["dtype"] in MLX_PARAMETER_DTYPES, case["name"]
+        assert scale["shape"] == expected_parameter_shape, case["name"]
+        assert bias["shape"] == expected_parameter_shape, case["name"]
+        schemes.add(case["scheme"])
+        group_sizes.add(group_size)
+        scale_dtypes.add(scale["dtype"])
+        bias_dtypes.add(bias["dtype"])
+        if group_size == 64:
+            cross[case["scheme"]].add((scale["dtype"], bias["dtype"]))
+    assert schemes == set(MLX_AFFINE_SCHEMES)
+    assert group_sizes == set(MLX_GROUP_SIZES)
+    assert scale_dtypes == set(MLX_PARAMETER_DTYPES)
+    assert bias_dtypes == set(MLX_PARAMETER_DTYPES)
+    expected_cross = {
+        (scale, bias)
+        for scale in MLX_PARAMETER_DTYPES
+        for bias in MLX_PARAMETER_DTYPES
+    }
+    for scheme in MLX_AFFINE_SCHEMES:
+        assert cross[scheme] == expected_cross, scheme
 
 
 def test_scaled_fp8_block_shape_wire_validation() -> None:

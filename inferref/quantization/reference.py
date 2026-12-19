@@ -15,6 +15,7 @@ import numpy as np
 from inferref.quantization.spec import (
     FP8_SCHEMES,
     LUT_SCHEMES,
+    MLX_AFFINE_SCHEMES,
     QuantizationError,
     QuantizationSpec,
 )
@@ -80,6 +81,8 @@ def _parameters(
         raise QuantizationError("LUT quantization is a codebook scheme, not affine quantization")
     if spec.scheme in FP8_SCHEMES:
         raise QuantizationError("scaled FP8 is not affine quantization")
+    if spec.scheme in MLX_AFFINE_SCHEMES:
+        raise QuantizationError("MLX affine quantization requires dequantize_mlx_affine")
     scale = _parameter(values, spec.scale_value_id, "float32", spec.parameter_shape, "scale")
     if not np.all(np.isfinite(scale) & (scale > 0)):
         raise QuantizationError("scale values must be finite and strictly positive")
@@ -122,6 +125,85 @@ def dequantize_affine(
             return np.asarray((raw.astype(np.float32) - zero) * scale, dtype=np.float32)
     except FloatingPointError:
         raise QuantizationError("dequantization overflow in float32") from None
+
+
+def _mlx_parameter(
+    values: Mapping[int, TensorView], value_id: int,
+    shape: tuple[int, ...], label: str,
+) -> np.ndarray:
+    try:
+        value = values[value_id]
+    except KeyError:
+        raise QuantizationError(f"missing {label} value ID {value_id}") from None
+    if not isinstance(value, TensorView):
+        raise QuantizationError(f"{label} must be an unquantized TensorView")
+    if value.dtype not in ("float32", "float16", "bfloat16"):
+        raise QuantizationError(
+            f"{label} must have dtype float32, float16 or bfloat16, got {value.dtype!r}"
+        )
+    if value.shape != shape:
+        raise QuantizationError(f"{label} must have shape {shape}, got {value.shape}")
+    data = value.data
+    if (
+        not isinstance(data, np.ndarray)
+        or data.dtype != numpy_dtype_for(value.dtype)
+        or data.shape != shape
+    ):
+        raise QuantizationError(f"{label} carrier dtype/shape does not match its metadata")
+    if value.dtype == "bfloat16":
+        decoded = bfloat16_bytes_to_float32(data)
+    elif value.dtype == "float16":
+        decoded = data.astype(np.float32)
+    else:
+        decoded = np.asarray(data, dtype=np.float32)
+    if not np.all(np.isfinite(decoded)):
+        raise QuantizationError(f"{label} values must be finite")
+    return np.asarray(decoded, dtype=np.float32)
+
+
+def _mlx_parameters(
+    spec: QuantizationSpec, values: Mapping[int, TensorView],
+) -> tuple[np.ndarray, np.ndarray]:
+    if not isinstance(spec, QuantizationSpec):
+        raise QuantizationError("spec must be a validated QuantizationSpec")
+    if spec.scheme not in MLX_AFFINE_SCHEMES:
+        raise QuantizationError("dequantize_mlx_affine requires an MLX affine scheme")
+    if spec.bias_value_id is None:
+        raise QuantizationError("MLX affine quantization requires a bias value ID")
+    scale = _mlx_parameter(
+        values, spec.scale_value_id, spec.parameter_shape, "scale"
+    )
+    bias = _mlx_parameter(
+        values, spec.bias_value_id, spec.parameter_shape, "bias"
+    )
+    return _expand(scale, spec), _expand(bias, spec)
+
+
+def dequantize_mlx_affine(
+    codes: TensorView, spec: QuantizationSpec, *, values: Mapping[int, TensorView],
+) -> np.ndarray:
+    """Compute ``float32(q) * scale + bias`` for MLX affine quantization.
+
+    Scale and bias may be float32, float16, or bfloat16 (uint16 carrier) and
+    may use different dtypes; positivity is not required. Both are widened to
+    float32 before the per-element multiply-add, and unrepresentable results
+    fail closed.
+    """
+    scale, bias = _mlx_parameters(spec, values)
+    raw = _tensor(codes, spec.storage_dtype, spec.logical_shape, "codes")
+    low, high = spec.code_range
+    if np.any(raw < low) or np.any(raw > high):
+        raise QuantizationError("codes outside storage range")
+    try:
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            result = np.asarray(
+                raw.astype(np.float32) * scale + bias, dtype=np.float32
+            )
+    except FloatingPointError:
+        raise QuantizationError("dequantization overflow in float32") from None
+    if not np.all(np.isfinite(result)):
+        raise QuantizationError("dequantization produced nonfinite float32")
+    return result
 
 
 def _fp8_parameters(spec: QuantizationSpec, values: Mapping[int, TensorView]) -> np.ndarray:
@@ -218,6 +300,8 @@ def validate_parameters(spec, values):
         return lut_parameters(spec, values)
     if spec.scheme in FP8_SCHEMES:
         return _fp8_parameters(spec, values)
+    if spec.scheme in MLX_AFFINE_SCHEMES:
+        return _mlx_parameters(spec, values)
     return _parameters(spec, values)
 
 
@@ -231,6 +315,8 @@ def dequantize(codes, spec, *, values):
         return dequantize_lut(codes, spec, values=values)
     if spec.scheme in FP8_SCHEMES:
         return dequantize_fp8(codes, spec, values=values)
+    if spec.scheme in MLX_AFFINE_SCHEMES:
+        return dequantize_mlx_affine(codes, spec, values=values)
     return dequantize_affine(codes, spec, values=values)
 
 
@@ -242,6 +328,10 @@ def quantize_affine(
     Source and division precision are float32. Overflow of finite division is
     deliberately saturated to the INT8 endpoint; NaN/Inf source is rejected.
     """
+    if not isinstance(spec, QuantizationSpec):
+        raise QuantizationError("spec must be a validated QuantizationSpec")
+    if spec.scheme in MLX_AFFINE_SCHEMES:
+        raise QuantizationError("quantize_affine is not defined for MLX affine schemes")
     scale, zero = _parameters(spec, values)
     source = _float32(source, spec.logical_shape, "source")
     with np.errstate(over="ignore", invalid="raise", divide="raise", under="ignore"):
@@ -423,7 +513,12 @@ def linear_int4_reference(
     values: Mapping[int, TensorView],
 ) -> np.ndarray:
     """W4A16: float16 inputs, float32 dequant/matmul, final float16 rounding."""
-    if spec.storage_dtype not in {"int4", "uint4"} or spec.scheme == "nf4/v1" or spec.scheme in LUT_SCHEMES:
+    if (
+        spec.storage_dtype not in {"int4", "uint4"}
+        or spec.scheme == "nf4/v1"
+        or spec.scheme in LUT_SCHEMES
+        or spec.scheme in MLX_AFFINE_SCHEMES
+    ):
         raise QuantizationError("W4A16 requires explicit affine int4 or uint4 weights")
     return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="float16")
 
@@ -440,7 +535,12 @@ def linear_int4_bf16_reference(
     values: Mapping[int, TensorView],
 ) -> np.ndarray:
     """W4A16 bf16 I/O: float32 dequant/matmul, one nearest-even bf16 conversion."""
-    if spec.storage_dtype not in {"int4", "uint4"} or spec.scheme == "nf4/v1" or spec.scheme in LUT_SCHEMES:
+    if (
+        spec.storage_dtype not in {"int4", "uint4"}
+        or spec.scheme == "nf4/v1"
+        or spec.scheme in LUT_SCHEMES
+        or spec.scheme in MLX_AFFINE_SCHEMES
+    ):
         raise QuantizationError("W4A16 bf16 requires explicit affine int4 or uint4 weights")
     return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="bfloat16")
 
@@ -466,7 +566,50 @@ def linear_lut_q2_bf16_reference(inputs, weights, spec, *, values):
     return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="bfloat16")
 
 
-def _linear_reduced_precision(inputs, weights, spec, *, values, dtype):
+def _require_mlx_affine_scheme(spec, expected_scheme: str, label: str) -> None:
+    if not isinstance(spec, QuantizationSpec):
+        raise QuantizationError(f"{label} requires an explicit QuantizationSpec")
+    if spec.scheme != expected_scheme:
+        raise QuantizationError(
+            f"{label} requires {expected_scheme}, got {spec.scheme!r}"
+        )
+
+
+def mlx_affine_linear_w4a16(inputs, weights, spec, *, values):
+    """MLX affine uint4 W4A16: float16 I/O, float32 dequant/matmul, one cast."""
+    _require_mlx_affine_scheme(spec, "mlx-affine-uint4/v1", "MLX affine W4A16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="float16", label="MLX affine W4A16"
+    )
+
+
+def mlx_affine_linear_w4a16_bf16(inputs, weights, spec, *, values):
+    """MLX affine uint4 W4A16 bf16 I/O with one nearest-even output cast."""
+    _require_mlx_affine_scheme(spec, "mlx-affine-uint4/v1", "MLX affine W4A16 bf16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="bfloat16",
+        label="MLX affine W4A16 bf16",
+    )
+
+
+def mlx_affine_linear_w8a16(inputs, weights, spec, *, values):
+    """MLX affine uint8 W8A16: float16 I/O, float32 dequant/matmul, one cast."""
+    _require_mlx_affine_scheme(spec, "mlx-affine-uint8/v1", "MLX affine W8A16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="float16", label="MLX affine W8A16"
+    )
+
+
+def mlx_affine_linear_w8a16_bf16(inputs, weights, spec, *, values):
+    """MLX affine uint8 W8A16 bf16 I/O with one nearest-even output cast."""
+    _require_mlx_affine_scheme(spec, "mlx-affine-uint8/v1", "MLX affine W8A16 bf16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="bfloat16",
+        label="MLX affine W8A16 bf16",
+    )
+
+
+def _linear_reduced_precision(inputs, weights, spec, *, values, dtype, label="W4A16"):
     """Accumulate in float32 and round to ``dtype`` exactly once.
 
     bfloat16 values are carried as uint16 bit patterns (see
@@ -475,7 +618,7 @@ def _linear_reduced_precision(inputs, weights, spec, *, values, dtype):
     rounds to bfloat16 infinity, so the encoded result is decoded and checked.
     """
     if not isinstance(inputs, np.ndarray) or inputs.dtype != numpy_dtype_for(dtype):
-        raise QuantizationError(f"W4A16 inputs must be {dtype}")
+        raise QuantizationError(f"{label} inputs must be {dtype}")
     if dtype == "bfloat16":
         source = bfloat16_bytes_to_float32(inputs)
     else:
@@ -484,13 +627,13 @@ def _linear_reduced_precision(inputs, weights, spec, *, values, dtype):
     if dtype == "bfloat16":
         encoded = float32_to_bfloat16_bytes(result)
         if np.any(np.isinf(bfloat16_bytes_to_float32(encoded))):
-            raise QuantizationError("W4A16 output overflow in bfloat16")
+            raise QuantizationError(f"{label} output overflow in bfloat16")
         return encoded
     with np.errstate(over="raise", invalid="raise", under="ignore"):
         try:
             return result.astype(np.float16)
         except FloatingPointError:
-            raise QuantizationError("W4A16 output overflow in float16") from None
+            raise QuantizationError(f"{label} output overflow in float16") from None
 
 
 def quantization_fingerprint(
