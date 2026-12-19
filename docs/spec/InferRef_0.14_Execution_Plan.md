@@ -88,6 +88,7 @@ Exclusive files:
 - `inferref/quantization/__init__.py` (new reference lazy exports only)
 - `inferref/contracts/builtin.py`
 - `cpp/include/inferref/quantization.hpp`
+- `cpp/include/inferref/testcase.hpp` (narrow additive MLX affine dependency dtype/shape branch approved 2026-12-19: scale/bias dtypes in `{float32,float16,bfloat16}`, `ParameterValueIds()`/`Dependencies()` include bias; non-MLX paths unchanged)
 - `cpp/examples/quantization_selftest/main.cpp`
 - `scripts/generate_cpp_golden.py`
 - `tests/fixtures/cpp_quantization_goldens/**` (regenerated)

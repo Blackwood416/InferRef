@@ -196,6 +196,11 @@ File: `cpp/include/inferref/quantization.hpp`
   `cpp/examples/quantization_selftest/main.cpp` golden comparison plus
   descriptor negative tests. Python golden generation must call the Python
   reference; C++ must be bit-exact float32.
+- `cpp/include/inferref/testcase.hpp`: add a narrow MLX affine branch in
+  `Testcase::Load` dependency validation accepting dtype
+  `{float32, float16, bfloat16}` and shape `spec.ParameterShape()` for both
+  scale and bias, using `spec.ParameterValueIds()`/`Dependencies()` so bias is
+  loaded; non-MLX parameter validation stays unchanged.
 
 ## 8. D7 — Offline MLX importer
 
