@@ -898,3 +898,109 @@ def test_trace_mlx_lm_step_reports_platform_limitation(monkeypatch, tmp_path) ->
     message = str(excinfo.value)
     assert "inferref[mlx-lm]" in message
     assert "Windows" in message or "POSIX" in message
+
+
+def test_layers_without_recognized_leaf_ops_raises(tmp_path) -> None:
+    class Opaque(FakeModule):
+        def __call__(self, x):
+            return x
+
+    class Block(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.self_attn = self.register("self_attn", Opaque())
+
+        def __call__(self, x):
+            return self.self_attn(x)
+
+    class Layers(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.block = Block()
+
+        def named_modules(self):
+            out = [("", self), ("0", self.block)]
+            out.extend(
+                (f"0.{path}" if path else "0", module)
+                for path, module in self.block.named_modules()
+                if path
+            )
+            return out
+
+        def __call__(self, x):
+            return self.block(x)
+
+    class Model(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = Layers()
+
+        def named_modules(self):
+            return [("", self)] + [
+                (f"layers.{path}" if path else "layers", module)
+                for path, module in self.layers.named_modules()
+            ]
+
+        def __call__(self, x):
+            return self.layers(x)
+
+    x = FakeArray(np.zeros((2, HIDDEN), dtype=np.float32))
+    with pytest.raises(HierarchicalTraceError, match="no leaf module operators"):
+        compile_mlx_step_trace(
+            Model(), x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+def test_quantized_embedding_maps_to_embedding_and_attaches_quantization(
+    tmp_path,
+) -> None:
+    class QuantizedEmbedding(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bits = 4
+            self.group_size = 32
+            self.mode = "affine"
+            rng = np.random.default_rng(5)
+            logical = rng.integers(0, 16, size=(8, 64)).astype(np.uint32)
+            reshaped = logical.reshape(8, 8, 8)
+            shifts = np.arange(8, dtype=np.uint32) * np.uint32(4)
+            packed = np.sum(reshaped << shifts, axis=-1, dtype=np.uint32).astype(
+                np.uint32
+            )
+            self.weight = FakeArray(packed)
+            self.scales = FakeArray(
+                rng.normal(size=(8, 2)).astype(np.float32)
+            )
+            self.biases = FakeArray(
+                rng.normal(size=(8, 2)).astype(np.float32)
+            )
+
+        def __call__(self, indices):
+            rows = int(np.asarray(indices).shape[0])
+            return FakeArray(np.zeros((rows, 64), dtype=np.float32))
+
+    class Model(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = self.register(
+                "embed_tokens", QuantizedEmbedding()
+            )
+
+        def __call__(self, indices):
+            return self.embed_tokens(indices)
+
+    indices = FakeArray(np.array([0, 1], dtype=np.int32), "int32")
+    package = compile_mlx_step_trace(
+        Model(),
+        indices,
+        output_dir=tmp_path / "trace",
+        step_id="prefill",
+        mx=FakeMx(),
+    )
+    assert "Embedding@embed_tokens" in [region.name for region in package.regions]
+    quantized = [
+        value for value in package.graph.values if value.quantization is not None
+    ]
+    assert len(quantized) == 1
+    assert quantized[0].quantization.scheme == "mlx-affine-uint4/v1"
+    assert validate_package(package, check_payloads=True) == []

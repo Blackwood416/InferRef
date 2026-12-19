@@ -28,7 +28,7 @@ def test_doctor_cli_json(capsys) -> None:
 
 
 def test_doctor_cpu_is_required_and_smoked_when_torch_is_present() -> None:
-    report = run_doctor("cpu")
+    report = run_doctor("cpu", frontend="pytorch")
     torch_check = next(
         item for item in report["checks"] if item["id"] == "frontend.torch"
     )
@@ -51,7 +51,7 @@ def test_explicit_cpu_fails_when_torch_is_missing(monkeypatch) -> None:
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", blocked_import)
-    report = run_doctor("cpu")
+    report = run_doctor("cpu", frontend="pytorch")
     assert report["status"] == "fail"
     check = next(item for item in report["checks"] if item["id"] == "frontend.torch")
     assert check["status"] == "fail"
@@ -333,6 +333,44 @@ def test_doctor_metal_works_with_mlx_metal_backend(monkeypatch) -> None:
         if item["id"] == "device.mlx.metal.smoke"
     )
     assert smoke["status"] == "pass"
+
+
+def test_doctor_metal_auto_passes_with_mlx_only(monkeypatch) -> None:
+    _patch_torch_missing(monkeypatch)
+    state = _fake_mlx_state(backend="metal", backend_ok=True)
+    state["_mx"].default_device = lambda: "gpu:0"
+    monkeypatch.setattr("inferref.doctor._probe_mlx", lambda: state)
+    report = run_doctor("metal", frontend="auto")
+    assert report["status"] == "pass"
+    torch_check = next(
+        item for item in report["checks"] if item["id"] == "frontend.torch"
+    )
+    assert torch_check["status"] == "warn"
+    metal = next(
+        item
+        for item in report["checks"]
+        if item["id"] == "device.metal.availability"
+    )
+    assert metal["status"] == "pass"
+
+
+def test_normalise_mlx_gpu_backend_disambiguates_metal_and_cuda() -> None:
+    from inferref.doctor import _normalise_mlx_backend
+
+    class _Backend:
+        def __init__(self, available: bool) -> None:
+            self._available = available
+
+        def is_available(self) -> bool:
+            return self._available
+
+    class _Mx:
+        def __init__(self, metal: bool, cuda: bool) -> None:
+            self.metal = _Backend(metal)
+            self.cuda = _Backend(cuda)
+
+    assert _normalise_mlx_backend("gpu", _Mx(True, False)) == "metal"
+    assert _normalise_mlx_backend("gpu", _Mx(False, True)) == "cuda"
 
 
 def test_doctor_auto_cpu_passes_with_mlx_only(monkeypatch) -> None:

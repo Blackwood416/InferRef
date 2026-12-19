@@ -126,7 +126,9 @@ def run_doctor(
             if explicit_torch:
                 torch_status = "fail"
             elif auto:
-                if requested is None or requested_type in ("cpu", "cuda") and mlx_supports(requested_type):
+                if requested is None or requested_type == "metal" or (
+                    requested_type in ("cpu", "cuda") and mlx_supports(requested_type)
+                ):
                     torch_status = "warn"
                 else:
                     torch_status = "fail"
@@ -296,6 +298,8 @@ def _probe_mlx() -> dict[str, Any]:
                 version = importlib.metadata.version("mlx")
             except Exception:
                 pass
+        if version is not None:
+            installed = True
     else:
         installed = True
         mx_version = getattr(mx, "__version__", None)
@@ -307,7 +311,7 @@ def _probe_mlx() -> dict[str, Any]:
                 pass
         try:
             device = mx.default_device()
-            backend = _normalise_mlx_backend(device)
+            backend = _normalise_mlx_backend(device, mx)
             backend_ok = backend is not None
             if not backend_ok:
                 error = f"unrecognized MLX device {device!r}"
@@ -353,7 +357,7 @@ def _probe_mlx_lm() -> dict[str, Any]:
     }
 
 
-def _normalise_mlx_backend(device: Any) -> str | None:
+def _normalise_mlx_backend(device: Any, mx_module: Any | None = None) -> str | None:
     if device is None:
         return None
     if isinstance(device, str):
@@ -368,10 +372,31 @@ def _normalise_mlx_backend(device: Any) -> str | None:
     if ":" in name:
         name = name.split(":", 1)[0]
     if name == "gpu":
-        name = "metal"
+        name = _mlx_gpu_backend(mx_module)
     if name in ("cpu", "metal", "cuda"):
         return name
     return None
+
+
+def _mlx_gpu_backend(mx_module: Any | None) -> str:
+    """Disambiguate MLX's generic ``gpu`` device type."""
+    metal = getattr(mx_module, "metal", None) if mx_module is not None else None
+    is_available = getattr(metal, "is_available", None)
+    if callable(is_available):
+        try:
+            if is_available():
+                return "metal"
+        except Exception:
+            pass
+    cuda = getattr(mx_module, "cuda", None) if mx_module is not None else None
+    is_available = getattr(cuda, "is_available", None)
+    if callable(is_available):
+        try:
+            if is_available():
+                return "cuda"
+        except Exception:
+            pass
+    return "metal" if sys.platform == "darwin" else "cuda"
 
 
 def _frontends_section(torch_module: Any | None, mlx_state: dict[str, Any]) -> dict[str, Any]:
@@ -530,7 +555,7 @@ def _mlx_checks(
         checks.append(
             DoctorCheck(
                 f"device.mlx.{backend}.smoke",
-                "pass",
+                "warn",
                 f"MLX backend {backend} reported available (smoke API unavailable)",
                 {"frontend": "mlx", "backend": backend},
             )

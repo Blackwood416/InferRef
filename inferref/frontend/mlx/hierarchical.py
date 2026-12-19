@@ -209,6 +209,11 @@ def compile_mlx_step_trace(
             f"step output must be a tensor, got {type(result).__name__}; wrap the "
             "model in a module that returns the step tensor to trace"
         )
+    if not capture.operators:
+        raise HierarchicalTraceError(
+            "step trace recorded no leaf module operators; ensure the model has "
+            "recognized leaf modules such as Linear/QuantizedLinear/Embedding/*Norm"
+        )
     output_id = table.intern_array(result, role="output")
     graph_outputs = [GraphIO(name=output_name, value=TensorRef(output_id))]
 
@@ -287,7 +292,9 @@ def _call_eval(adapter: Any | None, arrays: list[Any]) -> None:
         return
     eval_fn = getattr(adapter, "eval", None)
     if callable(eval_fn):
-        eval_fn(*arrays)
+        mlx_arrays = [item for item in arrays if not isinstance(item, np.ndarray)]
+        if mlx_arrays:
+            eval_fn(*mlx_arrays)
 
 
 # -- module discovery / selection -----------------------------------------
@@ -374,11 +381,12 @@ def _safe_getattr(module: Any, name: str) -> Any:
 
 
 def _looks_quantized(module: Any) -> bool:
-    if type(module).__name__ == QUANTIZED_LINEAR:
+    class_name = type(module).__name__
+    if class_name in (QUANTIZED_LINEAR, "QuantizedEmbedding"):
         return True
-    return any(
+    return all(
         _safe_getattr(module, name) is not None
-        for name in ("bits", "group_size", "mode")
+        for name in ("bits", "group_size", "mode", "weight", "scales", "biases")
     )
 
 
@@ -387,6 +395,8 @@ def _leaf_kind(path: str, module: Any, include_leaf_quantization: bool) -> str |
     leaf_name = path.rsplit(".", 1)[-1] if path else ""
     if class_name == QUANTIZED_LINEAR:
         return QUANTIZED_LINEAR
+    if class_name == "QuantizedEmbedding":
+        return EMBEDDING
     if include_leaf_quantization and _looks_quantized(module):
         return QUANTIZED_LINEAR
     if path and leaf_name == "lm_head":
@@ -596,8 +606,9 @@ class _StepCapture:
             for array in input_arrays:
                 input_ids.append(self.table.intern_array(array, role="activation"))
             if (
-                selection.leaf_kind == QUANTIZED_LINEAR
+                selection.leaf_kind in (QUANTIZED_LINEAR, EMBEDDING)
                 and self.include_leaf_quantization
+                and _looks_quantized(module)
             ):
                 quant = _prepare_quantized_leaf(
                     selection.path, module, self.adapter, self.table
@@ -1003,7 +1014,7 @@ def _prepare_inputs(inputs: Any, table: _ValueTable) -> tuple[list[GraphIO], Any
 # -- manifest / device -----------------------------------------------------
 
 
-def _normalise_device_type(value: Any) -> str:
+def _normalise_device_type(value: Any, adapter: Any | None = None) -> str:
     if isinstance(value, str):
         name = value.strip().lower()
     else:
@@ -1013,10 +1024,30 @@ def _normalise_device_type(value: Any) -> str:
     if "." in name:
         name = name.rsplit(".", 1)[-1]
     if name == "gpu":
-        name = "metal"
+        name = _mlx_gpu_backend(adapter)
     if name in ("cpu", "metal", "cuda"):
         return name
     return "cpu"
+
+
+def _mlx_gpu_backend(adapter: Any | None) -> str:
+    metal = getattr(adapter, "metal", None) if adapter is not None else None
+    is_available = getattr(metal, "is_available", None)
+    if callable(is_available):
+        try:
+            if is_available():
+                return "metal"
+        except Exception:
+            pass
+    cuda = getattr(adapter, "cuda", None) if adapter is not None else None
+    is_available = getattr(cuda, "is_available", None)
+    if callable(is_available):
+        try:
+            if is_available():
+                return "cuda"
+        except Exception:
+            pass
+    return "metal" if sys.platform == "darwin" else "cuda"
 
 
 def _execution_device(adapter: Any | None) -> str:
@@ -1032,11 +1063,11 @@ def _execution_device(adapter: Any | None) -> str:
     if isinstance(device, str):
         raw = device.strip().lower()
         head, sep, tail = raw.partition(":")
-        kind = _normalise_device_type(head)
+        kind = _normalise_device_type(head, adapter)
         if sep and tail.isdigit():
             return f"{kind}:{int(tail)}"
         return kind
-    kind = _normalise_device_type(getattr(device, "type", device))
+    kind = _normalise_device_type(getattr(device, "type", device), adapter)
     index = getattr(device, "index", None)
     if isinstance(index, int):
         return f"{kind}:{index}"

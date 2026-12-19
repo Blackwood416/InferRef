@@ -9,6 +9,7 @@ It never touches ``mx.metal.*`` or wired-memory APIs, so it is device-agnostic
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -72,12 +73,27 @@ def _extract_single_array(output: Any) -> Any:
     return output
 
 
+def _accepts_cache(model: Any) -> bool:
+    try:
+        signature = inspect.signature(model)
+    except (TypeError, ValueError):
+        return True
+    parameters = signature.parameters
+    if "cache" in parameters:
+        return True
+    return any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
 class _MlxLmStepAdapter:
     """Single-array-returning wrapper that forwards ``cache`` to mlx-lm."""
 
     def __init__(self, model: Any, cache: Any) -> None:
         self.model = model
         self.cache = cache
+        self._accepts_cache = _accepts_cache(model)
 
     def named_modules(self) -> list[tuple[str, Any]]:
         entries: list[tuple[str, Any]] = [("", self)]
@@ -92,11 +108,8 @@ class _MlxLmStepAdapter:
         return entries
 
     def __call__(self, inputs: Any) -> Any:
-        if self.cache is not None:
-            try:
-                output = self.model(inputs, cache=self.cache)
-            except TypeError:
-                output = self.model(inputs)
+        if self.cache is not None and self._accepts_cache:
+            output = self.model(inputs, cache=self.cache)
         else:
             output = self.model(inputs)
         return _extract_single_array(output)
