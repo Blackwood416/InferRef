@@ -608,5 +608,13 @@ def import_mlx_affine_linear_testcase(
             input_names=("x", "weight"),
             output_names=("y",),
             contracts=(contract_id,),
+            origin={
+                "trace": (
+                    f"mlx-affine-importer:{prefix}"
+                    if prefix
+                    else "mlx-affine-importer"
+                ),
+                "operator_id": 0,
+            },
             force=force,
         )

@@ -792,6 +792,13 @@ def test_import_mlx_affine_linear_testcase_raw_arrays(
     assert validation.valid, validation.to_dict()
     manifest = validation.manifest
     assert manifest["format_version"] == "0.4"
+    assert manifest["origin"] == {
+        "trace": "mlx-affine-importer",
+        "operator_id": 0,
+    }
+    assert "inferref-mlx-testcase-" not in (result.path / "testcase.json").read_text(
+        encoding="utf-8"
+    )
     assert manifest["contracts"] == [LINEAR_HELPERS[(bits, x_dtype)][0]]
     assert [item["name"] for item in manifest["inputs"]] == ["x", "weight"]
     assert [item["name"] for item in manifest["outputs"]] == ["y"]
@@ -1124,4 +1131,45 @@ def test_import_mlx_affine_linear_testcase_custom_ids_force_and_failures(tmp_pat
             output_dir=tmp_path / "missing-bias",
             bits=4,
             group_size=32,
+        )
+
+
+def test_import_mlx_affine_linear_testcase_zero_ids_and_batched_x(tmp_path) -> None:
+    fixture = builders.mlx_affine_fixture(bits=4, group_size=32)
+    x = _input_x("float16", shape=(2, 3, 64))
+    output = tmp_path / "zero-ids"
+    result = import_mlx_affine_linear_testcase(
+        x,
+        fixture["weight"],
+        fixture["scales"],
+        fixture["biases"],
+        output_dir=output,
+        bits=4,
+        group_size=32,
+        scale_value_id=0,
+        bias_value_id=1,
+    )
+    validation = validate_testcase(result.path)
+    assert validation.valid, validation.to_dict()
+    manifest = validation.manifest
+    assert [item["value_id"] for item in manifest["quantization_parameters"]] == [0, 1]
+    assert {item["id"] for item in manifest["values"]} >= {0, 1, 2}
+    y_entry = manifest["outputs"][0]
+    y_view = codec.read(result.path / y_entry["payload"])
+    assert y_view.shape == (2, 3, fixture["weight"].shape[0])
+
+
+def test_import_mlx_affine_weight_rejects_nonfinite_float16() -> None:
+    fixture = builders.mlx_affine_fixture(bits=4, group_size=32)
+    scales = fixture["scales"].astype(np.float16)
+    scales.flat[0] = np.float16(np.inf)
+    with pytest.raises(QuantizationError, match="finite"):
+        import_mlx_affine_weight(
+            fixture["weight"],
+            scales,
+            fixture["biases"],
+            bits=4,
+            group_size=32,
+            scale_value_id=1,
+            bias_value_id=2,
         )
