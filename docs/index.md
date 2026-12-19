@@ -30,6 +30,9 @@
 - [0.12 core infrastructure plan](spec/InferRef_0.12_Core_Infrastructure.md),
   [execution plan](spec/InferRef_0.12_Execution_Plan.md), and
   [W8A8 contract freeze](spec/InferRef_0.12_W8A8_Contract.md)
+- [0.14 MLX quantization and frontend spec](spec/InferRef_0.14_MLX_Quantization_and_Frontend.md),
+  [execution plan](spec/InferRef_0.14_Execution_Plan.md), and
+  [MLX affine/evaluation MCP freeze](spec/InferRef_0.14_MLX_Affine_Contract.md)
 - [0.13 quantization and Agent loop spec](spec/InferRef_0.13_Quantization_and_Agent_Loop.md),
   [execution plan](spec/InferRef_0.13_Execution_Plan.md),
   [KV cache freeze](spec/InferRef_0.13_KV_Cache_Contract.md),
