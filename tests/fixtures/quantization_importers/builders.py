@@ -7,6 +7,7 @@ numpy and stdlib only, with no Torch or checkpoint-library imports.
 
 from __future__ import annotations
 
+import json
 import struct
 from typing import Any
 
@@ -646,3 +647,158 @@ def torchao_int4_signed_fixture() -> dict[str, Any]:
             "dequant": dequant,
         },
     }
+
+
+# -- MLX affine fixtures ----------------------------------------------------
+
+_SAFETENSORS_DTYPES = {
+    "F32": np.dtype("<f4"),
+    "F16": np.dtype("<f2"),
+    "BF16": np.dtype("<u2"),
+    "U32": np.dtype("<u4"),
+    "U8": np.dtype("<u1"),
+    "I32": np.dtype("<i4"),
+}
+
+
+def float32_to_bfloat16_carrier(values: np.ndarray) -> np.ndarray:
+    """Round float32 to bfloat16 bit patterns using round-to-nearest-even."""
+    f32 = np.ascontiguousarray(values, dtype=np.float32)
+    u32 = f32.view(np.uint32)
+    rounding_bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    rounded = (u32.astype(np.uint64) + rounding_bias).astype(np.uint32)
+    result = (rounded >> np.uint32(16)).astype(np.uint16)
+    nan_mask = np.isnan(f32)
+    if nan_mask.any():
+        result = np.where(nan_mask, np.uint16(0x7FC0), result)
+    return result
+
+
+def pack_mlx_uint32_codes(codes: np.ndarray, bits: int) -> np.ndarray:
+    """Pack logical uint8 codes LSB-first into uint32 words."""
+    if bits not in (4, 8):
+        raise ValueError("bits must be 4 or 8")
+    codes = np.asarray(codes, dtype=np.uint8)
+    pack_factor = 32 // bits
+    if codes.ndim < 1 or codes.shape[-1] % pack_factor:
+        raise ValueError("last dimension must be divisible by the pack factor")
+    if np.any(codes > ((1 << bits) - 1)):
+        raise ValueError("codes exceed the bit width")
+    grouped = codes.reshape(
+        *codes.shape[:-1], codes.shape[-1] // pack_factor, pack_factor
+    )
+    words = np.zeros(grouped.shape[:-1], dtype=np.uint32)
+    mask = np.uint32((1 << bits) - 1)
+    for slot in range(pack_factor):
+        words |= (grouped[..., slot].astype(np.uint32) & mask) << np.uint32(bits * slot)
+    return np.ascontiguousarray(words)
+
+
+def mlx_affine_fixture(
+    *,
+    bits: int = 4,
+    group_size: int = 32,
+    out_features: int = 4,
+    in_features: int = 64,
+    scale_dtype: str = "float32",
+    bias_dtype: str = "float32",
+) -> dict[str, Any]:
+    """Deterministic MLX affine weight with exact float16/bfloat16 parameters."""
+    if bits not in (4, 8):
+        raise ValueError("bits must be 4 or 8")
+    if group_size not in (32, 64, 128):
+        raise ValueError("group_size must be 32, 64, or 128")
+    pack_factor = 32 // bits
+    if in_features % group_size or in_features % pack_factor:
+        raise ValueError("in_features must be divisible by group_size and pack factor")
+    num_groups = in_features // group_size
+    codes = np.array(
+        [
+            [(o * 7 + i * 5 + 3) % (1 << bits) for i in range(in_features)]
+            for o in range(out_features)
+        ],
+        dtype=np.uint8,
+    )
+    scale_pool = np.array(
+        [0.25, -0.5, 1.0, 0.125, 2.0, -0.25, 0.5, -1.0], dtype=np.float32
+    )
+    bias_pool = np.array(
+        [0.5, -1.0, 0.25, 0.0, -0.5, 1.5, -0.25, 0.75], dtype=np.float32
+    )
+    scales_f32 = np.array(
+        [
+            [scale_pool[(o + g) % 8] for g in range(num_groups)]
+            for o in range(out_features)
+        ],
+        dtype=np.float32,
+    )
+    biases_f32 = np.array(
+        [
+            [bias_pool[(o + 2 * g) % 8] for g in range(num_groups)]
+            for o in range(out_features)
+        ],
+        dtype=np.float32,
+    )
+
+    def encode_parameter(array: np.ndarray, dtype_name: str) -> np.ndarray:
+        if dtype_name == "bfloat16":
+            return float32_to_bfloat16_carrier(array)
+        if dtype_name in ("float32", "float16"):
+            return np.array(array, dtype=np.dtype(dtype_name))
+        raise ValueError(f"unsupported parameter dtype {dtype_name!r}")
+
+    indices = np.arange(in_features) // group_size
+    dequant = (
+        codes.astype(np.float32) * scales_f32[:, indices] + biases_f32[:, indices]
+    ).astype(np.float32)
+    return {
+        "weight": pack_mlx_uint32_codes(codes, bits),
+        "scales": encode_parameter(scales_f32, scale_dtype),
+        "biases": encode_parameter(biases_f32, bias_dtype),
+        "codes": codes,
+        "scales_f32": scales_f32,
+        "biases_f32": biases_f32,
+        "dequant": dequant,
+        "bits": bits,
+        "group_size": group_size,
+    }
+
+
+def build_safetensors(
+    tensors: dict[str, tuple[str, np.ndarray]],
+    *,
+    metadata: dict[str, str] | None = None,
+) -> bytes:
+    """Build a deterministic little-endian ``.safetensors`` file."""
+    header: dict[str, Any] = {}
+    if metadata is not None:
+        header["__metadata__"] = dict(metadata)
+    chunks: list[bytes] = []
+    offset = 0
+    for name, (dtype_name, array) in tensors.items():
+        np_dtype = _SAFETENSORS_DTYPES.get(dtype_name)
+        if np_dtype is None:
+            raise ValueError(f"unsupported safetensors dtype {dtype_name!r}")
+        source = np.asarray(array)
+        contiguous = np.ascontiguousarray(source, dtype=np_dtype)
+        if contiguous.shape != source.shape:
+            raise ValueError("safetensors array shape changed during conversion")
+        blob = contiguous.tobytes()
+        header[name] = {
+            "dtype": dtype_name,
+            "shape": list(source.shape),
+            "data_offsets": [offset, offset + len(blob)],
+        }
+        chunks.append(blob)
+        offset += len(blob)
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    return struct.pack("<Q", len(header_bytes)) + header_bytes + b"".join(chunks)
+
+
+def build_safetensors_raw(header: dict[str, Any] | bytes, data: bytes) -> bytes:
+    """Build a safetensors file from a raw/object header for negative tests."""
+    if isinstance(header, (bytes, bytearray)):
+        header_bytes = bytes(header)
+    else:
+        header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    return struct.pack("<Q", len(header_bytes)) + header_bytes + data

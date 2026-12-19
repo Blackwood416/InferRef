@@ -16,8 +16,11 @@ if TYPE_CHECKING:
         import_awq,
         import_gguf,
         import_gptq,
+        import_mlx_affine_linear_testcase,
+        import_mlx_affine_weight,
         import_torchao,
         parse_gguf,
+        unpack_mlx_uint32_weight,
     )
     from inferref.quantization.kv_cache import (
         QuantizedAppendResult,
@@ -64,8 +67,11 @@ def __getattr__(name: str):
         "import_awq",
         "import_gguf",
         "import_gptq",
+        "import_mlx_affine_linear_testcase",
+        "import_mlx_affine_weight",
         "import_torchao",
         "parse_gguf",
+        "unpack_mlx_uint32_weight",
     }:
         from inferref.quantization import importers
 
@@ -138,6 +144,8 @@ __all__ = [
     "import_bitsandbytes_quant_state",
     "import_gguf",
     "import_gptq",
+    "import_mlx_affine_linear_testcase",
+    "import_mlx_affine_weight",
     "import_torchao",
     "l2_drift",
     "linear_int4_bf16_reference",
@@ -160,4 +168,5 @@ __all__ = [
     "quantize_affine",
     "quantized_append_reference",
     "sdpa_gqa_quant_kv_reference",
+    "unpack_mlx_uint32_weight",
 ]
