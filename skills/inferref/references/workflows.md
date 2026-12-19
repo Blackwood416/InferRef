@@ -187,9 +187,11 @@ package = compile_mlx_step_trace(
 ```
 
 `trace_mlx_lm_step` wraps one `mlx-lm` prefill or decode step. It requires
-`inferref[mlx-lm]` and raises clear platform guidance on Windows, where
-upstream `mlx_lm` imports the POSIX-only `resource` module. Feed the resulting
-trace into the normal alignment loop:
+`inferref[mlx-lm]` (macOS/Linux only) and raises clear platform guidance on
+Windows, where upstream `mlx_lm` imports the POSIX-only `resource` module.
+Use `granularity="region"` for nested container regions or
+`granularity="module"` for `WholeModel` plus flat leaf modules only. Feed the
+resulting trace into the normal alignment loop:
 
 ```powershell
 inferref align init trace-mlx/ adapter.json --dir alignment/ --json

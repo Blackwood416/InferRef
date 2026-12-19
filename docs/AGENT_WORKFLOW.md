@@ -33,7 +33,8 @@ The `torch` extra is only needed to produce reference traces; reading,
 validating, extracting, comparing, and running against an engine do not need
 it. The `agent` extra adds the optional MCP transport. For MLX models,
 `inferref[mlx]` (Python 3.11 or newer) adds the optional module/region-level
-frontend; `inferref[mlx-lm]` adds the guarded `mlx-lm` step helper.
+frontend; `inferref[mlx-lm]` (macOS/Linux only) adds the guarded `mlx-lm` step
+helper.
 
 Prove the installation before doing anything else:
 
@@ -51,13 +52,15 @@ frontend, `inferref doctor --frontend all` to require both PyTorch and MLX, and
 For an MLX model, `inferref.frontend.mlx.compile_mlx_step_trace` records a
 module/region-level `TracePackage` that feeds `inferref align init` like any
 other trace (quantized traces use trace `format_version` `1.0`, plain traces
-`0.1`). It is module/region-level only (no op-level `mlx.core` tracing),
-preserves `bfloat16` as a raw uint16 carrier, and automatically attaches MLX
-affine descriptors to `QuantizedLinear`/`QuantizedEmbedding` leaves.
-`trace_mlx_lm_step` wraps one prefill or decode step for `mlx-lm` models where
-`mlx_lm` is importable; `mlx-lm` currently cannot import on Windows because
-upstream imports the POSIX-only `resource` module, and the helper raises clear
-platform guidance.
+`0.1`). `granularity="region"` keeps nested region hierarchy; `granularity="module"`
+emits `WholeModel` plus flat leaf modules only. It is module/region-level only
+(no op-level `mlx.core` tracing), preserves `bfloat16` as a raw uint16 carrier,
+and automatically attaches MLX affine descriptors to
+`QuantizedLinear`/`QuantizedEmbedding` leaves. `trace_mlx_lm_step` wraps one
+prefill or decode step for `mlx-lm` models where `mlx_lm` is importable;
+`inferref[mlx-lm]` is available on macOS and Linux only because upstream
+imports the POSIX-only `resource` module, and the helper raises clear platform
+guidance on Windows.
 
 ## 3. Discover the protocol
 
@@ -73,7 +76,7 @@ The response is the standard envelope:
   "operation": "capabilities",
   "status": "ok",
   "data": {
-    "inferref_version": "0.14.0",
+    "inferref_version": "0.14.1",
     "formats": {"trace": "...", "testcase": "...", "suite": "...", "scenario": "...", "tensor": "...", "engine_adapter": "..."},
     "operations": [
       {"name": "context", "mutates": false, "description": "..."},

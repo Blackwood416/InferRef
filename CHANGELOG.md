@@ -3,6 +3,34 @@
 User-facing changes belong here. Historical implementation evidence remains in
 [development status](docs/dev/status/README.md).
 
+## 0.14.1 — 2026-12-19
+
+Patch release hardening the 0.14.0 MLX frontend and packaging. Wire formats
+and schema/contract versions are unchanged from 0.14.0.
+
+### Fixed
+
+- `mlx-lm` optional dependencies now target macOS and Linux only, matching
+  `trace_mlx_lm_step`'s platform contract (upstream `mlx_lm` cannot import on
+  Windows because it imports the POSIX-only `resource` module). The `mlx`
+  extra still targets macOS, Linux and Windows (with explicit `mlx-cpu` on
+  Windows).
+- `compile_mlx_step_trace(..., granularity="module")` is now effective: it
+  captures `WholeModel` plus flat leaf modules only and skips intermediate
+  `TransformerBlock`/`Attention`/`MLP` container spans, while
+  `granularity="region"` keeps the nested region hierarchy.
+- `_ModuleDispatcher` now dispatches only when `type(module) is cls`, so a
+  subclass calling `super().__call__` is not captured a second time through
+  the patched base-class dispatcher when both base and subclass are selected.
+- `_bfloat16_uint16` explicitly evaluates the lazy `view(uint16)` array with
+  `mx.eval` before converting it to numpy.
+
+### Tests
+
+- Added a packaging metadata test asserting the `mlx` and `mlx-lm` platform
+  markers, plus fake-MLX regression tests for region/module granularity,
+  re-entrant subclass dispatch and bfloat16 view evaluation.
+
 ## 0.14.0 — 2026-12-19
 
 0.14.0 adds MLX affine 4-bit/8-bit quantization support across the Python

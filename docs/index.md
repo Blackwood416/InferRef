@@ -41,6 +41,8 @@
   [MoE/GDN contract freeze](spec/InferRef_0.13_MoE_GDN_Contract.md),
   [scaled FP8/importer freeze](spec/InferRef_0.13_Scaled_FP8_Importers.md), and
   [Evaluation v0.3 freeze](spec/InferRef_0.13_Evaluation_v0.3.md)
+- [0.14.1 patch brief](spec/InferRef_0.14.1_MLX_Frontend_Hardening.md)
+- [0.14.1 release notes](releases/0.14.1.md)
 - [0.14.0 release notes](releases/0.14.0.md)
 - [0.13.2 release notes](releases/0.13.2.md)
 - [0.13.1 release notes](releases/0.13.1.md)

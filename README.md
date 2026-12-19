@@ -71,18 +71,19 @@ pip install "inferref[torch]"        # tracing frontend
 pip install "inferref[hf]"          # PyTorch + Hugging Face transformers
 pip install "inferref[agent]"       # MCP server for Agent integration
 pip install "inferref[mlx]"         # optional MLX module/region frontend
-pip install "inferref[mlx-lm]"      # MLX frontend + mlx-lm step helper
+pip install "inferref[mlx-lm]"      # MLX frontend + mlx-lm helper (macOS/Linux)
 ```
 
-The `mlx` and `mlx-lm` extras require Python 3.11 or newer while the core
-package remains Python 3.10 or newer. The extras select the platform backend:
-on macOS Apple Silicon `mlx` uses Metal; on Linux `mlx[cpu]` is installed (CUDA
-users can add `mlx[cuda12]` or `mlx[cuda13]` separately); on Windows the extras
-install `mlx` together with the explicit `mlx-cpu` backend because the upstream
-`mlx` wrapper does not pull `mlx-cpu` automatically there. `mlx-lm` is
-POSIX-oriented: importing it currently fails on Windows because upstream
-imports the POSIX-only `resource` module, and `trace_mlx_lm_step` raises clear
-platform guidance instead of leaking that import error.
+The `mlx` extra requires Python 3.11 or newer while the core package remains
+Python 3.10 or newer. The `mlx` extra selects the platform backend: on macOS
+Apple Silicon `mlx` uses Metal; on Linux `mlx[cpu]` is installed (CUDA users
+can add `mlx[cuda12]` or `mlx[cuda13]` separately); on Windows it installs
+`mlx` together with the explicit `mlx-cpu` backend because the upstream `mlx`
+wrapper does not pull `mlx-cpu` automatically there. The `mlx-lm` extra is
+available on macOS and Linux only: upstream `mlx_lm` imports the POSIX-only
+`resource` module and cannot import on native Windows, where
+`trace_mlx_lm_step` raises clear platform guidance instead of leaking that
+import error.
 
 PyTorch is required solely for the tracing frontend. This is enforced by the test suite: a
 subprocess blocks `import torch` outright and then loads a trace, decodes payloads, extracts a
@@ -175,11 +176,16 @@ Unknown profiles and deeper nesting are rejected. See the
 and the
 [quantization implementation plan](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_Quantization.md).
 
-**0.14.0 scope:** MLX affine 4-bit/8-bit quantization ABI, contracts and C++
+**0.14.x scope:** MLX affine 4-bit/8-bit quantization ABI, contracts and C++
 parity; the offline MLX importer; the optional `inferref[mlx]`/`inferref[mlx-lm]`
 module/region frontend and `inferref doctor --frontend` diagnostics; and
 evaluation MCP parity with 12 tools (3 core + 9 alignment/verify) behind opaque
-`eval://alignment/*` URIs. Wire formats are unchanged from 0.13.2. See the
+`eval://alignment/*` URIs. 0.14.1 hardens the MLX frontend and packaging
+(`mlx-lm` platform markers, effective `granularity="module"` flat traces,
+subclass re-entrant capture guard, eager `bfloat16` view evaluation). Wire
+formats are unchanged from 0.13.2. See the
+[0.14.1 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.14.1.md)
+and the
 [0.14.0 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.14.0.md).
 
 The 0.13.x and 0.14.x packages provide a standalone, numpy-only quantization reference
@@ -212,17 +218,19 @@ records one synthetic `mlx.<kind>.module` operator per leaf module, nested
 `WholeModel`/`TransformerBlock`/`Attention`/`MLP`/`Norm`/`Embedding`/`LMHead`/`QuantizedLinear`
 regions, restores class-level `__call__` interception in `finally`, calls
 `mx.eval` at captured boundaries, and preserves `bfloat16` as its raw uint16
-carrier. `QuantizedLinear` and `QuantizedEmbedding` leaves automatically attach
-an MLX affine descriptor and fail closed on invalid bits, group size, mode or
-missing attributes. A quantized trace uses `format_version` `1.0`; a plain trace
-uses `0.1`. `trace_mlx_lm_step(model, prompt_tokens, *, cache=None, output_dir, ...)`
-is a guarded `mlx-lm` prefill/decode helper; as noted above, `mlx-lm` currently
-cannot import on Windows because upstream imports the POSIX-only `resource`
-module, and the helper raises clear guidance. Known limitations: the frontend is
+carrier. `granularity="region"` (default) keeps the nested region hierarchy;
+`granularity="module"` emits `WholeModel` plus flat leaf modules only, skipping
+intermediate container spans. `QuantizedLinear` and `QuantizedEmbedding` leaves
+automatically attach an MLX affine descriptor and fail closed on invalid bits,
+group size, mode or missing attributes. A quantized trace uses
+`format_version` `1.0`; a plain trace uses `0.1`.
+`trace_mlx_lm_step(model, prompt_tokens, *, cache=None, output_dir, ...)` is a
+guarded `mlx-lm` prefill/decode helper; `mlx-lm` is available on macOS/Linux
+only because upstream imports the POSIX-only `resource` module, and the helper
+raises clear guidance on Windows. Known limitations: the frontend is
 module/region-level only (no op-level `mlx.core` tracing); plain non-quantized
 leaf weights are not interned as parameter values (only `QuantizedLinear`/
-`QuantizedEmbedding` weights/scales/biases and quantized leaf parameters); and
-`granularity="module"` is currently an alias of region selection.
+`QuantizedEmbedding` weights/scales/biases and quantized leaf parameters).
 
 ### Trace and compare
 
@@ -439,7 +447,7 @@ duplicating their content. Release builds also attach
 working outside a source checkout:
 
 ```powershell
-tar -xzf inferref-skill-0.14.0.tar.gz -C "$HOME\.codex\skills"
+tar -xzf inferref-skill-0.14.1.tar.gz -C "$HOME\.codex\skills"
 ```
 
 ### Blind Agent repair evaluation

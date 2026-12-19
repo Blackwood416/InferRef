@@ -169,6 +169,11 @@ def compile_mlx_step_trace(
     ``inputs`` may be a single MLX array, a mapping of keyword arguments, or a
     sequence of positional arguments. ``mx`` optionally injects a fake/duck
     typed adapter for tests without real MLX installed.
+
+    ``granularity="region"`` captures ``WholeModel`` plus nested
+    ``TransformerBlock``/``Attention``/``MLP`` container spans and leaf
+    modules. ``granularity="module"`` captures ``WholeModel`` plus flat leaf
+    modules only, skipping intermediate container spans.
     """
     if not _STEP_ID.fullmatch(step_id):
         raise HierarchicalTraceError(
@@ -182,7 +187,11 @@ def compile_mlx_step_trace(
     named = _named_modules(model)
     module_records, id_by_path = _module_records(named)
     selections = _select_modules(
-        named, id_by_path, layer_pattern, include_leaf_quantization
+        named,
+        id_by_path,
+        layer_pattern,
+        include_leaf_quantization,
+        granularity=granularity,
     )
 
     root = Path(output_dir)
@@ -430,6 +439,8 @@ def _select_modules(
     id_by_path: Mapping[str, int],
     layer_pattern: str,
     include_leaf_quantization: bool,
+    *,
+    granularity: str = "region",
 ) -> list[_Selection]:
     try:
         layer_re = re.compile(layer_pattern)
@@ -462,6 +473,8 @@ def _select_modules(
             kind = WHOLE_MODEL
         else:
             container_kind = _container_kind(path, layer_re)
+            if granularity == "module" and leaf_kind is None:
+                continue
             if leaf_kind is None and container_kind is None:
                 continue
             kind = leaf_kind if leaf_kind is not None else container_kind
@@ -521,7 +534,7 @@ class _ModuleDispatcher:
             classes[cls] = (had_own, original)
         try:
             for cls, (had_own, original) in classes.items():
-                dispatcher = self._make_dispatcher(original)
+                dispatcher = self._make_dispatcher(cls, original)
                 try:
                     cls.__call__ = dispatcher
                 except (AttributeError, TypeError) as exc:
@@ -533,11 +546,16 @@ class _ModuleDispatcher:
             self.detach()
             raise
 
-    def _make_dispatcher(self, original: Any) -> Any:
+    def _make_dispatcher(self, cls: type, original: Any) -> Any:
         capture = self._capture
         by_id = self._by_id
 
         def __call__(module: Any, *args: Any, **kwargs: Any) -> Any:
+            # Only intercept direct calls on the exact class being dispatched.
+            # A subclass calling super().__call__ must not be captured a second
+            # time through the patched base-class dispatcher.
+            if type(module) is not cls:
+                return original(module, *args, **kwargs)
             selection = by_id.get(id(module))
             if selection is None:
                 return original(module, *args, **kwargs)

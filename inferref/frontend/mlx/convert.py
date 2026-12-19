@@ -135,6 +135,7 @@ def _bfloat16_uint16(array: Any, adapter: Any | None) -> np.ndarray:
         raise MLXConversionError(
             f"cannot view bfloat16 array as uint16: {exc}"
         ) from exc
+    _eval_array(raw, adapter)
     return _numpy_from_array(raw, np.dtype("uint16"), "bfloat16 raw carrier")
 
 

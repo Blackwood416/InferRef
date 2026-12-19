@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import re
 import tarfile
 import zipfile
 from pathlib import Path
@@ -58,3 +59,27 @@ def test_distribution_output_directory_must_be_unambiguous(tmp_path: Path) -> No
     (tmp_path / "old.whl").touch()
     with pytest.raises(ValueError, match="exactly one"):
         check(tmp_path)
+
+
+def _optional_extra_dependencies(name: str) -> list[str]:
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    text = pyproject.read_text(encoding="utf-8")
+    match = re.search(
+        rf'(?ms)^{re.escape(name)} = \[\n(.*?)^\]', text
+    )
+    assert match is not None, f"optional dependency extra {name!r} missing"
+    return re.findall(r'"([^"]+)"', match.group(1))
+
+
+def test_mlx_optional_dependency_platform_markers() -> None:
+    mlx = _optional_extra_dependencies("mlx")
+    assert any("sys_platform == 'darwin'" in dep and dep.startswith("mlx>") for dep in mlx)
+    assert any("sys_platform == 'linux'" in dep and dep.startswith("mlx[cpu]>") for dep in mlx)
+    assert any("sys_platform == 'win32'" in dep and dep.startswith("mlx>") for dep in mlx)
+    assert any("sys_platform == 'win32'" in dep and dep.startswith("mlx-cpu>") for dep in mlx)
+
+    mlx_lm = _optional_extra_dependencies("mlx-lm")
+    assert len(mlx_lm) == 2, mlx_lm
+    assert any("sys_platform == 'darwin'" in dep and dep.startswith("mlx-lm>") for dep in mlx_lm)
+    assert any("sys_platform == 'linux'" in dep and dep.startswith("mlx-lm[cpu]>") for dep in mlx_lm)
+    assert not any("win32" in dep for dep in mlx_lm), mlx_lm

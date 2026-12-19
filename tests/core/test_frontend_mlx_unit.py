@@ -1004,3 +1004,136 @@ def test_quantized_embedding_maps_to_embedding_and_attaches_quantization(
     assert len(quantized) == 1
     assert quantized[0].quantization.scheme == "mlx-affine-uint4/v1"
     assert validate_package(package, check_payloads=True) == []
+
+
+def test_granularity_region_and_module_produce_distinct_regions(tmp_path) -> None:
+    _, _, _, region_package = compile_fake(tmp_path / "region")
+    _, _, _, module_package = compile_fake(
+        tmp_path / "module", granularity="module"
+    )
+    region_names = [region.name for region in region_package.regions]
+    module_names = [region.name for region in module_package.regions]
+    assert "WholeModel@prefill" in region_names
+    assert "WholeModel@prefill" in module_names
+    for name in (
+        "TransformerBlock@layers.0",
+        "Attention@layers.0.self_attn",
+        "MLP@layers.0.mlp",
+    ):
+        assert name in region_names
+        assert name not in module_names
+    assert not any(
+        name.startswith(("TransformerBlock@", "Attention@", "MLP@"))
+        for name in module_names
+    )
+    assert "QuantizedLinear@layers.0.self_attn.q_proj" in region_names
+    assert "QuantizedLinear@layers.0.self_attn.q_proj" in module_names
+    assert "FakeNorm@layers.0.input_layernorm" in module_names
+    assert len(module_package.graph.operators) == len(
+        region_package.graph.operators
+    )
+    assert validate_package(module_package, check_payloads=True) == []
+
+
+def test_subclass_super_call_is_captured_once(tmp_path) -> None:
+    class SubLinear(Linear):
+        def __call__(self, x):
+            return super().__call__(x)
+
+    class Attention(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.q_proj = self.register(
+                "q_proj", SubLinear(HIDDEN, HIDDEN)
+            )
+            self.k_proj = self.register("k_proj", Linear(HIDDEN, HIDDEN))
+
+        def __call__(self, x):
+            q = self.q_proj(x)
+            k = self.k_proj(x)
+            return FakeArray(np.array(q) + np.array(k), "float32")
+
+    class Block(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.self_attn = self.register("self_attn", Attention())
+
+        def __call__(self, x):
+            return self.self_attn(x)
+
+    class Layers(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.block = Block()
+
+        def named_modules(self):
+            out = [("", self), ("0", self.block)]
+            out.extend(
+                (f"0.{path}", module)
+                for path, module in self.block.named_modules()
+                if path
+            )
+            return out
+
+        def __call__(self, x):
+            return self.block(x)
+
+    class Model(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = Layers()
+
+        def named_modules(self):
+            return [("", self)] + [
+                (f"layers.{path}" if path else "layers", module)
+                for path, module in self.layers.named_modules()
+            ]
+
+        def __call__(self, x):
+            return self.layers(x)
+
+    x = FakeArray(
+        np.random.default_rng(3).normal(size=(2, HIDDEN)).astype(np.float32)
+    )
+    package = compile_mlx_step_trace(
+        Model(),
+        x,
+        output_dir=tmp_path / "trace",
+        step_id="prefill",
+        mx=FakeMx(),
+    )
+    assert len(package.graph.operators) == 2
+    names = [region.name for region in package.regions]
+    assert names.count("Linear@layers.0.self_attn.q_proj") == 1
+    assert names.count("Linear@layers.0.self_attn.k_proj") == 1
+    assert validate_package(package, check_payloads=True) == []
+
+
+def test_bfloat16_view_is_evaluated_before_numpy() -> None:
+    mx = FakeMx()
+    bits = float32_to_bfloat16_bytes(
+        np.array([[1.0, -2.0]], dtype=np.float32)
+    )
+
+    class LazyView(FakeArray):
+        def __array__(self, dtype=None, copy=None):
+            assert id(self) in mx.eval_ids, (
+                "bfloat16 uint16 view was read before mx.eval"
+            )
+            return np.asarray(self._data, dtype=dtype)
+
+    class Bf16Array(FakeArray):
+        def view(self, dtype):
+            name = (
+                dtype
+                if isinstance(dtype, str)
+                else getattr(dtype, "name", str(dtype))
+            )
+            self.viewed = LazyView(self._data.view(np.uint16), name)
+            return self.viewed
+
+    array = Bf16Array(bits, "bfloat16")
+    data, name = to_numpy(array, mx=mx)
+    assert name == "bfloat16"
+    assert id(array.viewed) in mx.eval_ids
+    assert np.array_equal(data, bits)

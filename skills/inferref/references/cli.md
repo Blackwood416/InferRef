@@ -16,8 +16,10 @@ differences unless `--first-failure` is passed.
   Silicon).
 - Install: `uv pip install -e ".[torch,dev,agent]"`. For MLX workflows install
   `inferref[mlx]` or `inferref[mlx-lm]` (Python 3.11 or newer; core stays
-  3.10+). The extras select `mlx` on macOS Apple Silicon, `mlx[cpu]` on Linux,
-  and `mlx` plus explicit `mlx-cpu` on Windows.
+  3.10+). The `mlx` extra selects `mlx` on macOS Apple Silicon, `mlx[cpu]` on
+  Linux, and `mlx` plus explicit `mlx-cpu` on Windows. The `mlx-lm` extra is
+  available on macOS and Linux only (upstream `mlx_lm` imports the POSIX-only
+  `resource` module on Windows).
 
 ## Trace lifecycle
 
@@ -77,12 +79,14 @@ resulting trace or testcase into the normal CLI/alignment flow.
   `bfloat16` preserved as raw uint16, automatic `QuantizedLinear`/
   `QuantizedEmbedding` affine attachment). Quantized traces use
   `format_version` `1.0`; plain traces use `0.1`. Module/region-level only (no
-  op-level `mlx.core` interception); `granularity="module"` is currently an
-  alias of region selection.
+  op-level `mlx.core` interception); `granularity="region"` keeps nested
+  container regions, while `granularity="module"` captures `WholeModel` plus
+  flat leaf modules only.
 - `trace_mlx_lm_step(model, prompt_tokens, *, cache=None, output_dir, ...)` -
-  guarded `mlx-lm` prefill/decode step helper. `mlx_lm` currently cannot import
-  on Windows because upstream imports the POSIX-only `resource` module; the
-  helper raises clear platform guidance.
+  guarded `mlx-lm` prefill/decode step helper. `mlx_lm` cannot import on native
+  Windows because upstream imports the POSIX-only `resource` module; the
+  `inferref[mlx-lm]` extra is macOS/Linux only and the helper raises clear
+  platform guidance on Windows.
 - Offline MLX affine importer: `inferref.quantization.importers.mlx` exposes
   `unpack_mlx_uint32_weight`, `import_mlx_affine_weight`,
   `import_mlx_affine_linear_testcase`, and `read_safetensors` (lazy exports

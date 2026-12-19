@@ -281,9 +281,11 @@ mlx = [
 mlx-lm = [
     "mlx-lm>=0.30; sys_platform == 'darwin'",
     "mlx-lm[cpu]>=0.30; sys_platform == 'linux'",
-    "mlx-lm>=0.30; sys_platform == 'win32'",
 ]
 ```
+
+The `mlx-lm` extra intentionally omits Windows: upstream `mlx_lm` imports the
+POSIX-only `resource` module and cannot load on native Windows (0.14.1).
 
 Reason for the Windows deviation from the parent spec snippet: PyPI
 `mlx==0.33.0` wheel metadata declares `mlx-cpu` only for
@@ -296,7 +298,8 @@ default; tests must skip cleanly when mlx is unavailable).
 
 ### 9.2 `inferref/frontend/mlx/convert.py`
 
-- Always materialize with `mx.eval` before numpy conversion.
+- Always materialize with `mx.eval` before numpy conversion, including the
+  lazy `view(uint16)` array created for `bfloat16` (0.14.1).
 - `to_numpy` / `materialize_array` returns `(numpy_array, inferref_dtype)`:
   - float32/float16/uint8/uint32/int32/int64/bool -> matching numpy dtype and
     InferRef dtype name;
@@ -312,8 +315,11 @@ default; tests must skip cleanly when mlx is unavailable).
 
 - Public API:
   `compile_mlx_step_trace(model, inputs, *, output_dir, step_id="step", output_name="output", granularity="region", include_leaf_quantization=True, layer_pattern=DECODER_LAYER_PATTERN, model_name="unknown", seed=None, mx=None) -> TracePackage`.
-  `granularity` accepts `"region"` or `"module"` (currently equivalent
-  module/region selection; recorded as an alias, not an op-level split).
+  `granularity` accepts `"region"` or `"module"`. `"region"` (default)
+  captures `WholeModel` plus nested `TransformerBlock`/`Attention`/`MLP`
+  container spans and leaf modules. `"module"` captures `WholeModel` plus flat
+  leaf modules only, skipping intermediate container spans (effective since
+  0.14.1; previously an alias of `"region"`).
 - Module/region capture only (no `mlx.core` op interception):
   - discover modules via `model.named_modules()` (raise
     `HierarchicalTraceError` if absent/empty or no layer path matches
@@ -330,8 +336,10 @@ default; tests must skip cleanly when mlx is unavailable).
   - intercept calls by temporarily replacing `__call__` on each distinct
     module class with a dispatcher keyed by module identity (instance
     `__call__` assignment does not intercept Python special-method lookup);
-    restore every patched class in `try/finally`. Re-entrant calls use a
-    per-path stack.
+    the dispatcher only captures when `type(module) is cls`, so a subclass
+    calling `super().__call__` is not double-captured when a base-class sibling
+    is also selected (0.14.1); restore every patched class in `try/finally`.
+    Re-entrant calls use a per-path stack.
   - call `mx.eval` at captured module boundaries (inputs on enter, outputs on
     exit) so lazy graphs do not accumulate; fake-MLX tests assert eval was
     called at region boundaries.

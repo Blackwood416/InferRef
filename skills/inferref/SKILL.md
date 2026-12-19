@@ -129,11 +129,14 @@ For standalone workflows or multi-step chains:
   The module includes a minimal numpy/stdlib `read_safetensors` reader.
 - Trace an MLX model with `compile_mlx_step_trace` (module/region-level only,
   no op-level `mlx.core` interception; synthetic `mlx.<kind>.module` operators;
-  `bfloat16` preserved as raw uint16; `QuantizedLinear`/`QuantizedEmbedding`
-  auto-attach MLX affine descriptors; quantized trace `format_version` `1.0`,
-  plain `0.1`). `trace_mlx_lm_step` wraps one mlx-lm prefill/decode step and
-  raises clear guidance on Windows, where upstream `mlx_lm` imports the
-  POSIX-only `resource` module.
+  `granularity="region"` keeps nested region hierarchy, `granularity="module"`
+  emits `WholeModel` plus flat leaf modules only; `bfloat16` preserved as raw
+  uint16; `QuantizedLinear`/`QuantizedEmbedding` auto-attach MLX affine
+  descriptors; quantized trace `format_version` `1.0`, plain `0.1`).
+  `trace_mlx_lm_step` wraps one mlx-lm prefill/decode step and raises clear
+  guidance on Windows, where upstream `mlx_lm` imports the POSIX-only
+  `resource` module; the `inferref[mlx-lm]` extra is available on macOS/Linux
+  only.
 - Feed the resulting trace into `inferref align init` like any other trace.
 
 ## 0.14 contract quick reference
