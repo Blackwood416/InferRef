@@ -96,6 +96,10 @@ class FakeMx:
     def default_device(self):
         return self.device
 
+    def array(self, data, dtype=None):
+        values = np.asarray(data, dtype=dtype)
+        return FakeArray(values, str(values.dtype))
+
 
 class FakeModule:
     def __init__(self) -> None:
@@ -820,14 +824,20 @@ def test_lazy_exports_raise_guidance_when_mlx_missing(monkeypatch) -> None:
     assert callable(mlx_pkg.to_numpy)
 
 
-def test_trace_mlx_lm_step_fake_prefill_and_decode(tmp_path, monkeypatch) -> None:
-    import types
-
+def test_trace_mlx_lm_step_fake_prefill_and_decode_without_mlx_lm(
+    tmp_path, monkeypatch
+) -> None:
     from inferref.frontend.mlx import mlx_lm
 
-    fake_mlx_lm = types.ModuleType("mlx_lm")
-    fake_mlx_lm.__version__ = "0.0-fake"
-    monkeypatch.setitem(sys.modules, "mlx_lm", fake_mlx_lm)
+    real_import = builtins.__import__
+
+    def blocked_import(name, *args, **kwargs):
+        if name == "mlx_lm" or name.startswith("mlx_lm."):
+            raise ModuleNotFoundError("No module named 'resource'", name="resource")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "mlx_lm", raising=False)
+    monkeypatch.setattr(builtins, "__import__", blocked_import)
 
     class TinyLm(FakeModule):
         def __init__(self) -> None:
@@ -861,6 +871,7 @@ def test_trace_mlx_lm_step_fake_prefill_and_decode(tmp_path, monkeypatch) -> Non
     assert validate_package(package, check_payloads=True) == []
     assert "WholeModel@prefill" in [region.name for region in package.regions]
     assert model.received_cache is None
+    assert model.received_inputs is tokens
 
     cache = object()
     decode_tokens = FakeArray(np.zeros((1, 1), dtype=np.int32), "int32")
@@ -878,26 +889,96 @@ def test_trace_mlx_lm_step_fake_prefill_and_decode(tmp_path, monkeypatch) -> Non
     assert "WholeModel@decode" in [region.name for region in decode.regions]
 
 
-def test_trace_mlx_lm_step_reports_platform_limitation(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize(
+    "tokens",
+    [[1, 2, 3], (1, 2, 3), []],
+    ids=["list-1d", "tuple-1d", "empty-list"],
+)
+def test_trace_mlx_lm_step_rejects_1d_or_empty_python_tokens(
+    tmp_path, tokens
+) -> None:
     from inferref.frontend.mlx import mlx_lm
 
-    real_import = builtins.__import__
-
-    def blocked_import(name, *args, **kwargs):
-        if name == "mlx_lm":
-            raise ModuleNotFoundError("No module named 'resource'", name="resource")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", blocked_import)
-    with pytest.raises(ImportError) as excinfo:
+    with pytest.raises(HierarchicalTraceError) as excinfo:
         mlx_lm.trace_mlx_lm_step(
             object(),
-            object(),
+            tokens,
             output_dir=tmp_path / "trace",
+            mx=FakeMx(),
         )
     message = str(excinfo.value)
-    assert "inferref[mlx-lm]" in message
-    assert "Windows" in message or "POSIX" in message
+    assert "2D" in message
+    assert "[batch, seq_len]" in message
+
+
+def test_trace_mlx_lm_step_rejects_ragged_2d_python_tokens(tmp_path) -> None:
+    from inferref.frontend.mlx import mlx_lm
+
+    with pytest.raises(
+        HierarchicalTraceError, match="rectangular 2D \\[batch, seq_len\\]"
+    ):
+        mlx_lm.trace_mlx_lm_step(
+            object(),
+            [[1, 2], [3, 4, 5]],
+            output_dir=tmp_path / "trace",
+            mx=FakeMx(),
+        )
+
+
+def test_trace_mlx_lm_step_rejects_1d_array_tokens(tmp_path) -> None:
+    from inferref.frontend.mlx import mlx_lm
+
+    tokens = FakeArray(np.array([1, 2, 3], dtype=np.int32), "int32")
+    with pytest.raises(HierarchicalTraceError, match=r"2D \[batch, seq_len\]"):
+        mlx_lm.trace_mlx_lm_step(
+            object(),
+            tokens,
+            output_dir=tmp_path / "trace",
+            mx=FakeMx(),
+        )
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [[[1, 2, 3, 4]], ((1, 2, 3, 4),)],
+    ids=["nested-list", "nested-tuple"],
+)
+def test_trace_mlx_lm_step_accepts_2d_nested_token_sequences(
+    tmp_path, tokens
+) -> None:
+    from inferref.frontend.mlx import mlx_lm
+
+    class TinyLm(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = FakeLayers(1, quantized=False)
+
+        def named_modules(self):
+            out = [("", self)]
+            for path, module in self.layers.named_modules():
+                out.append((f"layers.{path}" if path else "layers", module))
+            return out
+
+        def __call__(self, inputs, cache=None):
+            self.received_inputs = inputs
+            hidden = self.layers(FakeArray(np.ones((1, HIDDEN), dtype=np.float32)))
+            return hidden
+
+    model = TinyLm()
+    package = mlx_lm.trace_mlx_lm_step(
+        model,
+        tokens,
+        output_dir=tmp_path / "trace",
+        step_id="prefill",
+        mx=FakeMx(),
+    )
+    assert validate_package(package, check_payloads=True) == []
+    assert isinstance(model.received_inputs, FakeArray)
+    assert model.received_inputs.dtype == "int32"
+    assert model.received_inputs.shape == (1, 4)
+    np.testing.assert_array_equal(
+        np.asarray(model.received_inputs), np.array([[1, 2, 3, 4]], dtype=np.int32)
+    )
 
 
 def test_layers_without_recognized_leaf_ops_raises(tmp_path) -> None:
@@ -1004,6 +1085,251 @@ def test_quantized_embedding_maps_to_embedding_and_attaches_quantization(
     assert len(quantized) == 1
     assert quantized[0].quantization.scheme == "mlx-affine-uint4/v1"
     assert validate_package(package, check_payloads=True) == []
+
+
+def _quantized_embedding(vocab: int = 8, dims: int = 64) -> FakeModule:
+    class QuantizedEmbedding(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bits = 4
+            self.group_size = 32
+            self.mode = "affine"
+            rng = np.random.default_rng(5)
+            logical = rng.integers(0, 16, size=(vocab, dims)).astype(np.uint32)
+            reshaped = logical.reshape(vocab, dims // 8, 8)
+            shifts = np.arange(8, dtype=np.uint32) * np.uint32(4)
+            packed = np.sum(reshaped << shifts, axis=-1, dtype=np.uint32).astype(
+                np.uint32
+            )
+            self.weight = FakeArray(packed)
+            self.scales = FakeArray(
+                rng.normal(size=(vocab, dims // 32)).astype(np.float32)
+            )
+            self.biases = FakeArray(
+                rng.normal(size=(vocab, dims // 32)).astype(np.float32)
+            )
+            self.lookup_calls = 0
+            self.as_linear_calls = 0
+
+        def __call__(self, indices):
+            self.lookup_calls += 1
+            rows = int(np.asarray(indices).shape[0])
+            return FakeArray(np.zeros((rows, dims), dtype=np.float32))
+
+        def as_linear(self, hidden):
+            self.as_linear_calls += 1
+            shape = (*np.asarray(hidden).shape[:-1], vocab)
+            return FakeArray(np.zeros(shape, dtype=np.float32))
+
+    return QuantizedEmbedding()
+
+
+def test_tied_quantized_embedding_as_linear_is_captured_and_shares_quantization(
+    tmp_path,
+) -> None:
+    embed = _quantized_embedding()
+    original_as_linear = type(embed).__dict__["as_linear"]
+    original_call = type(embed).__dict__["__call__"]
+
+    class TiedModel(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = self.register("embed_tokens", embed)
+
+        def __call__(self, indices):
+            hidden = self.embed_tokens(indices)
+            return self.embed_tokens.as_linear(hidden)
+
+    model = TiedModel()
+    indices = FakeArray(np.array([0, 1], dtype=np.int32), "int32")
+    package = compile_mlx_step_trace(
+        model,
+        indices,
+        output_dir=tmp_path / "trace",
+        step_id="prefill",
+        mx=FakeMx(),
+    )
+    assert validate_package(package, check_payloads=True) == []
+    assert embed.lookup_calls == 1
+    assert embed.as_linear_calls == 1
+
+    names = [region.name for region in package.regions]
+    assert "Embedding@embed_tokens" in names
+    assert "QuantizedLinear@embed_tokens.as_linear" in names
+
+    operators = list(package.graph.ops_in_execution_order())
+    assert [op.op for op in operators] == ["Embedding", "QuantizedLinear"]
+    embedding_op, as_linear_op = operators
+    assert package.module_path(as_linear_op.module_stack) == "embed_tokens"
+    assert embedding_op.result.value_id == as_linear_op.positional_args[0].value_id
+    weight_id = embedding_op.positional_args[1].value_id
+    assert as_linear_op.positional_args[1].value_id == weight_id
+
+    quantized = [
+        value for value in package.graph.values if value.quantization is not None
+    ]
+    assert len(quantized) == 1
+    weight = quantized[0]
+    assert weight.id == weight_id
+    assert weight.qualified_name == "embed_tokens.weight"
+    assert weight.dtype == "uint4"
+    assert weight.shape == (8, 64)
+    spec = weight.quantization
+    assert spec.scheme == "mlx-affine-uint4/v1"
+    assert spec.logical_shape == (8, 64)
+    assert spec.parameter_shape == (8, 2)
+    assert spec.group_size == 32
+    assert package.graph.value(spec.scale_value_id).qualified_name == (
+        "embed_tokens.scales"
+    )
+    assert package.graph.value(spec.bias_value_id).qualified_name == (
+        "embed_tokens.biases"
+    )
+
+    # Class-level patches are restored after compile and the method still works.
+    assert type(embed).__dict__["as_linear"] is original_as_linear
+    assert type(embed).__dict__["__call__"] is original_call
+    embed.as_linear(FakeArray(np.zeros((2, 64), dtype=np.float32)))
+    assert embed.as_linear_calls == 2
+
+
+def test_plain_embedding_as_linear_is_captured_as_lmhead(tmp_path) -> None:
+    class Embedding(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = FakeArray(np.zeros((8, 64), dtype=np.float32))
+
+        def __call__(self, indices):
+            rows = int(np.asarray(indices).shape[0])
+            return FakeArray(np.zeros((rows, 64), dtype=np.float32))
+
+        def as_linear(self, hidden):
+            shape = (*np.asarray(hidden).shape[:-1], 8)
+            return FakeArray(np.zeros(shape, dtype=np.float32))
+
+    embed = Embedding()
+    original_as_linear = type(embed).__dict__["as_linear"]
+
+    class TiedModel(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = self.register("embed_tokens", embed)
+
+        def __call__(self, indices):
+            hidden = self.embed_tokens(indices)
+            return self.embed_tokens.as_linear(hidden)
+
+    package = compile_mlx_step_trace(
+        TiedModel(),
+        FakeArray(np.array([0, 1], dtype=np.int32), "int32"),
+        output_dir=tmp_path / "trace",
+        step_id="prefill",
+        mx=FakeMx(),
+    )
+    assert validate_package(package, check_payloads=True) == []
+    names = [region.name for region in package.regions]
+    assert "Embedding@embed_tokens" in names
+    assert "LMHead@embed_tokens.as_linear" in names
+    operators = list(package.graph.ops_in_execution_order())
+    assert [op.op for op in operators] == ["Embedding", "LMHead"]
+    assert all(value.quantization is None for value in package.graph.values)
+    assert type(embed).__dict__["as_linear"] is original_as_linear
+
+
+def test_multi_input_quantized_leaf_fails_closed(tmp_path) -> None:
+    class QuantizedSwitchLinear(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bits = 4
+            self.group_size = 32
+            self.mode = "affine"
+            rng = np.random.default_rng(11)
+            self.weight = FakeArray(
+                rng.integers(0, 2**31, size=(4, 4), dtype=np.uint32)
+            )
+            self.scales = FakeArray(
+                rng.normal(size=(4, 1)).astype(np.float32)
+            )
+            self.biases = FakeArray(
+                rng.normal(size=(4, 1)).astype(np.float32)
+            )
+            self.forward_calls = 0
+
+        def __call__(self, x, indices):
+            self.forward_calls += 1
+            return FakeArray(np.asarray(x, dtype=np.float32))
+
+    switch = QuantizedSwitchLinear()
+    original_call = type(switch).__dict__["__call__"]
+
+    class Model(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.switch = self.register("switch", switch)
+
+        def __call__(self, x, indices):
+            return self.switch(x, indices)
+
+    x = FakeArray(np.ones((2, 32), dtype=np.float32))
+    indices = FakeArray(np.array([0, 1], dtype=np.int32), "int32")
+    with pytest.raises(HierarchicalTraceError, match="multi-input") as excinfo:
+        compile_mlx_step_trace(
+            Model(),
+            [x, indices],
+            output_dir=tmp_path / "trace",
+            mx=FakeMx(),
+        )
+    message = str(excinfo.value)
+    assert "2 tensor inputs" in message
+    assert "QuantizedSwitchLinear" in message
+    assert switch.forward_calls == 1
+    assert type(switch).__dict__["__call__"] is original_call
+
+
+def test_3d_expert_stack_quantized_leaf_fails_closed(tmp_path) -> None:
+    class QuantizedSwitchLinear(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bits = 4
+            self.group_size = 32
+            self.mode = "affine"
+            rng = np.random.default_rng(12)
+            self.weight = FakeArray(
+                rng.integers(0, 2**31, size=(2, 4, 4), dtype=np.uint32)
+            )
+            self.scales = FakeArray(
+                rng.normal(size=(2, 4, 1)).astype(np.float32)
+            )
+            self.biases = FakeArray(
+                rng.normal(size=(2, 4, 1)).astype(np.float32)
+            )
+            self.forward_calls = 0
+
+        def __call__(self, x, indices):
+            self.forward_calls += 1
+            return FakeArray(np.asarray(x, dtype=np.float32))
+
+    switch = QuantizedSwitchLinear()
+
+    class Model(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.switch = self.register("switch", switch)
+
+        def __call__(self, x, indices):
+            return self.switch(x, indices)
+
+    x = FakeArray(np.ones((2, 32), dtype=np.float32))
+    indices = FakeArray(np.array([0, 1], dtype=np.int32), "int32")
+    with pytest.raises(HierarchicalTraceError, match=r"rank 2 \(2D\)") as excinfo:
+        compile_mlx_step_trace(
+            Model(),
+            [x, indices],
+            output_dir=tmp_path / "trace",
+            mx=FakeMx(),
+        )
+    assert "multi-expert/MoE" in str(excinfo.value)
+    assert switch.forward_calls == 0
 
 
 def test_granularity_region_and_module_produce_distinct_regions(tmp_path) -> None:

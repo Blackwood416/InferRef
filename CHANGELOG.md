@@ -3,6 +3,66 @@
 User-facing changes belong here. Historical implementation evidence remains in
 [development status](docs/dev/status/README.md).
 
+## 0.14.2 — 2026-12-19
+
+Patch release hardening real-checkpoint integration and engine parity for the
+0.14 MLX affine importer and frontend. Wire formats and schema/contract
+versions are unchanged from 0.14.1.
+
+### Fixed
+
+- **Safetensors standard dtypes**: `read_safetensors` validates offsets, exact
+  byte lengths and non-overlap for every standard safetensors dtype (`BOOL`,
+  `U8`/`I8`/`F8_E5M2`/`F8_E4M3`, `I16`/`U16`/`F16`/`BF16`, `I32`/`U32`/`F32`,
+  `I64`/`U64`/`F64`) while enforcing the supported selected-dtype set only on
+  tensors actually selected. Unselected `I64`/`BOOL`/etc. tensors no longer
+  break real `mlx-community/*` imports; unsupported selected dtypes and
+  corrupt unselected offsets still fail closed. Returned arrays are owned
+  writable copies.
+- **Native parameter dtypes**: `import_mlx_affine_weight` and
+  `import_mlx_affine_linear_testcase` preserve the native `float32`,
+  `float16`, or `bfloat16` (uint16 carrier) wire dtype of `scales` and
+  `biases` in `ImportedQuantization` and the saved `v0.4` TestCase, while
+  still decoding to `float32` for finite validation and producing
+  bit-identical reference outputs.
+- **`trace_mlx_lm_step` without `mlx_lm`**: the helper no longer imports
+  `mlx_lm`; it works on Windows `mlx-cpu` and anywhere a caller supplies a
+  compatible model. `prompt_tokens` now requires 2D `[batch, seq_len]` arrays
+  or nested integer sequences; 1D/empty Python sequences and non-2D arrays
+  fail closed with `HierarchicalTraceError`. The `mlx-lm` extra remains
+  macOS/Linux only because upstream `mlx_lm` imports POSIX-only `resource`.
+- **Tied embeddings**: the MLX hierarchical tracer now intercepts callable
+  `as_linear` on selected `Embedding`/`QuantizedEmbedding` modules, emitting a
+  distinct leaf operator (`LMHead`, or `QuantizedLinear` when quantized) and
+  `<embed_path>.as_linear` region span that reuses the embedding module's
+  attached quantization descriptor/weight values, and restores the class patch
+  afterwards.
+- **MoE fail-closed**: multi-input quantized leaves (for example
+  `QuantizedSwitchLinear(x, indices)`) and non-2D expert-stack weights now
+  fail closed with `HierarchicalTraceError` instead of silently dropping extra
+  inputs.
+- **Bounded-memory unpack**: `unpack_mlx_uint32_weight` pre-allocates the
+  `uint8` output and unpacks in bounded chunks (`_UNPACK_CHUNK_BYTES = 16 MiB`)
+  to avoid the `8x` temporary `uint32` memory spike, with bit-identical
+  results.
+- **Consistent reference aliases**: added
+  `linear_mlx_affine_w4a16_reference`,
+  `linear_mlx_affine_w4a16_bf16_reference`,
+  `linear_mlx_affine_w8a16_reference` and
+  `linear_mlx_affine_w8a16_bf16_reference` as lazy-exported aliases for the
+  existing `mlx_affine_linear_*` helpers.
+- **Reference-mode guidance**: documented FP32 Mathematical Reference vs MLX
+  Native Execution Reference semantics and tolerance calibration for fused
+  FP16/BF16 dequant + FP32 DPAS kernels in the 0.14 MLX affine contract §12.
+
+### Tests
+
+- Added fake-MLX unit regressions for `trace_mlx_lm_step` without `mlx_lm`,
+  2D token validation, tied `embed_tokens.as_linear` capture/restoration, and
+  MoE multi-input/non-2D fail-closed behavior; real-MLX integration coverage
+  for `trace_mlx_lm_step` on Windows; importer tests for standard safetensors
+  dtypes, native parameter dtypes, and chunked unpack; alias identity checks.
+
 ## 0.14.1 — 2026-12-19
 
 Patch release hardening the 0.14.0 MLX frontend and packaging. Wire formats

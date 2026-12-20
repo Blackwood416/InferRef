@@ -166,8 +166,16 @@ result = import_mlx_affine_linear_testcase(
 ```
 
 The imported testcase carries a stable `mlx-affine-importer[:prefix]` origin
-and binds the matching `linear/mlx-affine-*` contract. The same functions are
-lazily exported from `inferref.quantization`.
+and binds the matching `linear/mlx-affine-*` contract. Imported results and the
+saved v0.4 quantization parameters preserve native `float32`/`float16`/
+`bfloat16` scale/bias wire dtypes; `read_safetensors` validates offsets for all
+standard safetensors dtypes while only requiring supported dtypes on selected
+tensors; `unpack_mlx_uint32_weight` unpacks large weights in bounded chunks.
+The same functions are lazily exported from `inferref.quantization`, together
+with the consistent aliases `linear_mlx_affine_w4a16_reference`,
+`linear_mlx_affine_w4a16_bf16_reference`,
+`linear_mlx_affine_w8a16_reference` and
+`linear_mlx_affine_w8a16_bf16_reference` for the `mlx_affine_linear_*` helpers.
 
 Trace an MLX model at module/region level (no op-level `mlx.core`
 interception; synthetic `mlx.<kind>.module` operators; `bfloat16` preserved as
@@ -186,9 +194,21 @@ package = compile_mlx_step_trace(
 )
 ```
 
-`trace_mlx_lm_step` wraps one `mlx-lm` prefill or decode step. It requires
-`inferref[mlx-lm]` (macOS/Linux only) and raises clear platform guidance on
-Windows, where upstream `mlx_lm` imports the POSIX-only `resource` module.
+Tied embeddings that call `embed_tokens.as_linear(h)` capture the final
+projection as a distinct `LMHead`/`QuantizedLinear` leaf and
+`<embed_path>.as_linear` region span that reuses the embedding quantization.
+Multi-input quantized leaves (for example MoE `QuantizedSwitchLinear(x,
+indices)`) and non-2D expert-stack weights fail closed with
+`HierarchicalTraceError` instead of dropping inputs; dedicated MoE quantized
+ops are deferred to 0.15.
+
+`trace_mlx_lm_step` wraps one `mlx-lm`-compatible prefill or decode step for a
+caller-supplied model without importing `mlx_lm`, so it works on Windows
+`mlx-cpu` as well as macOS/Linux. `prompt_tokens` must be 2D
+`[batch, seq_len]` (array or nested integer sequence); 1D/empty sequences and
+non-2D arrays fail closed. The upstream `mlx_lm` package and the
+`inferref[mlx-lm]` extra remain macOS/Linux only because upstream imports the
+POSIX-only `resource` module.
 Use `granularity="region"` for nested container regions or
 `granularity="module"` for `WholeModel` plus flat leaf modules only. Feed the
 resulting trace into the normal alignment loop:
@@ -199,6 +219,14 @@ inferref align plan alignment/ --json
 inferref align run alignment/ --boundary region:1 --json
 inferref align narrow alignment/ --json
 ```
+
+For tolerance decisions, remember InferRef has two MLX reference modes: the
+FP32 Mathematical Reference (offline importer, `reference.py`, C++
+`quantization.hpp`) for kernel math and bit-exact parity, and the MLX Native
+Execution Reference (live frontend trace) for framework behavior and real
+checkpoint parity. Compare fused FP16/BF16 dequant + FP32 DPAS kernels with
+empirically calibrated ULP-aware tolerances rather than bit-exact equality
+against the wrong mode; see the MLX affine contract §12.
 
 ## 7. Evaluation MCP alignment and verify loop
 

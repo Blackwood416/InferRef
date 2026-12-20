@@ -614,6 +614,29 @@ def test_mlx_feature_tokens_and_registry_validation() -> None:
                 validate_registry(mutated)
 
 
+def test_mlx_reference_aliases_match_original_helpers() -> None:
+    from inferref import quantization
+    from inferref.quantization import reference
+
+    pairs = (
+        ("linear_mlx_affine_w4a16_reference", "mlx_affine_linear_w4a16"),
+        (
+            "linear_mlx_affine_w4a16_bf16_reference",
+            "mlx_affine_linear_w4a16_bf16",
+        ),
+        ("linear_mlx_affine_w8a16_reference", "mlx_affine_linear_w8a16"),
+        (
+            "linear_mlx_affine_w8a16_bf16_reference",
+            "mlx_affine_linear_w8a16_bf16",
+        ),
+    )
+    for alias, original in pairs:
+        assert alias in quantization.__all__
+        assert getattr(reference, alias) is getattr(reference, original)
+        assert getattr(quantization, alias) is getattr(reference, original)
+        assert getattr(quantization, alias) is getattr(quantization, original)
+
+
 def test_mlx_helpers_lazy_exports_keep_quantization_import_stdlib_only() -> None:
     code = '''
 import sys

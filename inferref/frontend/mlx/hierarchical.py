@@ -118,6 +118,7 @@ class _Selection:
     module_id: int
     module_stack: tuple[int, ...]
     leaf_kind: str | None = None
+    quant_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -505,33 +506,56 @@ def _select_modules(
 
 
 class _ModuleDispatcher:
-    """Temporarily patches each selected module class's ``__call__``."""
+    """Temporarily patches each selected module class's ``__call__``/``as_linear``."""
 
     def __init__(self, capture: _StepCapture, selections: list[_Selection]) -> None:
         self._capture = capture
         self._by_id = {id(selection.module): selection for selection in selections}
+        self._as_linear_selections: dict[int, _Selection] = {}
         self._patched: list[tuple[type, bool, Any]] = []
+        self._patched_as_linear: list[tuple[type, bool, Any]] = []
 
     def attach(self) -> None:
         classes: dict[type, tuple[bool, Any]] = {}
+        as_linear_classes: dict[type, tuple[bool, Any]] = {}
         for selection in self._by_id.values():
             cls = type(selection.module)
-            if cls in classes:
+            if cls not in classes:
+                had_own = "__call__" in cls.__dict__
+                original = next(
+                    (
+                        base.__dict__["__call__"]
+                        for base in cls.__mro__
+                        if "__call__" in base.__dict__
+                    ),
+                    None,
+                )
+                if not callable(original):
+                    raise HierarchicalTraceError(
+                        f"module class {cls.__name__} has no callable __call__"
+                    )
+                classes[cls] = (had_own, original)
+            if selection.leaf_kind != EMBEDDING:
                 continue
-            had_own = "__call__" in cls.__dict__
-            original = next(
+            as_linear_original = next(
                 (
-                    base.__dict__["__call__"]
+                    base.__dict__["as_linear"]
                     for base in cls.__mro__
-                    if "__call__" in base.__dict__
+                    if "as_linear" in base.__dict__
                 ),
                 None,
             )
-            if not callable(original):
-                raise HierarchicalTraceError(
-                    f"module class {cls.__name__} has no callable __call__"
-                )
-            classes[cls] = (had_own, original)
+            if not callable(as_linear_original):
+                continue
+            self._as_linear_selections[id(selection.module)] = (
+                self._make_as_linear_selection(selection)
+            )
+            if cls in as_linear_classes:
+                continue
+            as_linear_classes[cls] = (
+                "as_linear" in cls.__dict__,
+                as_linear_original,
+            )
         try:
             for cls, (had_own, original) in classes.items():
                 dispatcher = self._make_dispatcher(cls, original)
@@ -542,9 +566,35 @@ class _ModuleDispatcher:
                         f"cannot intercept module class {cls.__name__}: {exc}"
                     ) from exc
                 self._patched.append((cls, had_own, original))
+            for cls, (had_own, original) in as_linear_classes.items():
+                dispatcher = self._make_as_linear_dispatcher(cls, original)
+                try:
+                    cls.as_linear = dispatcher
+                except (AttributeError, TypeError) as exc:
+                    raise HierarchicalTraceError(
+                        f"cannot intercept as_linear on module class {cls.__name__}: {exc}"
+                    ) from exc
+                self._patched_as_linear.append((cls, had_own, original))
         except BaseException:
             self.detach()
             raise
+
+    def _make_as_linear_selection(self, selection: _Selection) -> _Selection:
+        module = selection.module
+        quantized = (
+            self._capture.include_leaf_quantization and _looks_quantized(module)
+        )
+        leaf_kind = QUANTIZED_LINEAR if quantized else LMHEAD
+        path = f"{selection.path}.as_linear" if selection.path else "as_linear"
+        return _Selection(
+            path=path,
+            kind=leaf_kind,
+            module=module,
+            module_id=selection.module_id,
+            module_stack=selection.module_stack,
+            leaf_kind=leaf_kind,
+            quant_path=selection.path,
+        )
 
     def _make_dispatcher(self, cls: type, original: Any) -> Any:
         capture = self._capture
@@ -563,7 +613,34 @@ class _ModuleDispatcher:
 
         return __call__
 
+    def _make_as_linear_dispatcher(self, cls: type, original: Any) -> Any:
+        capture = self._capture
+        by_id = self._by_id
+        as_linear_selections = self._as_linear_selections
+
+        def as_linear(module: Any, *args: Any, **kwargs: Any) -> Any:
+            if type(module) is not cls:
+                return original(module, *args, **kwargs)
+            selection = by_id.get(id(module))
+            if selection is None:
+                return original(module, *args, **kwargs)
+            derived = as_linear_selections.get(id(module))
+            if derived is None:
+                return original(module, *args, **kwargs)
+            return capture.invoke(derived, module, original, args, kwargs)
+
+        return as_linear
+
     def detach(self) -> None:
+        while self._patched_as_linear:
+            cls, had_own, original = self._patched_as_linear.pop()
+            if had_own:
+                cls.as_linear = original
+            else:
+                try:
+                    delattr(cls, "as_linear")
+                except AttributeError:
+                    pass
         while self._patched:
             cls, had_own, original = self._patched.pop()
             if had_own:
@@ -629,7 +706,13 @@ class _StepCapture:
                 and _looks_quantized(module)
             ):
                 quant = _prepare_quantized_leaf(
-                    selection.path, module, self.adapter, self.table
+                    selection.quant_path
+                    if selection.quant_path is not None
+                    else selection.path,
+                    module,
+                    self.adapter,
+                    self.table,
+                    leaf_kind=selection.leaf_kind,
                 )
         frame = _Frame(
             sel=selection,
@@ -692,6 +775,14 @@ class _StepCapture:
                 raise HierarchicalTraceError(
                     f"quantized leaf {selection.path!r} received no tensor input"
                 )
+            if len(frame.input_ids) != 1:
+                raise HierarchicalTraceError(
+                    f"quantized leaf {selection.path!r} received "
+                    f"{len(frame.input_ids)} tensor inputs; multi-input quantized "
+                    "modules (such as MoE QuantizedSwitchLinear / "
+                    "QuantizedGatherMM) are not yet supported as QuantizedLinear "
+                    "leaves"
+                )
             positional = (
                 TensorRef(frame.input_ids[0]),
                 TensorRef(frame.quant.weight_id),
@@ -723,7 +814,12 @@ def _qualified_name(path: str, attribute: str) -> str:
 
 
 def _prepare_quantized_leaf(
-    path: str, module: Any, adapter: Any | None, table: _ValueTable
+    path: str,
+    module: Any,
+    adapter: Any | None,
+    table: _ValueTable,
+    *,
+    leaf_kind: str | None = None,
 ) -> _QuantizedLeaf:
     label = path or type(module).__name__
     bits = _safe_getattr(module, "bits")
@@ -770,6 +866,18 @@ def _prepare_quantized_leaf(
             f"quantized leaf {label!r}: packed weight dtype must be uint32, got "
             f"{weight_dtype!r}"
         )
+    if weight_np.ndim >= 1:
+        packed_logical_shape = (
+            *tuple(int(dim) for dim in weight_np.shape[:-1]),
+            int(weight_np.shape[-1]) * (32 // bits),
+        )
+        if leaf_kind == QUANTIZED_LINEAR and len(packed_logical_shape) != 2:
+            raise HierarchicalTraceError(
+                f"quantized leaf {label!r}: weight logical shape "
+                f"{packed_logical_shape} must be rank 2 (2D) "
+                "[out_features, in_features]; multi-expert/MoE quantized "
+                "leaves are not yet supported"
+            )
     try:
         codes = unpack_mlx_uint32_weight(weight_np, bits=bits)
     except ValueError as exc:
@@ -777,6 +885,12 @@ def _prepare_quantized_leaf(
             f"quantized leaf {label!r}: cannot unpack MLX affine weight: {exc}"
         ) from exc
     logical_shape = tuple(int(dim) for dim in codes.shape)
+    if leaf_kind == QUANTIZED_LINEAR and len(logical_shape) != 2:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: weight logical shape {logical_shape} must "
+            "be rank 2 (2D) [out_features, in_features]; multi-expert/MoE "
+            "quantized leaves are not yet supported"
+        )
     if not logical_shape or logical_shape[-1] % group_size != 0:
         raise HierarchicalTraceError(
             f"quantized leaf {label!r}: logical shape {logical_shape} is not "

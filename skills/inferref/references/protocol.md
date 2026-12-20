@@ -90,6 +90,20 @@ step embeds the complete adapter run record, `state_status` (`ok`,
 `state_dtype_mismatch`, `state_mismatch`), and input/output binding maps. Read
 `data.steps` to find the first non-pass step.
 
+## MLX frontend traces and errors
+
+`compile_mlx_step_trace` and `trace_mlx_lm_step` produce standard
+`TracePackage` artifacts that feed `inferref align init` and
+`inferref agent context` like any other trace; they are not separate protocol
+operations.
+Configuration errors (non-2D prompt tokens, multi-input or non-2D MoE
+quantized leaves) raise `HierarchicalTraceError` before an envelope is
+produced. Since 0.14.2 `trace_mlx_lm_step` does not import `mlx_lm` (it works
+on Windows `mlx-cpu` with a compatible model), and tied
+`embed_tokens.as_linear` calls are captured as a distinct `LMHead`/
+`QuantizedLinear` leaf. See the MLX affine contract §12 for reference-mode and
+tolerance guidance.
+
 ## MCP tool surface (15 tools)
 
 The full `inferref-mcp` server registers these 15 tools:
@@ -111,7 +125,7 @@ delta, first-failure movement, and neighbor regressions.
 
 ### Evaluation proxy boundary
 
-`evaluation_mcp.py` is a separate blind evaluation proxy. In 0.14 it exposes
+`evaluation_mcp.py` is a separate blind evaluation proxy. In 0.14.x it exposes
 12 tools: the 3 core tools (`inferref_capabilities`, `inferref_context`,
 `inferref_run_engine`) plus the 9 alignment and verification tools
 (`inferref_alignment_init`, `inferref_alignment_plan`,

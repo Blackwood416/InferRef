@@ -2,8 +2,8 @@
 
 Only ``mode="affine"`` MLX checkpoints with ``bits in (4, 8)`` and
 ``group_size in (32, 64, 128)`` are accepted. Packed weights are ``uint32``
-LSB-first codes; scales and biases are converted exactly to owned float32
-arrays (bfloat16 uses the uint16 carrier). No MLX, Torch or safetensors package
+LSB-first codes; scales and biases preserve their native float32, float16 or
+bfloat16 (uint16 carrier) wire dtype. No MLX, Torch or safetensors package
 is required, and inputs are never mutated.
 """
 
@@ -35,6 +35,24 @@ _MLX_PARAMETER_DTYPES = (
     np.dtype("uint16"),
 )
 
+_SAFETENSORS_ITEMSIZE: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
+
 _SAFETENSORS_DTYPES: dict[str, np.dtype] = {
     "F32": np.dtype("<f4"),
     "F16": np.dtype("<f2"),
@@ -44,11 +62,14 @@ _SAFETENSORS_DTYPES: dict[str, np.dtype] = {
     "I32": np.dtype("<i4"),
 }
 
+#: Chunk size for bounded-memory unpacking of large packed weight tensors.
+_UNPACK_CHUNK_BYTES = 16 * 1024 * 1024
+
 
 @dataclass(frozen=True)
 class _SafetensorsEntry:
     dtype_name: str
-    numpy_dtype: np.dtype
+    numpy_dtype: np.dtype | None
     shape: tuple[int, ...]
     data_offsets: tuple[int, int]
 
@@ -58,6 +79,8 @@ def unpack_mlx_uint32_weight(packed_u32: np.ndarray, *, bits: int) -> np.ndarray
 
     ``bits=4`` yields eight codes per word in ``[0, 15]``; ``bits=8`` yields
     four codes per word in ``[0, 255]``. The input array is never mutated.
+    Bounded-memory chunking assumes a C-contiguous input; a non-contiguous
+    view is materialised once as a contiguous copy before chunking.
     """
     if type(bits) is not int or bits not in _MLX_BITS:
         raise QuantizationError("MLX affine bits must be 4 or 8")
@@ -68,14 +91,43 @@ def unpack_mlx_uint32_weight(packed_u32: np.ndarray, *, bits: int) -> np.ndarray
     pack_factor = 32 // bits
     shifts = np.arange(pack_factor, dtype=np.uint32) * np.uint32(bits)
     mask = np.uint32((1 << bits) - 1)
-    codes = ((packed_u32[..., None] >> shifts) & mask).astype(np.uint8)
-    return np.ascontiguousarray(
-        codes.reshape(*packed_u32.shape[:-1], packed_u32.shape[-1] * pack_factor)
+    out_shape = (
+        *packed_u32.shape[:-1],
+        packed_u32.shape[-1] * pack_factor,
+    )
+    out = np.empty(out_shape, dtype=np.uint8)
+    columns = packed_u32.shape[-1]
+    if columns == 0 or out.size == 0:
+        return out
+    leading_count = math.prod(packed_u32.shape[:-1])
+    rows = np.ascontiguousarray(packed_u32).reshape(leading_count, columns)
+    out_rows = out.reshape(leading_count, columns * pack_factor)
+    row_bytes = columns * packed_u32.dtype.itemsize
+    chunk_rows = max(1, _UNPACK_CHUNK_BYTES // row_bytes)
+    for start in range(0, leading_count, chunk_rows):
+        chunk = rows[start : start + chunk_rows]
+        codes = ((chunk[..., None] >> shifts) & mask).astype(np.uint8)
+        out_rows[start : start + len(chunk)] = codes.reshape(
+            len(chunk), columns * pack_factor
+        )
+    return out
+
+
+def _parameter_wire_dtype(array: np.ndarray) -> str:
+    """Map a validated MLX parameter array to its InferRef wire dtype name."""
+    if array.dtype == np.dtype("uint16"):
+        return "bfloat16"
+    if array.dtype == np.dtype("float16"):
+        return "float16"
+    if array.dtype == np.dtype("float32"):
+        return "float32"
+    raise QuantizationError(
+        f"unsupported MLX affine parameter dtype {array.dtype.name!r}"
     )
 
 
-def _parameter_to_float32(array: np.ndarray, label: str) -> np.ndarray:
-    """Return an owned finite float32 copy, decoding uint16 bfloat16 carriers."""
+def _validate_mlx_parameter(array: np.ndarray, label: str) -> np.ndarray:
+    """Return an owned copy preserving the wire dtype after finite validation."""
     if not isinstance(array, np.ndarray) or array.dtype not in _MLX_PARAMETER_DTYPES:
         raise QuantizationError(
             f"MLX affine {label} must be a float32, float16 or bfloat16 "
@@ -85,12 +137,13 @@ def _parameter_to_float32(array: np.ndarray, label: str) -> np.ndarray:
         from inferref.tensor.dtype_numpy import bfloat16_bytes_to_float32
 
         decoded = bfloat16_bytes_to_float32(array)
-        result = np.array(decoded, dtype=np.float32, copy=True, order="C")
+    elif array.dtype == np.dtype("float16"):
+        decoded = array.astype(np.float32)
     else:
-        result = np.array(array, dtype=np.float32, copy=True, order="C")
-    if not np.all(np.isfinite(result)):
+        decoded = np.asarray(array, dtype=np.float32)
+    if not np.all(np.isfinite(decoded)):
         raise QuantizationError(f"MLX affine {label} must be finite")
-    return result
+    return np.array(array, copy=True, order="C")
 
 
 def _infer_mlx_affine_layout(
@@ -158,7 +211,9 @@ def import_mlx_affine_weight(
 
     ``mode`` must be exactly ``"affine"``. When ``bits``/``group_size`` are
     omitted, exactly one combination matching the packed weight and scales
-    shapes is required; ambiguous or unsupported layouts fail closed.
+    shapes is required; ambiguous or unsupported layouts fail closed. ``scales``
+    and ``biases`` keep their native float32, float16 or bfloat16 (uint16
+    carrier) wire dtype after finiteness validation.
     """
     if not isinstance(mode, str) or mode != "affine":
         raise QuantizationError(
@@ -175,8 +230,8 @@ def import_mlx_affine_weight(
     resolved_bits, resolved_group_size = _infer_mlx_affine_layout(
         weight, scales, bits=bits, group_size=group_size
     )
-    scales_f32 = _parameter_to_float32(scales, "scales")
-    biases_f32 = _parameter_to_float32(biases, "biases")
+    scales_checked = _validate_mlx_parameter(scales, "scales")
+    biases_checked = _validate_mlx_parameter(biases, "biases")
     codes = unpack_mlx_uint32_weight(weight, bits=resolved_bits)
     scheme = (
         "mlx-affine-uint4/v1"
@@ -198,8 +253,8 @@ def import_mlx_affine_weight(
         spec,
         codes,
         {
-            scale_value_id: scales_f32,
-            bias_value_id: biases_f32,
+            scale_value_id: scales_checked,
+            bias_value_id: biases_checked,
         },
     )
 
@@ -257,7 +312,7 @@ def _parse_safetensors_header(
                 "dtype, shape, and data_offsets"
             )
         dtype_name = meta["dtype"]
-        if not isinstance(dtype_name, str) or dtype_name not in _SAFETENSORS_DTYPES:
+        if not isinstance(dtype_name, str) or dtype_name not in _SAFETENSORS_ITEMSIZE:
             raise QuantizationError(
                 f"unsupported safetensors dtype {dtype_name!r} for {name!r}"
             )
@@ -283,8 +338,8 @@ def _parse_safetensors_header(
             raise QuantizationError(
                 f"safetensors data_offsets for {name!r} are out of bounds"
             )
-        numpy_dtype = _SAFETENSORS_DTYPES[dtype_name]
-        expected_nbytes = math.prod(shape) * numpy_dtype.itemsize
+        numpy_dtype = _SAFETENSORS_DTYPES.get(dtype_name)
+        expected_nbytes = math.prod(shape) * _SAFETENSORS_ITEMSIZE[dtype_name]
         if end - begin != expected_nbytes:
             raise QuantizationError(
                 f"safetensors data_offsets for {name!r} do not match dtype and shape"
@@ -316,9 +371,12 @@ def read_safetensors(
 ) -> dict[str, np.ndarray]:
     """Read a local ``.safetensors`` file with strict validation.
 
-    Supports ``F32``, ``F16``, ``BF16`` (returned as its uint16 carrier),
-    ``U32``, ``U8`` and ``I32``. Headers, shapes, offsets, bounds and overlaps
-    are validated before any payload is returned.
+    Header offsets, exact byte lengths and non-overlap are validated for every
+    standard safetensors dtype (``BOOL``, ``U8``/``I8``/``F8_E5M2``/``F8_E4M3``,
+    ``I16``/``U16``/``F16``/``BF16``, ``I32``/``U32``/``F32``, ``I64``/``U64``/
+    ``F64``). Selected tensors must use ``F32``, ``F16``, ``BF16`` (returned as
+    its uint16 carrier), ``U32``, ``U8`` or ``I32``; unsupported selected dtypes
+    fail closed. Returned arrays are owned writable copies.
     """
     if not isinstance(path, (str, os.PathLike)):
         raise QuantizationError("safetensors path must be a local file path")
@@ -353,6 +411,11 @@ def read_safetensors(
                         f"safetensors tensor {name!r} was not found"
                     )
                 entry = entries[name]
+                if entry.numpy_dtype is None:
+                    raise QuantizationError(
+                        f"unsupported safetensors dtype {entry.dtype_name!r} "
+                        f"for selected tensor {name!r}"
+                    )
                 begin, end = entry.data_offsets
                 handle.seek(data_start + begin)
                 blob = handle.read(end - begin)
@@ -360,9 +423,11 @@ def read_safetensors(
                     raise QuantizationError(
                         f"truncated safetensors tensor {name!r}"
                     )
-                result[name] = np.frombuffer(
-                    blob, dtype=entry.numpy_dtype
-                ).reshape(entry.shape)
+                result[name] = (
+                    np.frombuffer(blob, dtype=entry.numpy_dtype)
+                    .reshape(entry.shape)
+                    .copy()
+                )
             return result
     except QuantizationError:
         raise
@@ -428,7 +493,9 @@ def import_mlx_affine_linear_testcase(
     biases)`` or as a local ``.safetensors`` path (passed as ``weight`` or
     ``safetensors_path``) plus a ``layer_prefix`` selecting
     ``<prefix>.{weight,scales,biases}``. The reference output is computed with
-    the matching ``mlx_affine_linear_w{4,8}a16{,_bf16}`` helper.
+    the matching ``mlx_affine_linear_w{4,8}a16{,_bf16}`` helper. Saved ``v0.4``
+    quantization parameters preserve the native float32/float16/bfloat16 wire
+    dtype of ``scales`` and ``biases``.
     """
     if not isinstance(x_dtype, str) or x_dtype not in ("float16", "bfloat16"):
         raise QuantizationError("MLX affine testcase x_dtype must be 'float16' or 'bfloat16'")
@@ -555,7 +622,10 @@ def import_mlx_affine_linear_testcase(
             (spec.bias_value_id, bias_qname),
         ):
             rel = f"tensors/v{value_id}.irtensor"
-            codec.write_array(root / rel, imported.parameters[value_id])
+            parameter = imported.parameters[value_id]
+            codec.write_array(
+                root / rel, parameter, dtype=_parameter_wire_dtype(parameter)
+            )
             payloads[value_id] = rel
             roles[value_id] = "parameter"
             qualified[value_id] = qname

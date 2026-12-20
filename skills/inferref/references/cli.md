@@ -77,23 +77,37 @@ resulting trace or testcase into the normal CLI/alignment flow.
   record a module/region-level `TracePackage` (synthetic
   `mlx.<kind>.module` operators, nested regions, `mx.eval` at boundaries,
   `bfloat16` preserved as raw uint16, automatic `QuantizedLinear`/
-  `QuantizedEmbedding` affine attachment). Quantized traces use
-  `format_version` `1.0`; plain traces use `0.1`. Module/region-level only (no
-  op-level `mlx.core` interception); `granularity="region"` keeps nested
-  container regions, while `granularity="module"` captures `WholeModel` plus
-  flat leaf modules only.
+  `QuantizedEmbedding` affine attachment, tied `embed_tokens.as_linear`
+  capture as a distinct `LMHead`/`QuantizedLinear` leaf sharing the embedding
+  quantization, and fail-closed multi-input/non-2D MoE quantized leaves).
+  Quantized traces use `format_version` `1.0`; plain traces use `0.1`.
+  Module/region-level only (no op-level `mlx.core` interception);
+  `granularity="region"` keeps nested container regions, while
+  `granularity="module"` captures `WholeModel` plus flat leaf modules only.
 - `trace_mlx_lm_step(model, prompt_tokens, *, cache=None, output_dir, ...)` -
-  guarded `mlx-lm` prefill/decode step helper. `mlx_lm` cannot import on native
-  Windows because upstream imports the POSIX-only `resource` module; the
-  `inferref[mlx-lm]` extra is macOS/Linux only and the helper raises clear
-  platform guidance on Windows.
+  `mlx-lm`-compatible prefill/decode step helper that wraps the caller-supplied
+  model without importing `mlx_lm`, so it works on Windows `mlx-cpu` as well as
+  macOS/Linux. `prompt_tokens` must be 2D `[batch, seq_len]` (array or nested
+  integer sequence); 1D/empty sequences and non-2D arrays fail closed. The
+  upstream `mlx_lm` package and the `inferref[mlx-lm]` extra remain macOS/Linux
+  only because upstream imports the POSIX-only `resource` module.
 - Offline MLX affine importer: `inferref.quantization.importers.mlx` exposes
   `unpack_mlx_uint32_weight`, `import_mlx_affine_weight`,
   `import_mlx_affine_linear_testcase`, and `read_safetensors` (lazy exports
   also from `inferref.quantization`). Pass explicit `bits`/`group_size` when
-  packed/scales shapes are ambiguous; ambiguity fails closed. The resulting
-  testcase uses a v0.4 contract and a stable `mlx-affine-importer[:prefix]`
-  origin.
+  packed/scales shapes are ambiguous; ambiguity fails closed. Imported results
+  and v0.4 testcases preserve native `float32`/`float16`/`bfloat16` scale/bias
+  wire dtypes; `unpack_mlx_uint32_weight` unpacks large weights in bounded
+  chunks; `read_safetensors` validates offsets for all standard safetensors
+  dtypes while only requiring supported dtypes on selected tensors. The
+  resulting testcase uses a v0.4 contract and a stable
+  `mlx-affine-importer[:prefix]` origin. Consistent aliases
+  `linear_mlx_affine_w4a16_reference`, `linear_mlx_affine_w4a16_bf16_reference`,
+  `linear_mlx_affine_w8a16_reference` and
+  `linear_mlx_affine_w8a16_bf16_reference` match the `mlx_affine_linear_*`
+  helpers. For fused kernels, calibrate tolerances between the FP32
+  Mathematical Reference and live MLX traces as documented in the MLX affine
+  contract §12.
 
 ## Agent operations
 

@@ -442,17 +442,70 @@ def test_qwen35_q_proj_region_trace_from_local_checkpoint(tmp_path: Path) -> Non
     np.testing.assert_allclose(dequantized, expected, rtol=2e-2, atol=2e-3)
 
 
-def test_trace_mlx_lm_step_platform_guard_on_windows(tmp_path: Path) -> None:
-    if sys.platform != "win32":
-        pytest.skip("Windows-only mlx-lm platform guard check")
+class _TinyLmLayer(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(4, 4, bias=False)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.proj(x)
+
+
+class _TinyLmLinearModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.layers = [_TinyLmLayer()]
+        self.received_inputs: mx.array | None = None
+        self.received_cache: object = None
+
+    def __call__(self, inputs: mx.array, cache: object = None) -> tuple[mx.array, object]:
+        self.received_inputs = inputs
+        self.received_cache = cache
+        hidden = inputs.astype(mx.float32)
+        for layer in self.layers:
+            hidden = layer(hidden)
+        return hidden, cache
+
+
+def test_trace_mlx_lm_step_works_without_mlx_lm_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+
     from inferref.frontend.mlx.mlx_lm import trace_mlx_lm_step
 
-    with pytest.raises((ImportError, HierarchicalTraceError)) as excinfo:
+    real_import = builtins.__import__
+
+    def blocked_import(name, *args, **kwargs):
+        if name == "mlx_lm" or name.startswith("mlx_lm."):
+            raise ModuleNotFoundError("No module named 'resource'", name="resource")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "mlx_lm", raising=False)
+    monkeypatch.setattr(builtins, "__import__", blocked_import)
+
+    model = _TinyLmLinearModel()
+    tokens = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+    package = trace_mlx_lm_step(
+        model,
+        tokens,
+        output_dir=tmp_path / "lm-trace",
+        step_id="prefill",
+        model_name="tiny-mlx-lm",
+    )
+    assert validate_package(package, check_payloads=True) == []
+    names = [region.name for region in package.regions]
+    assert "WholeModel@prefill" in names
+    assert "TransformerBlock@layers.0" in names
+    assert "Linear@layers.0.proj" in names
+    assert model.received_inputs is not None
+    assert model.received_inputs.shape == (1, 4)
+    assert model.received_cache is None
+    assert "mlx_lm" not in sys.modules
+
+    with pytest.raises(HierarchicalTraceError, match=r"2D \[batch, seq_len\]"):
         trace_mlx_lm_step(
-            _PassThrough(),
-            mx.array([1], dtype=mx.int32),
-            output_dir=tmp_path / "lm-trace",
+            model,
+            mx.array([1, 2, 3, 4], dtype=mx.int32),
+            output_dir=tmp_path / "lm-1d",
         )
-    message = str(excinfo.value)
-    assert "inferref[mlx-lm]" in message
-    assert "Windows" in message or "POSIX" in message

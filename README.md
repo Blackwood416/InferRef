@@ -71,7 +71,7 @@ pip install "inferref[torch]"        # tracing frontend
 pip install "inferref[hf]"          # PyTorch + Hugging Face transformers
 pip install "inferref[agent]"       # MCP server for Agent integration
 pip install "inferref[mlx]"         # optional MLX module/region frontend
-pip install "inferref[mlx-lm]"      # MLX frontend + mlx-lm helper (macOS/Linux)
+pip install "inferref[mlx-lm]"      # MLX frontend + upstream mlx-lm (macOS/Linux only)
 ```
 
 The `mlx` extra requires Python 3.11 or newer while the core package remains
@@ -80,10 +80,10 @@ Apple Silicon `mlx` uses Metal; on Linux `mlx[cpu]` is installed (CUDA users
 can add `mlx[cuda12]` or `mlx[cuda13]` separately); on Windows it installs
 `mlx` together with the explicit `mlx-cpu` backend because the upstream `mlx`
 wrapper does not pull `mlx-cpu` automatically there. The `mlx-lm` extra is
-available on macOS and Linux only: upstream `mlx_lm` imports the POSIX-only
-`resource` module and cannot import on native Windows, where
-`trace_mlx_lm_step` raises clear platform guidance instead of leaking that
-import error.
+available on macOS and Linux only because upstream `mlx_lm` imports the
+POSIX-only `resource` module and cannot load on native Windows. Since 0.14.2
+`trace_mlx_lm_step` does not import `mlx_lm`, so it also works on Windows
+`mlx-cpu` when you pass a compatible model directly.
 
 PyTorch is required solely for the tracing frontend. This is enforced by the test suite: a
 subprocess blocks `import torch` outright and then loads a trace, decodes payloads, extracts a
@@ -145,7 +145,11 @@ exact FP8 dtype. FNUZ variants are not supported.
   and `quantization/mlx-affine-uint8/v1/per_group`;
 - Python reference helpers `dequantize_mlx_affine`,
   `mlx_affine_linear_w4a16`, `mlx_affine_linear_w4a16_bf16`,
-  `mlx_affine_linear_w8a16` and `mlx_affine_linear_w8a16_bf16`, with bit-exact
+  `mlx_affine_linear_w8a16` and `mlx_affine_linear_w8a16_bf16` (plus 0.14.2
+  aliases `linear_mlx_affine_w4a16_reference`,
+  `linear_mlx_affine_w4a16_bf16_reference`,
+  `linear_mlx_affine_w8a16_reference` and
+  `linear_mlx_affine_w8a16_bf16_reference`), with bit-exact
   C++ header parity (`QuantizationSpec.has_bias`/`bias_value_id`,
   `IsMlxAffine`, `DequantizeInputToFloat32`, and the `testcase.hpp` MLX
   dependency branch);
@@ -154,6 +158,11 @@ exact FP8 dtype. FNUZ variants are not supported.
   `import_mlx_affine_linear_testcase`, and a minimal numpy/stdlib
   `read_safetensors` reader). Lazy exports are also available from
   `inferref.quantization` while core import stays stdlib-only until accessed.
+  Since 0.14.2 `scales`/`biases` preserve their native `float32`/`float16`/
+  `bfloat16` wire dtype in imported results and saved `v0.4` testcases,
+  `read_safetensors` validates offsets for every standard safetensors dtype
+  while only requiring supported dtypes on selected tensors, and
+  `unpack_mlx_uint32_weight` unpacks large weights in bounded chunks.
   Pass explicit `bits`/`group_size` from `config.json` when shapes are
   ambiguous (for example packed `[4096, 128]` with scales `[4096, 16]` matches
   both 4-bit/64 and 8-bit/32); ambiguous inference fails closed. Imported
@@ -180,10 +189,17 @@ and the
 parity; the offline MLX importer; the optional `inferref[mlx]`/`inferref[mlx-lm]`
 module/region frontend and `inferref doctor --frontend` diagnostics; and
 evaluation MCP parity with 12 tools (3 core + 9 alignment/verify) behind opaque
-`eval://alignment/*` URIs. 0.14.1 hardens the MLX frontend and packaging
+`eval://alignment/*` URIs. 0.14.1 hardened the MLX frontend and packaging
 (`mlx-lm` platform markers, effective `granularity="module"` flat traces,
-subclass re-entrant capture guard, eager `bfloat16` view evaluation). Wire
-formats are unchanged from 0.13.2. See the
+subclass re-entrant capture guard, eager `bfloat16` view evaluation). 0.14.2
+hardens real-checkpoint and engine parity: standard unselected safetensors
+dtypes, native `float32`/`float16`/`bfloat16` parameter dtypes, `trace_mlx_lm_step`
+without importing `mlx_lm` plus 2D token validation, tied `embed_tokens.as_linear`
+capture, fail-closed MoE multi-input/non-2D quantized leaves, chunked weight
+unpack, consistent `linear_mlx_affine_*_reference` aliases, and documented
+FP32 Mathematical Reference vs MLX Native Execution Reference semantics and
+tolerance calibration. Wire formats are unchanged from 0.13.2. See the
+[0.14.2 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.14.2.md),
 [0.14.1 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.14.1.md)
 and the
 [0.14.0 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.14.0.md).
@@ -216,20 +232,31 @@ package = compile_mlx_step_trace(
 `compile_mlx_step_trace(model, inputs, *, output_dir, step_id=..., output_name=..., granularity="region", include_leaf_quantization=True, layer_pattern=..., model_name=..., seed=None, mx=None)`
 records one synthetic `mlx.<kind>.module` operator per leaf module, nested
 `WholeModel`/`TransformerBlock`/`Attention`/`MLP`/`Norm`/`Embedding`/`LMHead`/`QuantizedLinear`
-regions, restores class-level `__call__` interception in `finally`, calls
-`mx.eval` at captured boundaries, and preserves `bfloat16` as its raw uint16
-carrier. `granularity="region"` (default) keeps the nested region hierarchy;
-`granularity="module"` emits `WholeModel` plus flat leaf modules only, skipping
-intermediate container spans. `QuantizedLinear` and `QuantizedEmbedding` leaves
-automatically attach an MLX affine descriptor and fail closed on invalid bits,
-group size, mode or missing attributes. A quantized trace uses
+regions, restores class-level `__call__`/`as_linear` interception in `finally`,
+calls `mx.eval` at captured boundaries, and preserves `bfloat16` as its raw
+uint16 carrier. `granularity="region"` (default) keeps the nested region
+hierarchy; `granularity="module"` emits `WholeModel` plus flat leaf modules
+only, skipping intermediate container spans. `QuantizedLinear` and
+`QuantizedEmbedding` leaves automatically attach an MLX affine descriptor and
+fail closed on invalid bits, group size, mode or missing attributes. Since
+0.14.2 tied embeddings that call `embed_tokens.as_linear(h)` capture the final
+projection as a distinct `LMHead`/`QuantizedLinear` leaf reusing the embedding
+quantization, and multi-input or non-2D (MoE expert-stack) quantized leaves
+fail closed instead of dropping inputs. A quantized trace uses
 `format_version` `1.0`; a plain trace uses `0.1`.
-`trace_mlx_lm_step(model, prompt_tokens, *, cache=None, output_dir, ...)` is a
-guarded `mlx-lm` prefill/decode helper; `mlx-lm` is available on macOS/Linux
-only because upstream imports the POSIX-only `resource` module, and the helper
-raises clear guidance on Windows. Known limitations: the frontend is
-module/region-level only (no op-level `mlx.core` tracing); plain non-quantized
-leaf weights are not interned as parameter values (only `QuantizedLinear`/
+`trace_mlx_lm_step(model, prompt_tokens, *, cache=None, output_dir, ...)` is an
+`mlx-lm`-compatible prefill/decode helper that wraps the caller-supplied model
+without importing `mlx_lm`, so it works on Windows `mlx-cpu` as well as
+macOS/Linux. `prompt_tokens` must be 2D `[batch, seq_len]` (array or nested
+integer sequence); 1D/empty sequences and non-2D arrays fail closed. The
+`mlx-lm` extra remains macOS/Linux only because upstream `mlx_lm` imports the
+POSIX-only `resource` module. See
+[Reference-mode guidance](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_0.14_MLX_Affine_Contract.md#12-reference-mode-guidance-added-0142)
+for when to compare against the FP32 Mathematical Reference versus a live MLX
+trace and how to calibrate tolerances for fused kernels. Known limitations:
+the frontend is module/region-level only (no op-level `mlx.core` tracing);
+dedicated MoE quantized ops are deferred to 0.15; plain non-quantized leaf
+weights are not interned as parameter values (only `QuantizedLinear`/
 `QuantizedEmbedding` weights/scales/biases and quantized leaf parameters).
 
 ### Trace and compare
@@ -447,7 +474,7 @@ duplicating their content. Release builds also attach
 working outside a source checkout:
 
 ```powershell
-tar -xzf inferref-skill-0.14.1.tar.gz -C "$HOME\.codex\skills"
+tar -xzf inferref-skill-0.14.2.tar.gz -C "$HOME\.codex\skills"
 ```
 
 ### Blind Agent repair evaluation

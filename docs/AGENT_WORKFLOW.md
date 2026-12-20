@@ -33,8 +33,8 @@ The `torch` extra is only needed to produce reference traces; reading,
 validating, extracting, comparing, and running against an engine do not need
 it. The `agent` extra adds the optional MCP transport. For MLX models,
 `inferref[mlx]` (Python 3.11 or newer) adds the optional module/region-level
-frontend; `inferref[mlx-lm]` (macOS/Linux only) adds the guarded `mlx-lm` step
-helper.
+frontend; `inferref[mlx-lm]` (macOS/Linux only) adds the upstream `mlx_lm`
+package, while `trace_mlx_lm_step` itself works without importing it.
 
 Prove the installation before doing anything else:
 
@@ -56,11 +56,19 @@ other trace (quantized traces use trace `format_version` `1.0`, plain traces
 emits `WholeModel` plus flat leaf modules only. It is module/region-level only
 (no op-level `mlx.core` tracing), preserves `bfloat16` as a raw uint16 carrier,
 and automatically attaches MLX affine descriptors to
-`QuantizedLinear`/`QuantizedEmbedding` leaves. `trace_mlx_lm_step` wraps one
-prefill or decode step for `mlx-lm` models where `mlx_lm` is importable;
-`inferref[mlx-lm]` is available on macOS and Linux only because upstream
-imports the POSIX-only `resource` module, and the helper raises clear platform
-guidance on Windows.
+`QuantizedLinear`/`QuantizedEmbedding` leaves. Tied embeddings that call
+`embed_tokens.as_linear(h)` capture the projection as a distinct
+`LMHead`/`QuantizedLinear` leaf reusing the embedding quantization, and
+multi-input or non-2D (MoE expert-stack) quantized leaves fail closed.
+`trace_mlx_lm_step` wraps one prefill or decode step for a caller-supplied
+compatible model without importing `mlx_lm` (so it works on Windows `mlx-cpu`
+too); `prompt_tokens` must be 2D `[batch, seq_len]`. The upstream `mlx_lm`
+package and the `inferref[mlx-lm]` extra remain macOS/Linux only because
+upstream imports the POSIX-only `resource` module. The offline MLX affine
+importer (`import_mlx_affine_weight`/`import_mlx_affine_linear_testcase`)
+preserves native `float32`/`float16`/`bfloat16` scale/bias wire dtypes, and
+`read_safetensors` validates offsets for all standard safetensors dtypes while
+only requiring supported dtypes on selected tensors.
 
 ## 3. Discover the protocol
 
@@ -76,7 +84,7 @@ The response is the standard envelope:
   "operation": "capabilities",
   "status": "ok",
   "data": {
-    "inferref_version": "0.14.1",
+    "inferref_version": "0.14.2",
     "formats": {"trace": "...", "testcase": "...", "suite": "...", "scenario": "...", "tensor": "...", "engine_adapter": "..."},
     "operations": [
       {"name": "context", "mutates": false, "description": "..."},

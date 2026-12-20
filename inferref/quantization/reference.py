@@ -609,6 +609,13 @@ def mlx_affine_linear_w8a16_bf16(inputs, weights, spec, *, values):
     )
 
 
+#: Consistent ``linear_<scheme>_reference`` aliases for the MLX helpers.
+linear_mlx_affine_w4a16_reference = mlx_affine_linear_w4a16
+linear_mlx_affine_w4a16_bf16_reference = mlx_affine_linear_w4a16_bf16
+linear_mlx_affine_w8a16_reference = mlx_affine_linear_w8a16
+linear_mlx_affine_w8a16_bf16_reference = mlx_affine_linear_w8a16_bf16
+
+
 def _linear_reduced_precision(inputs, weights, spec, *, values, dtype, label="W4A16"):
     """Accumulate in float32 and round to ``dtype`` exactly once.
 
