@@ -35,7 +35,9 @@ class ImportedQuantization:
     ``codes`` is a logical numpy array with ``spec.logical_shape`` and the
     carrier dtype implied by ``spec.storage_dtype`` (int8 for ``int8``,
     ``int4`` and ``int2``; uint8 for ``uint4`` and ``uint2``). ``parameters``
-    maps every descriptor dependency ID to an owned float32/integer array.
+    maps every descriptor dependency ID to an owned array: integer/float32 for
+    non-MLX schemes, while MLX affine scale/bias preserve their native
+    float32/float16/bfloat16 (uint16 carrier) wire dtype.
     """
 
     spec: QuantizationSpec
@@ -68,32 +70,61 @@ def _finalize(
     if not isinstance(parameters, Mapping) or set(parameters) != set(spec.dependencies):
         raise QuantizationError("parameter IDs must match the descriptor dependencies")
     copied: dict[int, np.ndarray] = {}
+    is_mlx = spec.scheme in MLX_AFFINE_SCHEMES
     for value_id in spec.dependencies:
         array = parameters[value_id]
         if not isinstance(array, np.ndarray):
             raise QuantizationError("parameters must be numpy arrays")
+        allowed_dtypes: tuple[np.dtype, ...] = (np.dtype("float32"),)
         if value_id == spec.scale_value_id:
-            label, dtype, shape = "scale", np.dtype("float32"), spec.parameter_shape
+            label, shape = "scale", spec.parameter_shape
+            if is_mlx:
+                allowed_dtypes = (
+                    np.dtype("float32"),
+                    np.dtype("float16"),
+                    np.dtype("uint16"),
+                )
         elif (
             value_id == spec.bias_value_id
-            and spec.scheme in MLX_AFFINE_SCHEMES
+            and is_mlx
         ):
-            label, dtype, shape = "bias", np.dtype("float32"), spec.parameter_shape
+            label, shape = "bias", spec.parameter_shape
+            allowed_dtypes = (
+                np.dtype("float32"),
+                np.dtype("float16"),
+                np.dtype("uint16"),
+            )
         elif value_id == spec.zero_point_value_id:
             label = "zero point"
             dtype, shape = np.dtype(spec.zero_point_dtype), spec.parameter_shape
+            allowed_dtypes = (dtype,)
         elif value_id == spec.codebook_value_id:
             length = spec.codebook_length
             if length is None:
                 raise QuantizationError("codebook scheme requires a fixed codebook length")
             label, dtype, shape = "codebook", np.dtype("float32"), (length,)
+            allowed_dtypes = (dtype,)
         else:  # pragma: no cover - dependencies only reference known roles
             raise QuantizationError("unknown parameter dependency")
-        if array.dtype != dtype or array.shape != shape:
-            raise QuantizationError(
-                f"{label} must have dtype {dtype.name} and shape {shape}"
+        if array.dtype not in allowed_dtypes or array.shape != shape:
+            expected = allowed_dtypes[0].name if len(allowed_dtypes) == 1 else "/".join(
+                item.name for item in allowed_dtypes
             )
-        if not np.all(np.isfinite(array)):
+            raise QuantizationError(
+                f"{label} must have dtype {expected} and shape {shape}"
+            )
+        if is_mlx and label in ("scale", "bias"):
+            if array.dtype == np.dtype("uint16"):
+                from inferref.tensor.dtype_numpy import bfloat16_bytes_to_float32
+
+                finite_values = bfloat16_bytes_to_float32(array)
+            elif array.dtype == np.dtype("float16"):
+                finite_values = array.astype(np.float32)
+            else:
+                finite_values = np.asarray(array, dtype=np.float32)
+            if not np.all(np.isfinite(finite_values)):
+                raise QuantizationError(f"{label} must be finite")
+        elif not np.all(np.isfinite(array)):
             raise QuantizationError(f"{label} must be finite")
         if (
             value_id == spec.scale_value_id

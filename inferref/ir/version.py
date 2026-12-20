@@ -16,7 +16,7 @@ TENSOR_FORMAT_VERSION = 1
 PACKED_TENSOR_FORMAT_VERSION = 2
 
 #: Version of this InferRef implementation.
-INFERREF_VERSION = "0.14.1"
+INFERREF_VERSION = "0.14.2"
 
 #: Format string for a testcase package (IR §54).
 TESTCASE_FORMAT = "inferref-testcase"

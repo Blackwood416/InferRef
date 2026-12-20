@@ -1,6 +1,7 @@
 # InferRef 0.14 MLX Affine & Evaluation MCP Contract Freeze
 
-- Status: frozen 2026-12-19 for the `0.14.0` implementation wave
+- Status: frozen 2026-12-19 for the `0.14.0` implementation wave;
+  0.14.2 patch amendments are marked inline and in §12
 - Parent scope: [InferRef_0.14_MLX_Quantization_and_Frontend.md](InferRef_0.14_MLX_Quantization_and_Frontend.md)
 - Baseline: `0.13.2` (`3309b11` / release commit `3172d16`)
 - Rule: any change to a wire field, validation rule, helper name or audit
@@ -81,12 +82,13 @@ Files: `inferref/quantization/reference.py`, `inferref/quantization/artifacts.py
   parameter records must have dtype in the allowed set above and shape
   `spec.parameter_shape`; the existing float32/zero-point/codebook checks stay
   unchanged for non-MLX schemes.
-- `ImportedQuantization.parameters` (offline importer result) remains owned
-  float32/integer arrays: MLX importer converts fp16/bf16 scales/biases exactly
-  to float32 (bf16 via `bfloat16_bytes_to_float32`) so importer results match
-  the existing `ImportedQuantization` contract. Bit-exact trace/C++ parity with
-  fp16/bf16 parameter tensors is still tested through `dequantize` and C++
-  `IRTensor::AsFloat32`.
+- `ImportedQuantization.parameters` (offline importer result): since 0.14.2
+  MLX scale/bias parameters preserve their native wire dtype (`float32`,
+  `float16`, or `bfloat16` via the `uint16` carrier) as owned writable arrays.
+  Validation decodes them to `float32` to reject NaN/Inf, and
+  `dequantize_mlx_affine`/`mlx_affine_linear_w{4,8}a16{,_bf16}` accept all
+  three dtypes and produce bit-identical `float32` results. (0.14.0/0.14.1
+  upcast MLX importer parameters to `float32`.)
 
 ## 4. D3 — Reference arithmetic and helper names
 
@@ -122,6 +124,10 @@ File: `inferref/quantization/reference.py`
     `_linear_reduced_precision` semantics; reject bfloat16 overflow to inf).
 - Export the new reference helpers lazily from `inferref.quantization`
   (`__getattr__` + `__all__`); keep `import inferref.quantization` stdlib-only.
+- Since 0.14.2, also export consistent `linear_<scheme>_reference` aliases
+  (`linear_mlx_affine_w4a16_reference`, `linear_mlx_affine_w4a16_bf16_reference`,
+  `linear_mlx_affine_w8a16_reference`, `linear_mlx_affine_w8a16_bf16_reference`)
+  bound to the exact same callables; the original names stay unchanged.
 
 ## 5. D4 — Built-in contracts
 
@@ -213,12 +219,17 @@ Files: `inferref/quantization/importers/mlx.py`, `importers/__init__.py`,
     (`pack_factor = 32 // bits`: 8 for 4-bit, 4 for 8-bit).
   - output `uint8` shape `(..., packed_last * pack_factor)`; values in
     `[0, 15]` for 4-bit / `[0, 255]` for 8-bit. Never mutate input.
+  - Since 0.14.2 the output is pre-allocated and unpacked in bounded-memory
+    chunks (`_UNPACK_CHUNK_BYTES = 16 MiB`) so large packed weights do not
+    materialize `8x` temporary `uint32` intermediates; results are bit-identical
+    to the naive formula for 1D/2D/3D shapes.
 - `import_mlx_affine_weight(weight, scales, biases, *, bits=None, group_size=None, mode="affine") -> ImportedQuantization`:
   - `mode` must be exactly `"affine"`; reject `mxfp4`, `nvfp4`, `mxfp8`, etc.
   - `weight` uint32 rank >= 2; `scales` and `biases` numpy arrays with equal
     shape, dtype in `{float32, float16, uint16}` where `uint16` is the
-    bfloat16 carrier; both are converted to owned float32 arrays (bf16 via
-    `bfloat16_bytes_to_float32`). Missing `biases`/`scales` fails closed.
+    bfloat16 carrier. Since 0.14.2 both preserve their native wire dtype as
+    owned copies; they are decoded to `float32` only to validate finiteness
+    (NaN/Inf fail closed). Missing `biases`/`scales` fails closed.
   - Inference when `bits`/`group_size` omitted: try `bits in (4, 8)`, derive
     `in_features = packed_last * (32 // bits)`, require
     `scales_last * group_size == in_features` with `group_size in {32, 64, 128}`
@@ -230,17 +241,25 @@ Files: `inferref/quantization/importers/mlx.py`, `importers/__init__.py`,
     non-negative); descriptor uses `scale_value_id` / `bias_value_id` provided
     by the caller (same convention as AWQ/GPTQ importers: explicit IDs passed
     to the importer).
-  - Return `_finalize(spec, unpacked_codes, {scale_id: scale_f32, bias_id: bias_f32})`.
+  - Return `_finalize(spec, unpacked_codes, {scale_id: scales_checked, bias_id: biases_checked})`
+    with the validated native-dtype parameter copies.
   - Extend `_finalize` in `importers/__init__.py` to recognize
-    `bias_value_id` for MLX affine: expected float32, shape
-    `spec.parameter_shape`, finite; existing zero_point/codebook/scale rules
-    unchanged. Reject unknown dependency roles.
+    `bias_value_id` for MLX affine: allowed dtypes `float32`/`float16`/
+    `uint16` (bfloat16 carrier) for both scale and bias, shape
+    `spec.parameter_shape`, finite after decoding; existing
+    zero_point/codebook/scale rules unchanged. Reject unknown dependency roles.
 - `.safetensors` support without a mandatory dependency: implement a minimal
-  numpy/stdlib reader for local `.safetensors` files supporting dtypes
-  `F32`, `F16`, `BF16` (uint16 carrier), `U32`, `U8`, `I32` with bounds and
-  shape checks (reject unsupported dtypes/duplicate/missing keys/corrupt
-  offsets). If the optional `safetensors` package is installed it may be used
-  instead, but core tests run without it.
+  numpy/stdlib reader for local `.safetensors` files. Since 0.14.2 header
+  offsets, exact byte lengths and non-overlap are validated for every standard
+  safetensors dtype (`BOOL`, `U8`, `I8`, `F8_E5M2`, `F8_E4M3`, `I16`, `U16`,
+  `F16`, `BF16`, `I32`, `U32`, `F32`, `I64`, `U64`, `F64`) using
+  `_SAFETENSORS_ITEMSIZE`, while the supported selected dtypes remain `F32`,
+  `F16`, `BF16` (uint16 carrier), `U32`, `U8`, `I32`. Unselected tensors may
+  use any standard dtype; selecting an unsupported dtype fails closed with
+  `QuantizationError`. Returned arrays are owned writable copies
+  (`np.frombuffer(...).reshape(shape).copy()`). Reject duplicate/missing keys
+  and corrupt offsets. If the optional `safetensors` package is installed it
+  may be used instead, but core tests run without it.
 - `import_mlx_affine_linear_testcase(...) -> ExtractedTestcase`:
   - accepts either raw numpy arrays `(x, weight, scales, biases)` or a
     `.safetensors` path + layer prefix (e.g. `"model.layers.0.self_attn.q_proj"`);
@@ -252,6 +271,8 @@ Files: `inferref/quantization/importers/mlx.py`, `importers/__init__.py`,
     `testcase` writer (`ExtractedTestcase` return; no new TestCase class),
     binds the matching `linear/mlx-affine-*` contract, and records inputs
     `x`, `weight`, output `y`, plus `quantization_parameters` for scale/bias.
+    Since 0.14.2 the saved `v0.4` quantization parameters preserve the
+    `float16`/`bfloat16`/`float32` wire dtype of the imported scales/biases.
   - `origin.trace` must be deterministic and not contain a deleted temporary
     path (e.g. `mlx-affine-importer` or `mlx-affine-importer:<layer_prefix>`),
     via the approved additive `origin` keyword on `extract_operator`.
@@ -353,6 +374,20 @@ default; tests must skip cleanly when mlx is unavailable).
     while still attaching its affine descriptor; duck-typed quantized detection
     requires all of `bits`, `group_size`, `mode` plus `weight`, `scales`,
     `biases`.
+  - Since 0.14.2 tied embeddings are traced: for selected `Embedding`/
+    `QuantizedEmbedding` modules whose class defines callable `as_linear`,
+    `_ModuleDispatcher` also temporarily patches `as_linear` (restored in
+    `finally`). Each `as_linear` invocation emits a leaf operator with
+    `op=LMHead` (or `QuantizedLinear` when quantized) and region span path
+    `<embed_path>.as_linear`, reusing the embedding module's interned weight/
+    scale/bias values and `QuantizationSpec` descriptor.
+  - Since 0.14.2 quantized leaves fail closed instead of dropping inputs:
+    `_emit_leaf_op` rejects a quantized leaf whose invocation received more
+    than one tensor input (e.g. MoE `QuantizedSwitchLinear(x, indices)` /
+    `QuantizedGatherMM`), and `_prepare_quantized_leaf` rejects non-2D logical
+    weight shapes (e.g. 3D `[num_experts, out, in_packed]` stacks) when
+    `leaf_kind == QUANTIZED_LINEAR`. Dedicated MoE quantized ops are deferred
+    to 0.15.
   - values: full capture payloads written with `inferref.tensor.codec.write`
     under `tensors/v<8-digit>.irtensor`; canonical contiguous strides;
     external inputs marked `role="input"` with `graph.inputs`; final output
@@ -401,10 +436,13 @@ default; tests must skip cleanly when mlx is unavailable).
 ### 9.4 `inferref/frontend/mlx/mlx_lm.py`
 
 - `trace_mlx_lm_step(model, prompt_tokens, *, cache=None, output_dir, step_id="step", output_name="output", model_name="unknown", **kwargs) -> TracePackage`.
-- Guard `mlx_lm` import cleanly: if unavailable (including Windows where
-  `mlx_lm` fails importing POSIX-only `resource`), raise a clear
-  `ImportError`/`HierarchicalTraceError` mentioning `inferref[mlx-lm]` and the
-  platform limitation; never leak a raw `ModuleNotFoundError: resource`.
+- Since 0.14.2 the helper does not import `mlx_lm`; it wraps the caller-supplied
+  compatible model and works on Windows `mlx-cpu` and anywhere a model with
+  `named_modules()` is available. (The optional `mlx-lm` extra remains
+  macOS/Linux only because upstream `mlx_lm` imports POSIX-only `resource`.)
+- `prompt_tokens` must be a 2D `[batch, seq_len]` array or nested integer
+  sequence; 1D Python lists/tuples, empty sequences and non-2D arrays fail
+  closed with `HierarchicalTraceError` explaining the 2D requirement.
 - Support prefill (multi-token `prompt_tokens` array) and single-token decode
   (`cache` passed through where the model accepts it); no `mx.metal.*` or
   macOS wired-memory calls; device-agnostic.
@@ -613,3 +651,65 @@ support needs a directory copy).
   `pytest -m mlx tests/mlx -q`) to branch and tag workflows
   if it is stable; branch/tag CI must be green before tagging. Do not let
   `mlx` become a core dependency or break the no-torch core jobs.
+
+## 12. Reference-mode guidance (added 0.14.2)
+
+InferRef provides two distinct reference modes for MLX affine layers. Pick the
+mode that matches the question being answered; do not compare a kernel against
+the wrong mode with bit-exact tolerances.
+
+### 12.1 FP32 Mathematical Reference
+
+- **Sources**: `inferref/quantization/importers/mlx.py` and
+  `inferref/quantization/reference.py` (`dequantize_mlx_affine`,
+  `mlx_affine_linear_w{4,8}a16{,_bf16}`, and the
+  `linear_mlx_affine_*_reference` aliases), plus the C++ header
+  `cpp/include/inferref/quantization.hpp`.
+- **Semantics**: decode `scale`/`bias` (`float32`/`float16`/`bfloat16`) exactly
+  to `float32`; compute `float32(q) * scale + bias` in `float32`; multiply in
+  `float32`; add any unquantized bias in `float32`; round once to the declared
+  output dtype (`float16` or `bfloat16`). No fused dequant+matmul and no
+  BF16 intermediate rounding.
+- **Use for**: offline importer correctness, standalone kernel math
+  (dequantize and linear helpers), C++/Python bit-exact parity, and `v0.4`
+  testcase references produced by `import_mlx_affine_linear_testcase`.
+- **Comparison**: bit-exact against `dequantize_mlx_affine` and
+  `mlx_affine_linear_*` (and the C++ golden outputs) when the engine implements
+  the same float32 math.
+
+### 12.2 MLX Native Execution Reference
+
+- **Source**: live frontend trace from `compile_mlx_step_trace` /
+  `trace_mlx_lm_step` (`inferref/frontend/mlx/hierarchical.py`) over
+  `mlx.nn.QuantizedLinear`/`QuantizedEmbedding` (including tied
+  `embed_tokens.as_linear`).
+- **Semantics**: whatever the installed `mlx` backend actually executes, which
+  may fuse dequantization and matmul, keep FP16/BF16 intermediates, and
+  accumulate in FP32 DPAS/SIMD lanes in a different reduction order than
+  numpy's float32 matmul.
+- **Use for**: framework behavior parity, real `mlx-community/*` checkpoint
+  validation, and checking that an engine reproduces what MLX itself computes.
+
+### 12.3 Tolerance calibration for fused kernels
+
+- Never require bit-exact equality across different reference modes or
+  arithmetic orders (for example, comparing a fused FP16/BF16-dequant +
+  FP32-DPAS kernel bit-exactly to the FP32 Mathematical Reference, or an
+  offline importer reference bit-exactly to a live MLX trace when MLX fuses
+  the op).
+- Start ULP-aware for reduced-precision outputs. For `float16` outputs allow a
+  small number of ULPs (for example `rtol` around `1e-2` and `atol` around
+  `2e-3` for hidden sizes of a few thousand); for `bfloat16` outputs allow
+  wider tolerances because the mantissa is 7 bits (for example `rtol` around
+  `2e-2`, with `atol` scaled to output magnitude). Decoding FP16/BF16
+  parameters to `float32` is exact; the divergence comes from fused
+  accumulation and rounding order, not parameter decoding.
+- Tighten intermediate checks first. When debugging, compare the dequantized
+  weight (`dequantize_mlx_affine` vs `mx.dequantize`) before comparing linear
+  outputs; when FP32 intermediates (for example DPAS accumulation in float32)
+  are expected, tighten `atol`/`rtol` after empirically measuring the maximum
+  observed error across representative shapes and values on the target device.
+- Calibrate empirically on the target hardware and checkpoint, and record the
+  chosen `atol`/`rtol` together with the contract ID, output dtype and
+  reference mode in the alignment session or engine adapter instead of
+  hard-coding one tolerance for every mode.

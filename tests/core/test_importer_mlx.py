@@ -28,6 +28,7 @@ from inferref.quantization.importers import (
 )
 from inferref.quantization.importers.mlx import read_safetensors
 from inferref.tensor import codec
+from inferref.tensor.dtype_numpy import bfloat16_bytes_to_float32
 from inferref.testcase.extract import ExtractedTestcase, ExtractionError
 from inferref.testcase.validate import validate_testcase
 
@@ -82,11 +83,17 @@ def _codes_view(codes: np.ndarray, storage_dtype: str):
     )
 
 
-def _float32_view(array: np.ndarray):
-    contiguous = np.ascontiguousarray(array, dtype=np.float32)
+def _parameter_view(array: np.ndarray):
+    if array.dtype == np.dtype("uint16"):
+        dtype_name = "bfloat16"
+    elif array.dtype == np.dtype("float16"):
+        dtype_name = "float16"
+    else:
+        dtype_name = "float32"
+    contiguous = np.ascontiguousarray(array)
     return codec.decode(
         codec.encode(
-            dtype="float32",
+            dtype=dtype_name,
             shape=contiguous.shape,
             stride=codec.contiguous_stride(contiguous.shape),
             payload=contiguous.tobytes(),
@@ -96,7 +103,7 @@ def _float32_view(array: np.ndarray):
 
 def _dequantize_item(item: ImportedQuantization) -> np.ndarray:
     values = {
-        value_id: _float32_view(item.parameters[value_id])
+        value_id: _parameter_view(item.parameters[value_id])
         for value_id in item.spec.dependencies
     }
     return dequantize(
@@ -110,7 +117,7 @@ def _linear_output(item: ImportedQuantization, x: np.ndarray, x_dtype: str) -> n
     bits = 4 if item.spec.storage_dtype == "uint4" else 8
     _, helper = LINEAR_HELPERS[(bits, x_dtype)]
     values = {
-        value_id: _float32_view(item.parameters[value_id])
+        value_id: _parameter_view(item.parameters[value_id])
         for value_id in item.spec.dependencies
     }
     return helper(
@@ -175,6 +182,45 @@ def test_unpack_mlx_uint32_weight_never_mutates_input() -> None:
     np.testing.assert_array_equal(words, snapshot)
     assert not np.shares_memory(unpacked, words)
     assert unpacked.min() >= 0 and unpacked.max() <= 15
+
+
+def _naive_unpack(packed: np.ndarray, bits: int) -> np.ndarray:
+    pack_factor = 32 // bits
+    shifts = np.arange(pack_factor, dtype=np.uint32) * np.uint32(bits)
+    mask = np.uint32((1 << bits) - 1)
+    codes = ((packed[..., None] >> shifts) & mask).astype(np.uint8)
+    return codes.reshape(*packed.shape[:-1], packed.shape[-1] * pack_factor)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+def test_unpack_mlx_uint32_weight_chunked_matches_naive(
+    monkeypatch, bits, group_size
+) -> None:
+    import inferref.quantization.importers.mlx as mlx_importer
+
+    monkeypatch.setattr(mlx_importer, "_UNPACK_CHUNK_BYTES", 64)
+    pack_factor = 32 // bits
+    columns = (2 * group_size) // pack_factor
+    rng = np.random.default_rng(bits * 1000 + group_size)
+    words = rng.integers(0, 2**32 - 1, size=(37, columns), dtype=np.uint32)
+    shapes = (
+        (columns,),
+        (37, columns),
+        (5, 7, columns),
+    )
+    for shape in shapes:
+        if len(shape) == 1:
+            packed = words[0]
+        elif len(shape) == 2:
+            packed = words
+        else:
+            packed = words[: 5 * 7].reshape(shape)
+        unpacked = unpack_mlx_uint32_weight(packed, bits=bits)
+        expected = _naive_unpack(packed, bits=bits)
+        assert unpacked.shape == expected.shape
+        assert unpacked.dtype == np.dtype("uint8")
+        np.testing.assert_array_equal(unpacked, expected)
 
 
 @pytest.mark.parametrize("bits", [2, 3, 6, 16, True, False, 4.0, "4", None])
@@ -259,17 +305,22 @@ def test_import_mlx_affine_weight_projects_all_layouts_and_parameter_dtypes(
     np.testing.assert_array_equal(item.codes, fixture["codes"])
     scale = item.parameters[10]
     bias = item.parameters[13]
-    assert scale.dtype == np.dtype("float32")
-    assert bias.dtype == np.dtype("float32")
-    np.testing.assert_array_equal(scale, fixture["scales_f32"])
-    np.testing.assert_array_equal(bias, fixture["biases_f32"])
+    expected_dtype = {
+        "float32": np.dtype("float32"),
+        "float16": np.dtype("float16"),
+        "bfloat16": np.dtype("uint16"),
+    }
+    assert scale.dtype == expected_dtype[scale_dtype]
+    assert bias.dtype == expected_dtype[bias_dtype]
+    np.testing.assert_array_equal(scale, fixture["scales"])
+    np.testing.assert_array_equal(bias, fixture["biases"])
     np.testing.assert_array_equal(_dequantize_item(item), fixture["dequant"])
     for key, snapshot in snapshots.items():
         np.testing.assert_array_equal(fixture[key], snapshot)
     # Results are owned copies, not views into the source arrays.
     item.codes[0, 0] = 0
-    item.parameters[10][0, 0] = 99.0
-    item.parameters[13][0, 0] = -99.0
+    item.parameters[10][0, 0] = 0
+    item.parameters[13][0, 0] = 0
     for key, snapshot in snapshots.items():
         np.testing.assert_array_equal(fixture[key], snapshot)
 
@@ -611,12 +662,30 @@ def test_finalize_validates_mlx_bias_parameter_role() -> None:
     bias = np.zeros((2, 2), dtype=np.float32)
     item = _finalize(spec, codes, {10: scale, 13: bias})
     np.testing.assert_array_equal(item.parameters[13], bias)
+    float16_bias = _finalize(spec, codes, {10: scale.astype(np.float16), 13: bias.astype(np.float16)})
+    assert float16_bias.parameters[10].dtype == np.dtype("float16")
+    assert float16_bias.parameters[13].dtype == np.dtype("float16")
+    bfloat16_scale = builders.float32_to_bfloat16_carrier(scale)
+    bfloat16_bias = builders.float32_to_bfloat16_carrier(bias)
+    bfloat16_item = _finalize(
+        spec, codes, {10: bfloat16_scale, 13: bfloat16_bias}
+    )
+    assert bfloat16_item.parameters[10].dtype == np.dtype("uint16")
+    assert bfloat16_item.parameters[13].dtype == np.dtype("uint16")
+    np.testing.assert_array_equal(bfloat16_item.parameters[10], bfloat16_scale)
+    np.testing.assert_array_equal(bfloat16_item.parameters[13], bfloat16_bias)
     with pytest.raises(QuantizationError):
-        _finalize(spec, codes, {10: scale, 13: bias.astype(np.float16)})
+        _finalize(spec, codes, {10: scale, 13: bias.astype(np.float64)})
+    with pytest.raises(QuantizationError):
+        _finalize(spec, codes, {10: scale.astype(np.int32), 13: bias})
     with pytest.raises(QuantizationError):
         _finalize(spec, codes, {10: scale, 13: np.zeros((4,), dtype=np.float32)})
     with pytest.raises(QuantizationError, match="finite"):
         _finalize(spec, codes, {10: scale, 13: np.full((2, 2), np.nan, dtype=np.float32)})
+    bad_bfloat16 = bfloat16_bias.copy()
+    bad_bfloat16[0, 0] = 0x7FC0
+    with pytest.raises(QuantizationError, match="finite"):
+        _finalize(spec, codes, {10: bfloat16_scale, 13: bad_bfloat16})
     with pytest.raises(QuantizationError):
         _finalize(spec, codes, {10: scale})
     with pytest.raises(QuantizationError):
@@ -624,6 +693,146 @@ def test_finalize_validates_mlx_bias_parameter_role() -> None:
 
 
 # -- minimal safetensors reader --------------------------------------------
+
+
+def test_read_safetensors_allows_unselected_standard_dtypes(tmp_path) -> None:
+    fixture = builders.mlx_affine_fixture(
+        bits=4,
+        group_size=32,
+        out_features=4,
+        in_features=64,
+        scale_dtype="bfloat16",
+        bias_dtype="float16",
+    )
+    prefix = "layer.0"
+    keys = (
+        f"{prefix}.weight",
+        f"{prefix}.scales",
+        f"{prefix}.biases",
+    )
+    path = tmp_path / "model.safetensors"
+    path.write_bytes(
+        builders.build_safetensors(
+            {
+                "extra.i64": ("I64", np.array([1, -2], dtype=np.int64)),
+                "extra.bool": ("BOOL", np.array([True, False], dtype=np.bool_)),
+                keys[0]: ("U32", fixture["weight"]),
+                keys[1]: ("BF16", fixture["scales"]),
+                keys[2]: ("F16", fixture["biases"]),
+            }
+        )
+    )
+    loaded = read_safetensors(path, names=keys)
+    assert list(loaded) == list(keys)
+    for name in keys:
+        assert loaded[name].flags.writeable
+        loaded[name][0, 0] = 0
+    reread = read_safetensors(path, names=keys)
+    np.testing.assert_array_equal(reread[keys[0]], fixture["weight"])
+    np.testing.assert_array_equal(reread[keys[1]], fixture["scales"])
+    np.testing.assert_array_equal(reread[keys[2]], fixture["biases"])
+    with pytest.raises(QuantizationError, match="unsupported safetensors dtype"):
+        read_safetensors(path, names=("extra.i64",))
+    with pytest.raises(QuantizationError, match="unsupported safetensors dtype"):
+        read_safetensors(path)
+
+    x = _input_x("float16", shape=(2, 64))
+    result = import_mlx_affine_linear_testcase(
+        x,
+        safetensors_path=path,
+        layer_prefix=prefix,
+        output_dir=tmp_path / "unselected-dtypes",
+        bits=4,
+        group_size=32,
+        x_dtype="float16",
+    )
+    assert validate_testcase(result.path).valid
+
+
+def test_read_safetensors_accepts_every_standard_unselected_dtype(tmp_path) -> None:
+    fixture = builders.mlx_affine_fixture(bits=4, group_size=32)
+    prefix = "layer.0"
+    keys = (
+        f"{prefix}.weight",
+        f"{prefix}.scales",
+        f"{prefix}.biases",
+    )
+    extras = {
+        "BOOL": np.array([True, False]),
+        "U8": np.array([1, 2], dtype=np.uint8),
+        "I8": np.array([-1, 2], dtype=np.int8),
+        "F8_E5M2": np.array([0x3C, 0x40], dtype=np.uint8),
+        "F8_E4M3": np.array([0x38, 0x40], dtype=np.uint8),
+        "I16": np.array([-1, 2], dtype=np.int16),
+        "U16": np.array([1, 2], dtype=np.uint16),
+        "F16": np.array([1.0, -2.0], dtype=np.float16),
+        "BF16": np.array([0x3F80, 0x4000], dtype=np.uint16),
+        "I32": np.array([-1, 2], dtype=np.int32),
+        "U32": np.array([1, 2], dtype=np.uint32),
+        "F32": np.array([1.0, -2.0], dtype=np.float32),
+        "I64": np.array([-1, 2], dtype=np.int64),
+        "U64": np.array([1, 2], dtype=np.uint64),
+        "F64": np.array([1.0, -2.0], dtype=np.float64),
+    }
+    tensors: dict[str, tuple[str, np.ndarray]] = {
+        f"extra.{name}": (name, array) for name, array in extras.items()
+    }
+    tensors[keys[0]] = ("U32", fixture["weight"])
+    tensors[keys[1]] = ("F32", fixture["scales"])
+    tensors[keys[2]] = ("F32", fixture["biases"])
+    path = tmp_path / "all-standard.safetensors"
+    path.write_bytes(builders.build_safetensors(tensors))
+    loaded = read_safetensors(path, names=keys)
+    assert list(loaded) == list(keys)
+    np.testing.assert_array_equal(loaded[keys[0]], fixture["weight"])
+    for name in ("I64", "U64", "F64", "F8_E4M3", "F8_E5M2", "BOOL"):
+        with pytest.raises(QuantizationError, match="unsupported safetensors dtype"):
+            read_safetensors(path, names=(f"extra.{name}",))
+
+
+def test_read_safetensors_rejects_invalid_unselected_offsets(tmp_path) -> None:
+    fixture = builders.mlx_affine_fixture(bits=4, group_size=32)
+    prefix = "layer.0"
+    keys = (
+        f"{prefix}.weight",
+        f"{prefix}.scales",
+        f"{prefix}.biases",
+    )
+    blob = builders.build_safetensors(
+        {
+            "extra.i64": ("I64", np.array([1, 2], dtype=np.int64)),
+            keys[0]: ("U32", fixture["weight"]),
+            keys[1]: ("F32", fixture["scales"]),
+            keys[2]: ("F32", fixture["biases"]),
+        }
+    )
+    (header_len,) = struct.unpack("<Q", blob[:8])
+    header = json.loads(blob[8 : 8 + header_len].decode("utf-8"))
+    data = blob[8 + header_len :]
+
+    def rewrite(mutator) -> bytes:
+        mutated = json.loads(json.dumps(header))
+        mutator(mutated)
+        encoded = json.dumps(mutated, separators=(",", ":")).encode("utf-8")
+        return struct.pack("<Q", len(encoded)) + encoded + data
+
+    overlap = tmp_path / "overlap.safetensors"
+    overlap.write_bytes(
+        rewrite(lambda h: h["extra.i64"].update({"data_offsets": [4, 20]}))
+    )
+    with pytest.raises(QuantizationError, match="overlaps"):
+        read_safetensors(overlap, names=keys)
+
+    out_of_bounds = tmp_path / "oob.safetensors"
+    out_of_bounds.write_bytes(
+        rewrite(
+            lambda h: h["extra.i64"].update(
+                {"data_offsets": [len(data) - 4, len(data) + 4]}
+            )
+        )
+    )
+    with pytest.raises(QuantizationError, match="out of bounds"):
+        read_safetensors(out_of_bounds, names=keys)
 
 
 def test_read_safetensors_all_supported_dtypes_and_metadata(tmp_path) -> None:
@@ -825,11 +1034,12 @@ def test_import_mlx_affine_linear_testcase_raw_arrays(
         item["value_id"]: codec.read(result.path / item["payload"])
         for item in manifest["quantization_parameters"]
     }
+    assert parameters[1].dtype == scale_dtype
+    assert parameters[2].dtype == bias_dtype
     for value_id in (1, 2):
-        assert parameters[value_id].dtype == "float32"
         assert parameters[value_id].shape == (4, 2)
-    np.testing.assert_array_equal(parameters[1].data, fixture["scales_f32"])
-    np.testing.assert_array_equal(parameters[2].data, fixture["biases_f32"])
+    np.testing.assert_array_equal(parameters[1].data, fixture["scales"])
+    np.testing.assert_array_equal(parameters[2].data, fixture["biases"])
 
     item = import_mlx_affine_weight(
         fixture["weight"],
@@ -849,6 +1059,120 @@ def test_import_mlx_affine_linear_testcase_raw_arrays(
         np.testing.assert_array_equal(
             x if key == "x" else fixture[key], snapshot
         )
+
+
+@pytest.mark.parametrize(
+    ("scale_dtype", "bias_dtype"),
+    [("float16", "float16"), ("bfloat16", "bfloat16"), ("float16", "bfloat16")],
+)
+def test_import_mlx_affine_linear_testcase_preserves_native_parameter_dtypes(
+    tmp_path, scale_dtype, bias_dtype
+) -> None:
+    fixture = builders.mlx_affine_fixture(
+        bits=4,
+        group_size=32,
+        out_features=4,
+        in_features=64,
+        scale_dtype=scale_dtype,
+        bias_dtype=bias_dtype,
+    )
+    x = _input_x("float16")
+    result = import_mlx_affine_linear_testcase(
+        x,
+        fixture["weight"],
+        fixture["scales"],
+        fixture["biases"],
+        output_dir=tmp_path / f"native-{scale_dtype}-{bias_dtype}",
+        bits=4,
+        group_size=32,
+        x_dtype="float16",
+    )
+    validation = validate_testcase(result.path)
+    assert validation.valid, validation.to_dict()
+    manifest = validation.manifest
+    by_id = {
+        item["value_id"]: item for item in manifest["quantization_parameters"]
+    }
+    assert by_id[1]["dtype"] == scale_dtype
+    assert by_id[2]["dtype"] == bias_dtype
+    views = {
+        value_id: codec.read(result.path / item["payload"])
+        for value_id, item in by_id.items()
+    }
+    assert views[1].dtype == scale_dtype
+    assert views[2].dtype == bias_dtype
+    np.testing.assert_array_equal(views[1].data, fixture["scales"])
+    np.testing.assert_array_equal(views[2].data, fixture["biases"])
+
+    item = import_mlx_affine_weight(
+        fixture["weight"],
+        fixture["scales"],
+        fixture["biases"],
+        bits=4,
+        group_size=32,
+        scale_value_id=1,
+        bias_value_id=2,
+    )
+    y_native = _linear_output(item, x, "float16")
+    f32_values = {
+        1: _parameter_view(views[1].as_float32()),
+        2: _parameter_view(views[2].as_float32()),
+    }
+    y_float32 = mlx_affine_linear_w4a16(
+        x,
+        _codes_view(item.codes, "uint4"),
+        item.spec,
+        values=f32_values,
+    )
+    np.testing.assert_array_equal(y_native, y_float32)
+    saved_y = codec.read(result.path / manifest["outputs"][0]["payload"]).data
+    np.testing.assert_array_equal(saved_y, y_native)
+
+
+def test_mlx_native_parameter_linear_matches_float32_cast_bit_for_bit() -> None:
+    fixture = builders.mlx_affine_fixture(
+        bits=4,
+        group_size=32,
+        out_features=4,
+        in_features=64,
+        scale_dtype="bfloat16",
+        bias_dtype="float16",
+    )
+    # Non-exact float32 values force distinct fp16/bf16 rounding.
+    scales_f32 = np.array(
+        [[0.1, -0.3], [1.7, -0.013], [0.07, 0.9], [-0.33, 2.1]],
+        dtype=np.float32,
+    )
+    biases_f32 = np.array(
+        [[-0.07, 0.9], [0.33, -2.1], [0.11, 0.017], [1.3, -0.7]],
+        dtype=np.float32,
+    )
+    scales = builders.float32_to_bfloat16_carrier(scales_f32)
+    biases = biases_f32.astype(np.float16)
+    item = import_mlx_affine_weight(
+        fixture["weight"],
+        scales,
+        biases,
+        bits=4,
+        group_size=32,
+        scale_value_id=1,
+        bias_value_id=2,
+    )
+    x = _input_x("float16")
+    y_native = _linear_output(item, x, "float16")
+    f32_values = {
+        1: _parameter_view(bfloat16_bytes_to_float32(scales)),
+        2: _parameter_view(biases.astype(np.float32)),
+    }
+    y_float32 = mlx_affine_linear_w4a16(
+        x,
+        _codes_view(item.codes, "uint4"),
+        item.spec,
+        values=f32_values,
+    )
+    np.testing.assert_array_equal(y_native, y_float32)
+    assert not np.array_equal(bfloat16_bytes_to_float32(scales), scales_f32)
+    assert not np.array_equal(biases.astype(np.float32), biases_f32)
 
 
 def test_import_mlx_affine_linear_testcase_safetensors_path(tmp_path) -> None:

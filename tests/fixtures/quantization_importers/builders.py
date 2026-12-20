@@ -652,12 +652,21 @@ def torchao_int4_signed_fixture() -> dict[str, Any]:
 # -- MLX affine fixtures ----------------------------------------------------
 
 _SAFETENSORS_DTYPES = {
-    "F32": np.dtype("<f4"),
+    "BOOL": np.dtype("?"),
+    "U8": np.dtype("<u1"),
+    "I8": np.dtype("<i1"),
+    "F8_E5M2": np.dtype("<u1"),
+    "F8_E4M3": np.dtype("<u1"),
+    "I16": np.dtype("<i2"),
+    "U16": np.dtype("<u2"),
     "F16": np.dtype("<f2"),
     "BF16": np.dtype("<u2"),
-    "U32": np.dtype("<u4"),
-    "U8": np.dtype("<u1"),
     "I32": np.dtype("<i4"),
+    "U32": np.dtype("<u4"),
+    "F32": np.dtype("<f4"),
+    "I64": np.dtype("<i8"),
+    "U64": np.dtype("<u8"),
+    "F64": np.dtype("<f8"),
 }
 
 

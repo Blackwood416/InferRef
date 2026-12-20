@@ -1,10 +1,10 @@
 """Convenience helper for tracing one ``mlx-lm`` generation step (freeze §9.4).
 
-``mlx-lm`` is POSIX-oriented: on Windows importing it fails while resolving the
-POSIX-only ``resource`` module. The helper guards that import and reports a
-clear installation/platform error instead of leaking a raw ``ModuleNotFoundError``.
-It never touches ``mx.metal.*`` or wired-memory APIs, so it is device-agnostic
-(CPU-safe on Windows/Linux, Metal on macOS).
+``trace_mlx_lm_step`` wraps a caller-supplied compatible model so it does not
+import ``mlx_lm`` itself; it works on Windows ``mlx-cpu`` and anywhere a model
+with ``named_modules()`` is available. It never touches ``mx.metal.*`` or
+wired-memory APIs, so it is device-agnostic (CPU-safe on Windows/Linux, Metal
+on macOS).
 """
 
 from __future__ import annotations
@@ -19,32 +19,6 @@ from inferref.frontend.mlx.hierarchical import (
     compile_mlx_step_trace,
 )
 from inferref.ir.package import TracePackage
-
-_MLX_LM_GUIDANCE = (
-    'The mlx-lm step helper requires the optional "mlx-lm" package. Install it '
-    'with: pip install "inferref[mlx-lm]" (macOS/Linux with Python >= 3.11). '
-    "mlx-lm is not supported on Windows because it imports the POSIX-only "
-    '"resource" module; trace an MLX model directly on Windows instead.'
-)
-
-
-def _require_mlx_lm() -> Any:
-    try:
-        import mlx_lm
-    except ModuleNotFoundError as exc:
-        if exc.name == "resource":
-            raise ImportError(
-                "mlx-lm cannot be imported on this platform: it requires the "
-                'POSIX-only "resource" module (Windows is unsupported). '
-                + _MLX_LM_GUIDANCE
-            ) from exc
-        raise ImportError(_MLX_LM_GUIDANCE) from exc
-    except Exception as exc:
-        raise ImportError(
-            f"mlx-lm is unavailable ({type(exc).__name__}: {exc}). "
-            + _MLX_LM_GUIDANCE
-        ) from exc
-    return mlx_lm
 
 
 def _is_array(value: Any) -> bool:
@@ -117,13 +91,37 @@ class _MlxLmStepAdapter:
 
 def _normalise_prompt_tokens(prompt_tokens: Any, adapter: Any | None) -> Any:
     if _is_array(prompt_tokens):
+        shape = getattr(prompt_tokens, "shape", None)
+        if shape is not None and len(tuple(shape)) != 2:
+            raise HierarchicalTraceError(
+                "prompt_tokens must be a 2D [batch, seq_len] array, got shape "
+                f"{tuple(shape)}"
+            )
         return prompt_tokens
-    array_fn = getattr(adapter, "array", None) if adapter is not None else None
-    if callable(array_fn) and isinstance(prompt_tokens, (list, tuple)):
+    if isinstance(prompt_tokens, (list, tuple)):
+        if not prompt_tokens or all(type(item) is int for item in prompt_tokens):
+            raise HierarchicalTraceError(
+                "prompt_tokens must be 2D [batch, seq_len] tokens; 1D or empty "
+                "Python token sequences are not accepted"
+            )
+        if not all(
+            isinstance(row, (list, tuple))
+            and all(type(value) is int for value in row)
+            for row in prompt_tokens
+        ):
+            raise HierarchicalTraceError(
+                "prompt_tokens must be a 2D [batch, seq_len] sequence of integers"
+            )
+        array_fn = getattr(adapter, "array", None) if adapter is not None else None
+        if not callable(array_fn):
+            raise HierarchicalTraceError(
+                "prompt_tokens sequence requires an mx.array adapter"
+            )
+        rows = [list(row) for row in prompt_tokens]
         int32 = getattr(adapter, "int32", None)
         if int32 is not None:
-            return array_fn(list(prompt_tokens), dtype=int32)
-        return array_fn(list(prompt_tokens))
+            return array_fn(rows, dtype=int32)
+        return array_fn(rows)
     return prompt_tokens
 
 
@@ -140,12 +138,13 @@ def trace_mlx_lm_step(
 ) -> TracePackage:
     """Trace one ``mlx-lm`` prefill (multi-token) or decode (single-token) step.
 
-    ``prompt_tokens`` may be a single-token or multi-token MLX array. ``cache``
-    is passed through to the wrapped model when supplied. The model output is
-    adapted to a single logits array before entering
-    :func:`compile_mlx_step_trace`, so tuple/container returns work unchanged.
+    ``prompt_tokens`` must be a 2D ``[batch, seq_len]`` array or nested integer
+    sequence (1D token sequences are rejected). ``cache`` is passed through to
+    the wrapped model when supplied. The model output is adapted to a single
+    logits array before entering :func:`compile_mlx_step_trace`, so
+    tuple/container returns work unchanged. This helper does not import
+    ``mlx_lm``; the caller supplies a compatible model.
     """
-    _require_mlx_lm()
     adapter = kwargs.get("mx")
     if adapter is None:
         try:
