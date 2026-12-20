@@ -79,6 +79,8 @@ def unpack_mlx_uint32_weight(packed_u32: np.ndarray, *, bits: int) -> np.ndarray
 
     ``bits=4`` yields eight codes per word in ``[0, 15]``; ``bits=8`` yields
     four codes per word in ``[0, 255]``. The input array is never mutated.
+    Bounded-memory chunking assumes a C-contiguous input; a non-contiguous
+    view is materialised once as a contiguous copy before chunking.
     """
     if type(bits) is not int or bits not in _MLX_BITS:
         raise QuantizationError("MLX affine bits must be 4 or 8")
@@ -98,7 +100,7 @@ def unpack_mlx_uint32_weight(packed_u32: np.ndarray, *, bits: int) -> np.ndarray
     if columns == 0 or out.size == 0:
         return out
     leading_count = math.prod(packed_u32.shape[:-1])
-    rows = packed_u32.reshape(leading_count, columns)
+    rows = np.ascontiguousarray(packed_u32).reshape(leading_count, columns)
     out_rows = out.reshape(leading_count, columns * pack_factor)
     row_bytes = columns * packed_u32.dtype.itemsize
     chunk_rows = max(1, _UNPACK_CHUNK_BYTES // row_bytes)

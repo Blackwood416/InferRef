@@ -866,6 +866,18 @@ def _prepare_quantized_leaf(
             f"quantized leaf {label!r}: packed weight dtype must be uint32, got "
             f"{weight_dtype!r}"
         )
+    if weight_np.ndim >= 1:
+        packed_logical_shape = (
+            *tuple(int(dim) for dim in weight_np.shape[:-1]),
+            int(weight_np.shape[-1]) * (32 // bits),
+        )
+        if leaf_kind == QUANTIZED_LINEAR and len(packed_logical_shape) != 2:
+            raise HierarchicalTraceError(
+                f"quantized leaf {label!r}: weight logical shape "
+                f"{packed_logical_shape} must be rank 2 (2D) "
+                "[out_features, in_features]; multi-expert/MoE quantized "
+                "leaves are not yet supported"
+            )
     try:
         codes = unpack_mlx_uint32_weight(weight_np, bits=bits)
     except ValueError as exc:

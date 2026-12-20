@@ -119,9 +119,15 @@ def _normalise_prompt_tokens(prompt_tokens: Any, adapter: Any | None) -> Any:
             )
         rows = [list(row) for row in prompt_tokens]
         int32 = getattr(adapter, "int32", None)
-        if int32 is not None:
-            return array_fn(rows, dtype=int32)
-        return array_fn(rows)
+        try:
+            if int32 is not None:
+                return array_fn(rows, dtype=int32)
+            return array_fn(rows)
+        except Exception as exc:
+            raise HierarchicalTraceError(
+                "prompt_tokens must be a rectangular 2D [batch, seq_len] "
+                "integer sequence"
+            ) from exc
     return prompt_tokens
 
 

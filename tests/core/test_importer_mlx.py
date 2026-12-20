@@ -145,6 +145,7 @@ def test_unpack_mlx_uint32_weight_lsb_first_vectors() -> None:
     unpacked4 = unpack_mlx_uint32_weight(words4, bits=4)
     assert unpacked4.dtype == np.dtype("uint8")
     assert unpacked4.shape == (1, 16)
+    assert unpacked4.flags.c_contiguous
     np.testing.assert_array_equal(
         unpacked4[0],
         np.array(
@@ -157,6 +158,7 @@ def test_unpack_mlx_uint32_weight_lsb_first_vectors() -> None:
     unpacked8 = unpack_mlx_uint32_weight(words8, bits=8)
     assert unpacked8.dtype == np.dtype("uint8")
     assert unpacked8.shape == (1, 8)
+    assert unpacked8.flags.c_contiguous
     np.testing.assert_array_equal(
         unpacked8[0],
         np.array([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88], dtype=np.uint8),
@@ -220,7 +222,20 @@ def test_unpack_mlx_uint32_weight_chunked_matches_naive(
         expected = _naive_unpack(packed, bits=bits)
         assert unpacked.shape == expected.shape
         assert unpacked.dtype == np.dtype("uint8")
+        assert unpacked.flags.c_contiguous
         np.testing.assert_array_equal(unpacked, expected)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("shape", [(3, 0), (0, 4)])
+def test_unpack_mlx_uint32_weight_zero_length_shapes(bits, shape) -> None:
+    packed = np.zeros(shape, dtype=np.uint32)
+    unpacked = unpack_mlx_uint32_weight(packed, bits=bits)
+    expected = _naive_unpack(packed, bits=bits)
+    assert unpacked.shape == expected.shape
+    assert unpacked.dtype == np.dtype("uint8")
+    assert unpacked.flags.c_contiguous
+    np.testing.assert_array_equal(unpacked, expected)
 
 
 @pytest.mark.parametrize("bits", [2, 3, 6, 16, True, False, 4.0, "4", None])
@@ -785,7 +800,17 @@ def test_read_safetensors_accepts_every_standard_unselected_dtype(tmp_path) -> N
     loaded = read_safetensors(path, names=keys)
     assert list(loaded) == list(keys)
     np.testing.assert_array_equal(loaded[keys[0]], fixture["weight"])
-    for name in ("I64", "U64", "F64", "F8_E4M3", "F8_E5M2", "BOOL"):
+    for name in (
+        "I64",
+        "U64",
+        "F64",
+        "F8_E4M3",
+        "F8_E5M2",
+        "BOOL",
+        "I8",
+        "I16",
+        "U16",
+    ):
         with pytest.raises(QuantizationError, match="unsupported safetensors dtype"):
             read_safetensors(path, names=(f"extra.{name}",))
 

@@ -911,6 +911,20 @@ def test_trace_mlx_lm_step_rejects_1d_or_empty_python_tokens(
     assert "[batch, seq_len]" in message
 
 
+def test_trace_mlx_lm_step_rejects_ragged_2d_python_tokens(tmp_path) -> None:
+    from inferref.frontend.mlx import mlx_lm
+
+    with pytest.raises(
+        HierarchicalTraceError, match="rectangular 2D \\[batch, seq_len\\]"
+    ):
+        mlx_lm.trace_mlx_lm_step(
+            object(),
+            [[1, 2], [3, 4, 5]],
+            output_dir=tmp_path / "trace",
+            mx=FakeMx(),
+        )
+
+
 def test_trace_mlx_lm_step_rejects_1d_array_tokens(tmp_path) -> None:
     from inferref.frontend.mlx import mlx_lm
 

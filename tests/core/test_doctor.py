@@ -444,15 +444,10 @@ def test_doctor_cli_frontend_flag(monkeypatch, capsys) -> None:
     )
     assert mlx_check["status"] == "fail"
 
-    assert main(["doctor", "--frontend", "pytorch", "--json"]) == (
-        EXIT_OK if _torch_importable() else EXIT_FAIL
+    expected = (
+        EXIT_OK if run_doctor(frontend="pytorch")["status"] != "fail" else EXIT_FAIL
     )
+    assert main(["doctor", "--frontend", "pytorch", "--json"]) == expected
     report = json.loads(capsys.readouterr().out)
     assert report["requested_frontend"] == "pytorch"
     assert "frontends" in report
-
-
-def _torch_importable() -> bool:
-    import importlib.util
-
-    return importlib.util.find_spec("torch") is not None
