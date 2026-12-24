@@ -16,11 +16,13 @@ accumulate.
 Automatic leaf quantization recognises ``mlx.nn.QuantizedLinear`` and
 ``QuantizedSwitchLinear`` (or a duck-typed module with
 ``bits``/``group_size``/``mode`` plus ``weight``/``scales``) and attaches the
-MLX affine ``QuantizationSpec`` descriptor with unpacked logical codes and
-raw-preserved scale/bias tensors. ``QuantizedSwitchLinear`` preserves every
-dynamic input (``x``, expert ``indices``, ...) with the 3D ``[E, O, I]``
-weight last; unrecognized multi-input quantized modules and unsupported
-configurations fail closed.
+MLX affine or microscaling (``mxfp4``/``mxfp8``/``nvfp4``)
+``QuantizationSpec`` descriptor with unpacked logical codes and raw-preserved
+scale/bias tensors. Microscaling leaves carry raw ``uint8`` scale bytes and,
+for ``nvfp4`` only, an optional scalar float32 ``global_scale``.
+``QuantizedSwitchLinear`` preserves every dynamic input (``x``, expert
+``indices``, ...) with the 3D ``[E, O, I]`` weight last; unrecognized
+multi-input quantized modules and unsupported configurations fail closed.
 """
 
 from __future__ import annotations
@@ -62,7 +64,13 @@ from inferref.ir.version import (
     QUANTIZED_FORMAT_VERSION,
 )
 from inferref.quantization.importers.mlx import unpack_mlx_uint32_weight
-from inferref.quantization.spec import MLX_AFFINE_SCHEMES, QuantizationSpec
+from inferref.quantization.spec import (
+    MLX_AFFINE_SCHEMES,
+    MLX_MICROSCALING_GROUP_SIZE,
+    MLX_MICROSCALING_SCALE_DTYPES,
+    MLX_MICROSCALING_SCHEMES,
+    QuantizationSpec,
+)
 from inferref.region.boundary import derive_boundary
 from inferref.tensor import codec
 
@@ -105,6 +113,12 @@ NORM = "Norm"
 _STEP_ID = re.compile(r"[A-Za-z0-9_.-]+")
 _MLX_BITS = (2, 3, 4, 5, 6, 8)
 _MLX_GROUP_SIZES = (32, 64, 128)
+_MLX_MICROSCALING_MODE_SCHEMES = {
+    "mxfp4": "mlx-mxfp4/v1",
+    "mxfp8": "mlx-mxfp8/v1",
+    "nvfp4": "mlx-nvfp4/v1",
+}
+_MLX_MICROSCALING_MODE_BITS = {"mxfp4": 4, "mxfp8": 8, "nvfp4": 4}
 _PARAMETER_DTYPES = ("float32", "float16", "bfloat16")
 
 
@@ -137,7 +151,7 @@ class _Span:
 
 @dataclass
 class _QuantizedLeaf:
-    """Resolved MLX affine quantization for one quantized leaf module."""
+    """Resolved MLX affine or microscaling quantization for one leaf module."""
 
     weight_id: int
     bias_id: int | None
@@ -396,6 +410,14 @@ def _safe_getattr(module: Any, name: str) -> Any:
 
 
 def _looks_quantized(module: Any) -> bool:
+    """Detect MLX affine or microscaling quantized modules.
+
+    Explicit MLX quantized class names are always recognised. Duck-typed
+    modules require ``bits``/``group_size``/``mode`` plus ``weight``/``scales``;
+    ``biases`` is deliberately not required so microscaling modules without
+    biases are captured while affine modules missing biases still fail closed
+    during quantized leaf preparation.
+    """
     class_name = type(module).__name__
     if class_name in (
         QUANTIZED_LINEAR,
@@ -802,9 +824,9 @@ class _StepCapture:
                 if len(frame.input_ids) != 1:
                     raise HierarchicalTraceError(
                         f"quantized leaf {selection.path!r} received "
-                        f"{len(frame.input_ids)} tensor inputs; multi-input "
-                        "quantized modules are only supported for "
-                        "QuantizedSwitchLinear leaves"
+                        f"{len(frame.input_ids)} tensor inputs; unrecognized "
+                        "multi-input quantized modules fail closed and are "
+                        "only supported for QuantizedSwitchLinear leaves"
                     )
                 positional = (
                     TensorRef(frame.input_ids[0]),
@@ -845,9 +867,32 @@ def _prepare_quantized_leaf(
     leaf_kind: str | None = None,
 ) -> _QuantizedLeaf:
     label = path or type(module).__name__
+    mode = _safe_getattr(module, "mode")
+    if mode == "affine":
+        return _prepare_affine_quantized_leaf(
+            path, module, adapter, table, leaf_kind=leaf_kind
+        )
+    if isinstance(mode, str) and mode in _MLX_MICROSCALING_MODE_SCHEMES:
+        return _prepare_microscaling_quantized_leaf(
+            path, module, adapter, table, leaf_kind=leaf_kind
+        )
+    raise HierarchicalTraceError(
+        f"quantized leaf {label!r}: unsupported mode {mode!r}; expected "
+        "'affine', 'mxfp4', 'mxfp8' or 'nvfp4'"
+    )
+
+
+def _prepare_affine_quantized_leaf(
+    path: str,
+    module: Any,
+    adapter: Any | None,
+    table: _ValueTable,
+    *,
+    leaf_kind: str | None = None,
+) -> _QuantizedLeaf:
+    label = path or type(module).__name__
     bits = _safe_getattr(module, "bits")
     group_size = _safe_getattr(module, "group_size")
-    mode = _safe_getattr(module, "mode")
     weight = _safe_getattr(module, "weight")
     scales = _safe_getattr(module, "scales")
     biases = _safe_getattr(module, "biases")
@@ -861,11 +906,6 @@ def _prepare_quantized_leaf(
         raise HierarchicalTraceError(
             f"quantized leaf {label!r}: unsupported group_size {group_size!r}; "
             "MLX affine requires group_size in (32, 64, 128)"
-        )
-    if mode != "affine":
-        raise HierarchicalTraceError(
-            f"quantized leaf {label!r}: unsupported mode {mode!r}; only 'affine' "
-            "is supported"
         )
     missing = [
         name
@@ -998,29 +1038,248 @@ def _prepare_quantized_leaf(
             f"{scheme} range [{low}, {high}]"
         )
     table.set_quantization(weight_id, spec)
+    bias_id = _prepare_unquantized_bias(path, module, adapter, table, label)
+    return _QuantizedLeaf(weight_id=weight_id, bias_id=bias_id, spec=spec)
 
-    unquantized_bias = _safe_getattr(module, "bias")
-    unquantized_bias_id: int | None = None
-    if unquantized_bias is not None:
-        if not _is_array(unquantized_bias):
-            raise HierarchicalTraceError(
-                f"quantized leaf {label!r}: bias attribute must be an array"
-            )
-        bias_np, bias_dtype = convert.to_numpy(unquantized_bias, mx=adapter)
-        if bias_dtype not in _PARAMETER_DTYPES:
-            raise HierarchicalTraceError(
-                f"quantized leaf {label!r}: bias dtype {bias_dtype!r} is "
-                "unsupported; expected float32, float16 or bfloat16"
-            )
-        unquantized_bias_id = table.intern_numpy(
-            bias_np,
-            bias_dtype,
-            role="parameter",
-            qualified_name=_qualified_name(path, "bias"),
-            cache_key=(path, "bias"),
+
+def _weight_rank_error(
+    label: str, shape: tuple[int, ...], expected_rank: int
+) -> HierarchicalTraceError:
+    if expected_rank == 3:
+        return HierarchicalTraceError(
+            f"quantized leaf {label!r}: weight logical shape {shape} must be "
+            "rank 3 (3D) [experts, out_features, in_features] for "
+            "QuantizedSwitchLinear"
         )
-    return _QuantizedLeaf(
-        weight_id=weight_id, bias_id=unquantized_bias_id, spec=spec
+    return HierarchicalTraceError(
+        f"quantized leaf {label!r}: weight logical shape {shape} must be rank 2 "
+        "(2D) [out_features, in_features]; multi-expert/MoE quantized leaves "
+        "require QuantizedSwitchLinear"
+    )
+
+
+def _prepare_microscaling_quantized_leaf(
+    path: str,
+    module: Any,
+    adapter: Any | None,
+    table: _ValueTable,
+    *,
+    leaf_kind: str | None = None,
+) -> _QuantizedLeaf:
+    label = path or type(module).__name__
+    mode = _safe_getattr(module, "mode")
+    scheme = _MLX_MICROSCALING_MODE_SCHEMES[mode]
+    bits = _safe_getattr(module, "bits")
+    group_size = _safe_getattr(module, "group_size")
+    expected_bits = _MLX_MICROSCALING_MODE_BITS[mode]
+    expected_group_size = MLX_MICROSCALING_GROUP_SIZE[scheme]
+    if type(bits) is not int or bits != expected_bits:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: MLX {mode} requires bits "
+            f"{expected_bits}, got {bits!r}"
+        )
+    if type(group_size) is not int or group_size != expected_group_size:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: MLX {mode} requires group_size "
+            f"{expected_group_size}, got {group_size!r}"
+        )
+    if leaf_kind == EMBEDDING or type(module).__name__ == "QuantizedEmbedding":
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: MLX {mode} microscaling is only "
+            "supported for QuantizedLinear and QuantizedSwitchLinear, not "
+            "QuantizedEmbedding"
+        )
+    expected_rank = 3 if leaf_kind == QUANTIZED_SWITCH_LINEAR else 2
+    weight = _safe_getattr(module, "weight")
+    scales = _safe_getattr(module, "scales")
+    biases = _safe_getattr(module, "biases")
+    missing = [
+        name
+        for name, value in (("weight", weight), ("scales", scales))
+        if not _is_array(value)
+    ]
+    if missing:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: missing or non-tensor "
+            + ", ".join(missing)
+            + f"; MLX {mode} microscaling requires weight and scales"
+        )
+    if biases is not None:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: MLX {mode} microscaling requires "
+            "biases to be absent or None"
+        )
+
+    weight_np, weight_dtype = convert.to_numpy(weight, mx=adapter)
+    if weight_dtype != "uint32":
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: packed weight dtype must be uint32, got "
+            f"{weight_dtype!r}"
+        )
+    if weight_np.ndim < 1:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: packed weight must have rank >= 1"
+        )
+    packed_logical_shape = (
+        *tuple(int(dim) for dim in weight_np.shape[:-1]),
+        (int(weight_np.shape[-1]) * 32) // bits,
+    )
+    if len(packed_logical_shape) != expected_rank:
+        raise _weight_rank_error(label, packed_logical_shape, expected_rank)
+    try:
+        codes = unpack_mlx_uint32_weight(weight_np, bits=bits)
+    except ValueError as exc:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: cannot unpack MLX {mode} weight: {exc}"
+        ) from exc
+    logical_shape = tuple(int(dim) for dim in codes.shape)
+    if len(logical_shape) != expected_rank:
+        raise _weight_rank_error(label, logical_shape, expected_rank)
+    if (
+        not logical_shape
+        or logical_shape[-1] < 1
+        or logical_shape[-1] % group_size != 0
+    ):
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: logical shape {logical_shape} is not "
+            f"divisible by group_size {group_size}"
+        )
+    expected_parameter_shape = (
+        *logical_shape[:-1],
+        logical_shape[-1] // group_size,
+    )
+
+    scales_np, scales_dtype = convert.to_numpy(scales, mx=adapter)
+    if scales_dtype != "uint8":
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: {mode} scales dtype must be uint8 raw "
+            f"bytes, got {scales_dtype!r}"
+        )
+    if tuple(scales_np.shape) != expected_parameter_shape:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: scales shape {tuple(scales_np.shape)} "
+            f"does not match expected parameter shape {expected_parameter_shape}"
+        )
+    if mode == "nvfp4":
+        if np.any((scales_np & 0x7F) == 0x7F):
+            raise HierarchicalTraceError(
+                f"quantized leaf {label!r}: nvfp4 scale bytes must not contain "
+                "FP8 E4M3 NaN bytes 0x7F/0xFF"
+            )
+    elif np.any(scales_np == 0xFF):
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: {mode} E8M0 scale byte 0xFF (NaN) is "
+            "not allowed"
+        )
+    if mode == "mxfp8" and np.any((codes & 0x7F) == 0x7F):
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: mxfp8 weight codes must not contain "
+            "FP8 E4M3 NaN bytes 0x7F/0xFF"
+        )
+
+    global_scale = _safe_getattr(module, "global_scale")
+    global_scale_np: np.ndarray | None = None
+    if global_scale is not None:
+        if mode != "nvfp4":
+            raise HierarchicalTraceError(
+                f"quantized leaf {label!r}: global_scale is only supported for "
+                f"nvfp4, not {mode}"
+            )
+        if not _is_array(global_scale):
+            raise HierarchicalTraceError(
+                f"quantized leaf {label!r}: global_scale must be an array"
+            )
+        global_scale_np, global_scale_dtype = convert.to_numpy(
+            global_scale, mx=adapter
+        )
+        if global_scale_dtype != "float32":
+            raise HierarchicalTraceError(
+                f"quantized leaf {label!r}: global_scale dtype must be float32, "
+                f"got {global_scale_dtype!r}"
+            )
+        if tuple(global_scale_np.shape) != ():
+            raise HierarchicalTraceError(
+                f"quantized leaf {label!r}: global_scale shape must be (), got "
+                f"{tuple(global_scale_np.shape)}"
+            )
+        if not np.all(np.isfinite(global_scale_np)):
+            raise HierarchicalTraceError(
+                f"quantized leaf {label!r}: global_scale must be finite"
+            )
+
+    storage_dtype = MLX_MICROSCALING_SCHEMES[scheme]
+    scale_wire_dtype = MLX_MICROSCALING_SCALE_DTYPES[scheme]
+    scale_id = table.intern_numpy(
+        scales_np,
+        scale_wire_dtype,
+        role="parameter",
+        qualified_name=_qualified_name(path, "scales"),
+        cache_key=(path, "scales"),
+    )
+    global_scale_id: int | None = None
+    if global_scale_np is not None:
+        global_scale_id = table.intern_numpy(
+            global_scale_np,
+            "float32",
+            role="parameter",
+            qualified_name=_qualified_name(path, "global_scale"),
+            cache_key=(path, "global_scale"),
+        )
+    weight_id = table.intern_numpy(
+        codes,
+        storage_dtype,
+        role="parameter",
+        qualified_name=_qualified_name(path, "weight"),
+        cache_key=(path, "weight_codes"),
+    )
+    spec = QuantizationSpec(
+        logical_shape=logical_shape,
+        scale_value_id=scale_id,
+        bias_value_id=None,
+        global_scale_value_id=global_scale_id,
+        granularity="per_group",
+        axis=len(logical_shape) - 1,
+        group_size=group_size,
+        scheme=scheme,
+        storage_dtype=storage_dtype,
+    )
+    low, high = spec.code_range
+    if codes.size and (np.any(codes < low) or np.any(codes > high)):
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: logical codes fall outside the "
+            f"{scheme} range [{low}, {high}]"
+        )
+    table.set_quantization(weight_id, spec)
+    bias_id = _prepare_unquantized_bias(path, module, adapter, table, label)
+    return _QuantizedLeaf(weight_id=weight_id, bias_id=bias_id, spec=spec)
+
+
+def _prepare_unquantized_bias(
+    path: str,
+    module: Any,
+    adapter: Any | None,
+    table: _ValueTable,
+    label: str,
+) -> int | None:
+    unquantized_bias = _safe_getattr(module, "bias")
+    if unquantized_bias is None:
+        return None
+    if not _is_array(unquantized_bias):
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: bias attribute must be an array"
+        )
+    bias_np, bias_dtype = convert.to_numpy(unquantized_bias, mx=adapter)
+    if bias_dtype not in _PARAMETER_DTYPES:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: bias dtype {bias_dtype!r} is "
+            "unsupported; expected float32, float16 or bfloat16"
+        )
+    return table.intern_numpy(
+        bias_np,
+        bias_dtype,
+        role="parameter",
+        qualified_name=_qualified_name(path, "bias"),
+        cache_key=(path, "bias"),
     )
 
 
