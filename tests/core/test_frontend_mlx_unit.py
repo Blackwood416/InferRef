@@ -25,9 +25,19 @@ from inferref.frontend.mlx.hierarchical import (
 )
 from inferref.ir.manifest import NamedVersion
 from inferref.ir.validate import validate_package
-from inferref.quantization.reference import dequantize_mlx_affine
+from inferref.quantization.reference import (
+    dequantize_mlx_affine,
+    dequantize_mlx_microscaling,
+)
+from inferref.quantization.spec import (
+    MLX_MICROSCALING_GROUP_SIZE,
+    MLX_MICROSCALING_SCALE_DTYPES,
+    MLX_MICROSCALING_SCHEMES,
+)
 from inferref.tensor import codec
 from inferref.tensor.dtype_numpy import float32_to_bfloat16_bytes
+from inferref.testcase.extract import extract_operator
+from inferref.testcase.validate import validate_testcase
 
 HIDDEN = 32
 INTERMEDIATE = 64
@@ -224,7 +234,7 @@ class Linear(FakeModule):
 
 
 class QuantizedLinear(FakeModule):
-    """Fake mlx.nn.QuantizedLinear with optional bfloat16 parameters."""
+    """Fake mlx.nn.QuantizedLinear supporting affine and microscaling modes."""
 
     def __init__(
         self,
@@ -236,41 +246,86 @@ class QuantizedLinear(FakeModule):
         mode: str = "affine",
         bias: bool = False,
         scales_dtype: str = "float32",
+        global_scale: float | None = None,
     ) -> None:
         super().__init__()
         self.bits = bits
         self.group_size = group_size
         self.mode = mode
+        self.out_features = out_features
+        self.in_features = in_features
         rng = np.random.default_rng(7)
-        logical = rng.integers(
-            0, 1 << bits, size=(out_features, in_features)
-        ).astype(np.uint8)
-        self.codes = logical
-        self.weight = FakeArray(_pack_mlx_codes(logical, bits))
-        scale_values = rng.normal(size=(out_features, in_features // group_size)).astype(
-            np.float32
-        )
-        bias_values = rng.normal(size=(out_features, in_features // group_size)).astype(
-            np.float32
-        )
-        self.scale_values = scale_values
-        self.bias_values = bias_values
-        if scales_dtype == "bfloat16":
-            self.scale_bits = float32_to_bfloat16_bytes(scale_values)
-            self.bias_bits = float32_to_bfloat16_bytes(bias_values)
-            self.scales = FakeArray(self.scale_bits, "bfloat16")
-            self.biases = FakeArray(self.bias_bits, "bfloat16")
+        if mode != "affine":
+            if mode == "mxfp8":
+                logical = rng.integers(0, 256, size=(out_features, in_features)).astype(
+                    np.uint8
+                )
+                logical = np.where(
+                    (logical & 0x7F) == 0x7F, np.uint8(0x38), logical
+                ).astype(np.uint8)
+            else:
+                logical = rng.integers(
+                    0, 16, size=(out_features, in_features)
+                ).astype(np.uint8)
+            self.codes = logical
+            self.weight = FakeArray(_pack_mlx_codes(logical, bits), "uint32")
+            parameter_shape = (out_features, in_features // group_size)
+            if mode == "nvfp4":
+                valid = np.asarray(
+                    [0x38, 0x40, 0x3C, 0xB8, 0x30, 0x34], dtype=np.uint8
+                )
+                self.scale_bytes = np.resize(valid, parameter_shape)
+            else:
+                self.scale_bytes = rng.integers(
+                    120, 134, size=parameter_shape, dtype=np.uint8
+                )
+            self.scales = FakeArray(self.scale_bytes, "uint8")
+            self.biases = None
+            if global_scale is not None:
+                self.global_scale = FakeArray(
+                    np.asarray(global_scale, dtype=np.float32), "float32"
+                )
         else:
-            self.scale_bits = None
-            self.bias_bits = None
-            self.scales = FakeArray(scale_values, scales_dtype)
-            self.biases = FakeArray(bias_values, scales_dtype)
+            logical = rng.integers(
+                0, 1 << bits, size=(out_features, in_features)
+            ).astype(np.uint8)
+            self.codes = logical
+            self.weight = FakeArray(_pack_mlx_codes(logical, bits))
+            scale_values = rng.normal(
+                size=(out_features, in_features // group_size)
+            ).astype(np.float32)
+            bias_values = rng.normal(
+                size=(out_features, in_features // group_size)
+            ).astype(np.float32)
+            self.scale_values = scale_values
+            self.bias_values = bias_values
+            if scales_dtype == "bfloat16":
+                self.scale_bits = float32_to_bfloat16_bytes(scale_values)
+                self.bias_bits = float32_to_bfloat16_bytes(bias_values)
+                self.scales = FakeArray(self.scale_bits, "bfloat16")
+                self.biases = FakeArray(self.bias_bits, "bfloat16")
+            else:
+                self.scale_bits = None
+                self.bias_bits = None
+                self.scales = FakeArray(scale_values, scales_dtype)
+                self.biases = FakeArray(bias_values, scales_dtype)
         if bias:
             self.bias = FakeArray(rng.normal(size=(out_features,)).astype(np.float32))
 
     def __call__(self, x):
         self.last_input = x
         xnp = np.array(x, dtype=np.float32)
+        if self.mode != "affine":
+            value = np.zeros(
+                (*xnp.shape[:-1], self.out_features), dtype=np.float32
+            )
+            if hasattr(self, "bias"):
+                value = value + np.array(self.bias, dtype=np.float32)
+            if getattr(x, "dtype", "float32") == "float16":
+                self.last_output = FakeArray(value.astype(np.float16), "float16")
+            else:
+                self.last_output = FakeArray(value, "float32")
+            return self.last_output
         codes = _unpack_mlx_codes(np.array(self.weight), self.bits).astype(np.float32)
         scales = np.repeat(self.scale_values, self.group_size, axis=1)
         biases = np.repeat(self.bias_values, self.group_size, axis=1)
@@ -279,6 +334,77 @@ class QuantizedLinear(FakeModule):
             value = value + np.array(self.bias)
         self.last_output = FakeArray(value.astype(np.float32), "float32")
         return self.last_output
+
+
+class QuantizedSwitchLinear(FakeModule):
+    """Fake mlx.nn.QuantizedSwitchLinear with 3D affine/microscaling weight."""
+
+    def __init__(
+        self,
+        experts: int = 3,
+        out_features: int = 4,
+        in_features: int = 64,
+        *,
+        bits: int = BITS,
+        group_size: int = GROUP_SIZE,
+        mode: str = "affine",
+        bias: bool = False,
+        global_scale: float | None = None,
+    ) -> None:
+        super().__init__()
+        self.bits = bits
+        self.group_size = group_size
+        self.mode = mode
+        self.experts = experts
+        self.out_features = out_features
+        self.in_features = in_features
+        rng = np.random.default_rng(17)
+        shape = (experts, out_features, in_features)
+        parameter_shape = (experts, out_features, in_features // group_size)
+        if mode == "affine":
+            logical = rng.integers(0, 1 << bits, size=shape).astype(np.uint8)
+            self.codes = logical
+            self.weight = FakeArray(_pack_mlx_codes(logical, bits), "uint32")
+            self.scale_values = rng.normal(size=parameter_shape).astype(np.float32)
+            self.bias_values = rng.normal(size=parameter_shape).astype(np.float32)
+            self.scales = FakeArray(self.scale_values, "float32")
+            self.biases = FakeArray(self.bias_values, "float32")
+        else:
+            if mode == "mxfp8":
+                logical = rng.integers(0, 256, size=shape).astype(np.uint8)
+                logical = np.where(
+                    (logical & 0x7F) == 0x7F, np.uint8(0x38), logical
+                ).astype(np.uint8)
+            else:
+                logical = rng.integers(0, 16, size=shape).astype(np.uint8)
+            self.codes = logical
+            self.weight = FakeArray(_pack_mlx_codes(logical, bits), "uint32")
+            if mode == "nvfp4":
+                valid = np.asarray(
+                    [0x38, 0x40, 0x3C, 0xB8, 0x30, 0x34], dtype=np.uint8
+                )
+                self.scale_bytes = np.resize(valid, parameter_shape)
+            else:
+                self.scale_bytes = rng.integers(
+                    120, 134, size=parameter_shape, dtype=np.uint8
+                )
+            self.scales = FakeArray(self.scale_bytes, "uint8")
+            self.biases = None
+            if global_scale is not None:
+                self.global_scale = FakeArray(
+                    np.asarray(global_scale, dtype=np.float32), "float32"
+                )
+        if bias:
+            self.bias = FakeArray(
+                rng.normal(size=(experts, out_features)).astype(np.float32),
+                "float32",
+            )
+        self.forward_calls = 0
+
+    def __call__(self, x, indices):
+        self.forward_calls += 1
+        shape = (*np.asarray(x).shape[:-1], self.out_features)
+        return FakeArray(np.zeros(shape, dtype=np.float32), "float32")
 
 
 class FakeAttention(FakeModule):
@@ -897,7 +1023,7 @@ def _single_quantized_model() -> tuple[FakeModule, FakeArray]:
         ("bits", 1, "unsupported bits"),
         ("bits", 7, "unsupported bits"),
         ("group_size", 16, "unsupported group_size"),
-        ("mode", "mxfp4", "unsupported mode"),
+        ("mode", "q4", "unsupported mode"),
         ("biases", None, "missing or non-tensor biases"),
         ("weight", None, "missing or non-tensor weight"),
     ],
@@ -1618,3 +1744,725 @@ def test_bfloat16_view_is_evaluated_before_numpy() -> None:
     assert name == "bfloat16"
     assert id(array.viewed) in mx.eval_ids
     assert np.array_equal(data, bits)
+
+
+# -- microscaling leaf capture ----------------------------------------------
+
+MICROSCALING_CASES = [
+    ("mxfp4", 4, 32),
+    ("mxfp8", 8, 32),
+    ("nvfp4", 4, 16),
+]
+
+
+def _single_microscaling_model(
+    mode: str,
+    bits: int,
+    group_size: int,
+    *,
+    bias: bool = False,
+    global_scale: float | None = None,
+):
+    class Root(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = self.register(
+                "proj",
+                QuantizedLinear(
+                    4,
+                    64,
+                    bits=bits,
+                    group_size=group_size,
+                    mode=mode,
+                    bias=bias,
+                    global_scale=global_scale,
+                ),
+            )
+
+        def __call__(self, x):
+            return self.proj(x)
+
+    model = Root()
+    x = FakeArray(
+        np.random.default_rng(3).normal(size=(2, 64)).astype(np.float32),
+        "float32",
+    )
+    return model, x
+
+
+def _switch_model(switch: QuantizedSwitchLinear) -> FakeModule:
+    class Block(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.switch = self.register("switch", switch)
+
+        def __call__(self, x, indices):
+            return self.switch(x, indices)
+
+    class Model(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.block = Block()
+
+        def named_modules(self):
+            return [
+                ("", self),
+                ("layers.0", self.block),
+                ("layers.0.switch", self.block.switch),
+            ]
+
+        def __call__(self, x, indices):
+            return self.block(x, indices)
+
+    return Model()
+
+
+@pytest.mark.parametrize("mode,bits,group_size", MICROSCALING_CASES)
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_quantized_linear_microscaling_trace_and_payloads(
+    tmp_path, mode, bits, group_size, with_bias
+) -> None:
+    model, x = _single_microscaling_model(
+        mode, bits, group_size, bias=with_bias
+    )
+    package = compile_mlx_step_trace(
+        model,
+        x,
+        output_dir=tmp_path / f"trace-{mode}-{with_bias}",
+        step_id="prefill",
+        model_name="fake-micro",
+        seed=7,
+        mx=FakeMx(),
+    )
+    assert validate_package(package, check_payloads=True) == []
+    scheme = f"mlx-{mode}/v1"
+    storage = MLX_MICROSCALING_SCHEMES[scheme]
+    scale_dtype = MLX_MICROSCALING_SCALE_DTYPES[scheme]
+    assert group_size == MLX_MICROSCALING_GROUP_SIZE[scheme]
+
+    quantized = [
+        value for value in package.graph.values if value.quantization is not None
+    ]
+    assert len(quantized) == 1
+    weight = quantized[0]
+    assert weight.qualified_name == "proj.weight"
+    assert weight.role == "parameter"
+    assert weight.dtype == storage
+    assert weight.shape == (4, 64)
+    spec = weight.quantization
+    assert spec.scheme == scheme
+    assert spec.storage_dtype == storage
+    assert spec.logical_shape == (4, 64)
+    assert spec.granularity == "per_group"
+    assert spec.axis == 1
+    assert spec.group_size == group_size
+    assert spec.bias_value_id is None
+    assert spec.global_scale_value_id is None
+    assert spec.parameter_shape == (4, 64 // group_size)
+    assert spec.dependencies == (spec.scale_value_id,)
+
+    scales_value = package.graph.value(spec.scale_value_id)
+    assert scales_value.qualified_name == "proj.scales"
+    assert scales_value.role == "parameter"
+    assert scales_value.dtype == scale_dtype
+    assert scales_value.shape == (4, 64 // group_size)
+    proj = model.proj
+    scales_view = codec.read(
+        package.tensor_payload_path(scales_value.capture.payload)
+    )
+    assert scales_view.dtype == scale_dtype
+    assert scales_view.data.dtype == np.dtype("uint8")
+    assert np.array_equal(scales_view.data, proj.scale_bytes)
+    weight_view = codec.read(
+        package.tensor_payload_path(weight.capture.payload)
+    )
+    assert weight_view.dtype == storage
+    assert weight_view.shape == (4, 64)
+    assert np.array_equal(weight_view.data, proj.codes)
+    dequantized = dequantize_mlx_microscaling(
+        weight_view, spec, values={spec.scale_value_id: scales_view}
+    )
+    assert dequantized.shape == (4, 64)
+    assert dequantized.dtype == np.dtype("float32")
+
+    op = next(
+        op for op in package.graph.operators if op.op == "QuantizedLinear"
+    )
+    assert len(op.positional_args) == 2
+    assert op.positional_args[1].value_id == weight.id
+    if with_bias:
+        assert "bias" in op.keyword_args
+        bias_value = package.graph.value(op.keyword_args["bias"].value_id)
+        assert bias_value.qualified_name == "proj.bias"
+        assert bias_value.role == "parameter"
+        assert bias_value.dtype == "float32"
+        assert bias_value.shape == (4,)
+    else:
+        assert "bias" not in op.keyword_args
+    names = [region.name for region in package.regions]
+    assert "WholeModel@prefill" in names
+    assert "QuantizedLinear@proj" in names
+
+
+@pytest.mark.parametrize("global_scale", [2.5, -0.5, 0.0])
+def test_quantized_linear_nvfp4_global_scale_trace(
+    tmp_path, global_scale
+) -> None:
+    model, x = _single_microscaling_model(
+        "nvfp4", 4, 16, global_scale=global_scale
+    )
+    package = compile_mlx_step_trace(
+        model,
+        x,
+        output_dir=tmp_path / f"trace-gs-{global_scale}",
+        mx=FakeMx(),
+    )
+    assert validate_package(package, check_payloads=True) == []
+    quantized = [
+        value for value in package.graph.values if value.quantization is not None
+    ]
+    assert len(quantized) == 1
+    weight = quantized[0]
+    spec = weight.quantization
+    assert spec.global_scale_value_id is not None
+    assert spec.global_scale_value_id not in (spec.scale_value_id, weight.id)
+    assert spec.dependencies == (spec.scale_value_id, spec.global_scale_value_id)
+    global_value = package.graph.value(spec.global_scale_value_id)
+    assert global_value.qualified_name == "proj.global_scale"
+    assert global_value.role == "parameter"
+    assert global_value.dtype == "float32"
+    assert global_value.shape == ()
+    global_view = codec.read(
+        package.tensor_payload_path(global_value.capture.payload)
+    )
+    assert global_view.dtype == "float32"
+    assert global_view.shape == ()
+    assert global_view.data.dtype == np.dtype("float32")
+    assert np.array_equal(
+        global_view.data, np.asarray(global_scale, dtype=np.float32)
+    )
+    scales_value = package.graph.value(spec.scale_value_id)
+    scales_view = codec.read(
+        package.tensor_payload_path(scales_value.capture.payload)
+    )
+    weight_view = codec.read(
+        package.tensor_payload_path(weight.capture.payload)
+    )
+    dequantized = dequantize_mlx_microscaling(
+        weight_view,
+        spec,
+        values={
+            spec.scale_value_id: scales_view,
+            spec.global_scale_value_id: global_view,
+        },
+    )
+    assert dequantized.shape == (4, 64)
+
+
+def test_quantized_linear_nvfp4_explicit_none_global_scale_omits_dependency(
+    tmp_path,
+) -> None:
+    model, x = _single_microscaling_model("nvfp4", 4, 16)
+    model.proj.global_scale = None
+    package = compile_mlx_step_trace(
+        model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+    )
+    assert validate_package(package, check_payloads=True) == []
+    weight = next(
+        value for value in package.graph.values if value.quantization is not None
+    )
+    assert weight.quantization.global_scale_value_id is None
+
+
+@pytest.mark.parametrize(
+    "mode,bits,group_size,contract",
+    [
+        ("mxfp4", 4, 32, "linear/mlx-mxfp4-w4a16/v1"),
+        ("mxfp8", 8, 32, "linear/mlx-mxfp8-w8a16/v1"),
+        ("nvfp4", 4, 16, "linear/mlx-nvfp4-w4a16/v1"),
+    ],
+)
+def test_quantized_linear_microscaling_extracts_valid_testcase(
+    tmp_path, mode, bits, group_size, contract
+) -> None:
+    global_scale = 2.0 if mode == "nvfp4" else None
+    model, _x = _single_microscaling_model(
+        mode, bits, group_size, global_scale=global_scale
+    )
+    x = FakeArray(
+        np.random.default_rng(3).normal(size=(2, 64)).astype(np.float16),
+        "float16",
+    )
+    package = compile_mlx_step_trace(
+        model, x, output_dir=tmp_path / f"trace-{mode}", mx=FakeMx()
+    )
+    assert validate_package(package, check_payloads=True) == []
+    result = extract_operator(
+        package,
+        0,
+        tmp_path / f"case-{mode}",
+        name=f"frontend-{mode}",
+        input_names=("x", "weight"),
+        output_names=("y",),
+        contracts=(contract,),
+        origin={"trace": "fake-mlx", "operator_id": 0},
+    )
+    assert validate_testcase(result.path).valid
+
+
+SWITCH_CASES = [
+    ("affine", 4, 32),
+    ("affine", 3, 32),
+    ("mxfp4", 4, 32),
+    ("mxfp8", 8, 32),
+    ("nvfp4", 4, 16),
+]
+
+
+@pytest.mark.parametrize("mode,bits,group_size", SWITCH_CASES)
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_quantized_switch_linear_trace_affine_and_microscaling(
+    tmp_path, mode, bits, group_size, with_bias
+) -> None:
+    experts, out_features, in_features = 3, 4, 64
+    switch = QuantizedSwitchLinear(
+        experts,
+        out_features,
+        in_features,
+        bits=bits,
+        group_size=group_size,
+        mode=mode,
+        bias=with_bias,
+    )
+    model = _switch_model(switch)
+    x = FakeArray(np.ones((2, in_features), dtype=np.float32), "float32")
+    indices = FakeArray(np.asarray([0, 2], dtype=np.int32), "int32")
+    package = compile_mlx_step_trace(
+        model,
+        [x, indices],
+        output_dir=tmp_path / f"trace-{mode}-{bits}-{with_bias}",
+        mx=FakeMx(),
+    )
+    assert validate_package(package, check_payloads=True) == []
+    operators = list(package.graph.ops_in_execution_order())
+    assert [op.op for op in operators] == ["QuantizedSwitchLinear"]
+    op = operators[0]
+    input_refs = [item.value.value_id for item in package.graph.inputs]
+    assert len(input_refs) == 2
+    assert len(op.positional_args) == 3
+    assert op.positional_args[0].value_id == input_refs[0]
+    assert op.positional_args[1].value_id == input_refs[1]
+    weight_value = package.graph.value(op.positional_args[2].value_id)
+    assert weight_value.qualified_name == "layers.0.switch.weight"
+    assert weight_value.role == "parameter"
+    assert weight_value.shape == (experts, out_features, in_features)
+    spec = weight_value.quantization
+    assert spec is not None
+    assert spec.logical_shape == (experts, out_features, in_features)
+    assert spec.granularity == "per_group"
+    assert spec.axis == 2
+    assert spec.group_size == group_size
+    scales_value = package.graph.value(spec.scale_value_id)
+    assert scales_value.qualified_name == "layers.0.switch.scales"
+    assert scales_value.shape == (experts, out_features, in_features // group_size)
+    if mode == "affine":
+        scheme = f"mlx-affine-uint{bits}/v1"
+        storage = {4: "uint4", 3: "uint8"}[bits]
+        assert spec.scheme == scheme
+        assert spec.storage_dtype == storage
+        assert weight_value.dtype == storage
+        assert spec.bias_value_id is not None
+        assert spec.global_scale_value_id is None
+        assert scales_value.dtype == "float32"
+        biases_value = package.graph.value(spec.bias_value_id)
+        assert biases_value.qualified_name == "layers.0.switch.biases"
+        assert biases_value.shape == scales_value.shape
+        assert biases_value.dtype == "float32"
+    else:
+        scheme = f"mlx-{mode}/v1"
+        storage = MLX_MICROSCALING_SCHEMES[scheme]
+        scale_dtype = MLX_MICROSCALING_SCALE_DTYPES[scheme]
+        assert spec.scheme == scheme
+        assert spec.storage_dtype == storage
+        assert weight_value.dtype == storage
+        assert spec.bias_value_id is None
+        assert spec.global_scale_value_id is None
+        assert scales_value.dtype == scale_dtype
+        scales_view = codec.read(
+            package.tensor_payload_path(scales_value.capture.payload)
+        )
+        assert scales_view.data.dtype == np.dtype("uint8")
+        assert np.array_equal(scales_view.data, switch.scale_bytes)
+        weight_view = codec.read(
+            package.tensor_payload_path(weight_value.capture.payload)
+        )
+        assert np.array_equal(weight_view.data, switch.codes)
+    if with_bias:
+        assert "bias" in op.keyword_args
+        bias_value = package.graph.value(op.keyword_args["bias"].value_id)
+        assert bias_value.qualified_name == "layers.0.switch.bias"
+        assert bias_value.shape == (experts, out_features)
+        assert bias_value.dtype == "float32"
+    else:
+        assert "bias" not in op.keyword_args
+    names = [region.name for region in package.regions]
+    assert "WholeModel@step" in names
+    assert "TransformerBlock@layers.0" in names
+    assert "QuantizedSwitchLinear@layers.0.switch" in names
+    assert switch.forward_calls == 1
+
+
+def test_quantized_switch_linear_nvfp4_global_scale_trace(tmp_path) -> None:
+    switch = QuantizedSwitchLinear(
+        3,
+        4,
+        64,
+        bits=4,
+        group_size=16,
+        mode="nvfp4",
+        bias=True,
+        global_scale=-1.5,
+    )
+    model = _switch_model(switch)
+    x = FakeArray(np.ones((2, 64), dtype=np.float32), "float32")
+    indices = FakeArray(np.asarray([0, 2], dtype=np.int32), "int32")
+    package = compile_mlx_step_trace(
+        model, [x, indices], output_dir=tmp_path / "trace", mx=FakeMx()
+    )
+    assert validate_package(package, check_payloads=True) == []
+    op = next(op for op in package.graph.operators if op.op == "QuantizedSwitchLinear")
+    weight_value = package.graph.value(op.positional_args[2].value_id)
+    spec = weight_value.quantization
+    assert spec.global_scale_value_id is not None
+    assert spec.global_scale_value_id not in (spec.scale_value_id, weight_value.id)
+    assert spec.dependencies == (spec.scale_value_id, spec.global_scale_value_id)
+    global_value = package.graph.value(spec.global_scale_value_id)
+    assert global_value.qualified_name == "layers.0.switch.global_scale"
+    assert global_value.dtype == "float32"
+    assert global_value.shape == ()
+    global_view = codec.read(
+        package.tensor_payload_path(global_value.capture.payload)
+    )
+    assert np.array_equal(
+        global_view.data, np.asarray(-1.5, dtype=np.float32)
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,bits,group_size,match",
+    [
+        ("mxfp4", 8, 32, "requires bits 4"),
+        ("mxfp4", 4, 16, "requires group_size 32"),
+        ("mxfp8", 4, 32, "requires bits 8"),
+        ("mxfp8", 8, 16, "requires group_size 32"),
+        ("nvfp4", 8, 16, "requires bits 4"),
+        ("nvfp4", 4, 32, "requires group_size 16"),
+    ],
+)
+def test_microscaling_leaf_rejects_mismatched_bits_or_group_size(
+    tmp_path, mode, bits, group_size, match
+) -> None:
+    model, x = _single_microscaling_model(mode, bits, group_size)
+    with pytest.raises(HierarchicalTraceError, match=match):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+@pytest.mark.parametrize("mode,bits,group_size", MICROSCALING_CASES)
+def test_microscaling_leaf_rejects_tensor_biases(
+    tmp_path, mode, bits, group_size
+) -> None:
+    model, x = _single_microscaling_model(mode, bits, group_size)
+    model.proj.biases = FakeArray(
+        np.zeros((4, 64 // group_size), dtype=np.float32), "float32"
+    )
+    with pytest.raises(HierarchicalTraceError, match="biases to be absent or None"):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+@pytest.mark.parametrize(
+    "attribute,match",
+    [
+        ("weight", "missing or non-tensor weight"),
+        ("scales", "missing or non-tensor scales"),
+    ],
+)
+def test_microscaling_leaf_rejects_missing_weight_or_scales(
+    tmp_path, attribute, match
+) -> None:
+    model, x = _single_microscaling_model("mxfp4", 4, 32)
+    setattr(model.proj, attribute, None)
+    with pytest.raises(HierarchicalTraceError, match=match):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+def test_microscaling_leaf_rejects_non_uint32_weight(tmp_path) -> None:
+    model, x = _single_microscaling_model("mxfp4", 4, 32)
+    model.proj.weight = FakeArray(
+        np.zeros((4, 64), dtype=np.float32), "float32"
+    )
+    with pytest.raises(
+        HierarchicalTraceError, match="packed weight dtype must be uint32"
+    ):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+@pytest.mark.parametrize(
+    "scales_value,match",
+    [
+        (
+            FakeArray(np.zeros((4, 2), dtype=np.float32), "float32"),
+            "scales dtype must be uint8",
+        ),
+        (
+            FakeArray(np.zeros((4, 3), dtype=np.uint8), "uint8"),
+            "scales shape",
+        ),
+        (
+            FakeArray(np.zeros((2, 2), dtype=np.uint8), "uint8"),
+            "scales shape",
+        ),
+    ],
+)
+def test_microscaling_leaf_rejects_invalid_scales(
+    tmp_path, scales_value, match
+) -> None:
+    model, x = _single_microscaling_model("mxfp4", 4, 32)
+    model.proj.scales = scales_value
+    with pytest.raises(HierarchicalTraceError, match=match):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+@pytest.mark.parametrize("mode,bits,group_size", [("mxfp4", 4, 32), ("mxfp8", 8, 32)])
+def test_microscaling_leaf_rejects_e8m0_0xff(
+    tmp_path, mode, bits, group_size
+) -> None:
+    model, x = _single_microscaling_model(mode, bits, group_size)
+    scale_bytes = model.proj.scale_bytes.copy()
+    scale_bytes[0, 0] = 0xFF
+    model.proj.scales = FakeArray(scale_bytes, "uint8")
+    with pytest.raises(HierarchicalTraceError, match="E8M0 scale byte 0xFF"):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+@pytest.mark.parametrize("bad_byte", [0x7F, 0xFF])
+def test_microscaling_leaf_rejects_nvfp4_fp8_nan_scales(
+    tmp_path, bad_byte
+) -> None:
+    model, x = _single_microscaling_model("nvfp4", 4, 16)
+    scale_bytes = model.proj.scale_bytes.copy()
+    scale_bytes[0, 0] = bad_byte
+    model.proj.scales = FakeArray(scale_bytes, "uint8")
+    with pytest.raises(HierarchicalTraceError, match="FP8 E4M3 NaN bytes"):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+@pytest.mark.parametrize("bad_byte", [0x7F, 0xFF])
+def test_microscaling_leaf_rejects_mxfp8_nan_codes(
+    tmp_path, bad_byte
+) -> None:
+    model, x = _single_microscaling_model("mxfp8", 8, 32)
+    bad_codes = model.proj.codes.copy()
+    bad_codes[0, 0] = bad_byte
+    model.proj.weight = FakeArray(_pack_mlx_codes(bad_codes, 8), "uint32")
+    with pytest.raises(
+        HierarchicalTraceError,
+        match="mxfp8 weight codes must not contain FP8 E4M3 NaN bytes",
+    ):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+@pytest.mark.parametrize("mode,bits,group_size", [("mxfp4", 4, 32), ("mxfp8", 8, 32)])
+def test_microscaling_leaf_rejects_global_scale_outside_nvfp4(
+    tmp_path, mode, bits, group_size
+) -> None:
+    model, x = _single_microscaling_model(mode, bits, group_size)
+    model.proj.global_scale = FakeArray(
+        np.asarray(1.0, dtype=np.float32), "float32"
+    )
+    with pytest.raises(
+        HierarchicalTraceError,
+        match="global_scale is only supported for nvfp4",
+    ):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+@pytest.mark.parametrize(
+    "global_scale,match",
+    [
+        (
+            FakeArray(np.asarray(1.0, dtype=np.float16), "float16"),
+            "global_scale dtype must be float32",
+        ),
+        (
+            FakeArray(np.asarray(1, dtype=np.uint8), "uint8"),
+            "global_scale dtype must be float32",
+        ),
+        (
+            FakeArray(np.asarray([1.0], dtype=np.float32), "float32"),
+            r"global_scale shape must be \(\)",
+        ),
+        (
+            FakeArray(np.asarray([1.0, 2.0], dtype=np.float32), "float32"),
+            r"global_scale shape must be \(\)",
+        ),
+        (
+            FakeArray(np.asarray(np.nan, dtype=np.float32), "float32"),
+            "global_scale must be finite",
+        ),
+        (
+            FakeArray(np.asarray(np.inf, dtype=np.float32), "float32"),
+            "global_scale must be finite",
+        ),
+    ],
+)
+def test_microscaling_leaf_rejects_invalid_nvfp4_global_scale(
+    tmp_path, global_scale, match
+) -> None:
+    model, x = _single_microscaling_model("nvfp4", 4, 16)
+    model.proj.global_scale = global_scale
+    with pytest.raises(HierarchicalTraceError, match=match):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+@pytest.mark.parametrize("use_as_linear", [False, True])
+def test_microscaling_quantized_embedding_rejected(
+    tmp_path, use_as_linear
+) -> None:
+    class QuantizedEmbedding(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bits = 4
+            self.group_size = 32
+            self.mode = "mxfp4"
+            rng = np.random.default_rng(5)
+            logical = rng.integers(0, 16, size=(8, 64)).astype(np.uint8)
+            self.weight = FakeArray(_pack_mlx_codes(logical, 4), "uint32")
+            self.scales = FakeArray(
+                np.full((8, 2), 127, dtype=np.uint8), "uint8"
+            )
+            self.biases = None
+
+        def __call__(self, indices):
+            rows = int(np.asarray(indices).shape[0])
+            return FakeArray(np.zeros((rows, 64), dtype=np.float32), "float32")
+
+        def as_linear(self, hidden):
+            shape = (*np.asarray(hidden).shape[:-1], 8)
+            return FakeArray(np.zeros(shape, dtype=np.float32), "float32")
+
+    embed = QuantizedEmbedding()
+
+    class Model(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = self.register("embed_tokens", embed)
+
+        def __call__(self, x):
+            if use_as_linear:
+                return self.embed_tokens.as_linear(x)
+            return self.embed_tokens(x)
+
+    if use_as_linear:
+        x = FakeArray(np.zeros((2, 64), dtype=np.float32), "float32")
+    else:
+        x = FakeArray(np.asarray([0, 1], dtype=np.int32), "int32")
+    with pytest.raises(
+        HierarchicalTraceError,
+        match="only supported for QuantizedLinear and QuantizedSwitchLinear",
+    ):
+        compile_mlx_step_trace(
+            Model(), x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+def test_microscaling_quantized_linear_rejects_3d_weight(tmp_path) -> None:
+    model, x = _single_microscaling_model("mxfp4", 4, 32)
+    logical = np.zeros((2, 4, 64), dtype=np.uint8)
+    model.proj.weight = FakeArray(_pack_mlx_codes(logical, 4), "uint32")
+    model.proj.scales = FakeArray(
+        np.full((2, 4, 2), 127, dtype=np.uint8), "uint8"
+    )
+    with pytest.raises(HierarchicalTraceError, match=r"rank 2 \(2D\)"):
+        compile_mlx_step_trace(
+            model, x, output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+def test_microscaling_quantized_switch_linear_rejects_2d_weight(tmp_path) -> None:
+    switch = QuantizedSwitchLinear(3, 4, 64, bits=4, group_size=32, mode="mxfp4")
+    switch.weight = FakeArray(
+        _pack_mlx_codes(np.zeros((4, 64), dtype=np.uint8), 4), "uint32"
+    )
+    switch.scales = FakeArray(np.full((4, 2), 127, dtype=np.uint8), "uint8")
+    model = _switch_model(switch)
+    x = FakeArray(np.ones((2, 64), dtype=np.float32), "float32")
+    indices = FakeArray(np.asarray([0, 2], dtype=np.int32), "int32")
+    with pytest.raises(HierarchicalTraceError, match=r"rank 3 \(3D\)"):
+        compile_mlx_step_trace(
+            model, [x, indices], output_dir=tmp_path / "trace", mx=FakeMx()
+        )
+
+
+def test_unknown_multi_input_microscaling_module_fails_closed(tmp_path) -> None:
+    class UnknownMoEQuant(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bits = 4
+            self.group_size = 32
+            self.mode = "mxfp4"
+            rng = np.random.default_rng(11)
+            logical = rng.integers(0, 16, size=(4, 64)).astype(np.uint8)
+            self.weight = FakeArray(_pack_mlx_codes(logical, 4), "uint32")
+            self.scales = FakeArray(
+                np.full((4, 2), 127, dtype=np.uint8), "uint8"
+            )
+            self.biases = None
+            self.forward_calls = 0
+
+        def __call__(self, x, indices):
+            self.forward_calls += 1
+            return FakeArray(np.asarray(x, dtype=np.float32), "float32")
+
+    switch = UnknownMoEQuant()
+
+    class Model(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.switch = self.register("switch", switch)
+
+        def __call__(self, x, indices):
+            return self.switch(x, indices)
+
+    x = FakeArray(np.ones((2, 64), dtype=np.float32), "float32")
+    indices = FakeArray(np.asarray([0, 1], dtype=np.int32), "int32")
+    with pytest.raises(HierarchicalTraceError, match="multi-input") as excinfo:
+        compile_mlx_step_trace(
+            Model(),
+            [x, indices],
+            output_dir=tmp_path / "trace",
+            mx=FakeMx(),
+        )
+    message = str(excinfo.value)
+    assert "2 tensor inputs" in message
+    assert "QuantizedSwitchLinear" in message
+    assert switch.forward_calls == 1
