@@ -140,6 +140,24 @@ def test_registry_covers_builtin_engine_contracts() -> None:
         "linear/scaled-fp8/v1",
         "linear/w8a8-int32-accum-bias/v1",
         "linear/w8a8-int32-accum/v1",
+        "moe/mlx-switch-linear-affine-w2a16-bf16/v1",
+        "moe/mlx-switch-linear-affine-w2a16/v1",
+        "moe/mlx-switch-linear-affine-w3a16-bf16/v1",
+        "moe/mlx-switch-linear-affine-w3a16/v1",
+        "moe/mlx-switch-linear-affine-w4a16-bf16/v1",
+        "moe/mlx-switch-linear-affine-w4a16/v1",
+        "moe/mlx-switch-linear-affine-w5a16-bf16/v1",
+        "moe/mlx-switch-linear-affine-w5a16/v1",
+        "moe/mlx-switch-linear-affine-w6a16-bf16/v1",
+        "moe/mlx-switch-linear-affine-w6a16/v1",
+        "moe/mlx-switch-linear-affine-w8a16-bf16/v1",
+        "moe/mlx-switch-linear-affine-w8a16/v1",
+        "moe/mlx-switch-linear-mxfp4-w4a16-bf16/v1",
+        "moe/mlx-switch-linear-mxfp4-w4a16/v1",
+        "moe/mlx-switch-linear-mxfp8-w8a16-bf16/v1",
+        "moe/mlx-switch-linear-mxfp8-w8a16/v1",
+        "moe/mlx-switch-linear-nvfp4-w4a16-bf16/v1",
+        "moe/mlx-switch-linear-nvfp4-w4a16/v1",
         "moe/topk-route-combine/v1",
         "recurrence/gated-deltanet/v1",
         "swiglu/mlp/v1",
@@ -188,6 +206,17 @@ def test_registry_covers_builtin_engine_contracts() -> None:
         "cache_v",
     )
     assert get_contract("attention/sdpa-gqa-quant-kv/v1").outputs == ("attn_output",)
+    assert get_contract("moe/mlx-switch-linear-affine-w4a16/v1").inputs == (
+        "x",
+        "indices",
+        "weight",
+    )
+    assert get_contract("moe/mlx-switch-linear-affine-w4a16/v1").outputs == ("y",)
+    assert get_contract("moe/mlx-switch-linear-nvfp4-w4a16-bf16/v1").inputs == (
+        "x",
+        "indices",
+        "weight",
+    )
     assert get_contract("softmax/last-dim/v1") is None
 
 

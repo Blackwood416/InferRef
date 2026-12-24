@@ -60,8 +60,11 @@ and automatically attaches MLX affine descriptors to
 (`2/3/4/5/6/8`-bit, storage `uint2` packed for 2-bit, `uint4` packed for 4-bit,
 and `uint8` for 3/5/6/8-bit). Tied embeddings that call
 `embed_tokens.as_linear(h)` capture the projection as a distinct
-`LMHead`/`QuantizedLinear` leaf reusing the embedding quantization, and
-multi-input or non-2D (MoE expert-stack) quantized leaves fail closed.
+`LMHead`/`QuantizedLinear` leaf reusing the embedding quantization.
+`QuantizedSwitchLinear` leaves capture 3D `[experts, out_features, in_features]`
+affine weights with every dynamic input (`x`, expert `indices`, ...) preserved
+and the weight last; unrecognized multi-input or non-2D/non-3D quantized leaves
+fail closed.
 `trace_mlx_lm_step` wraps one prefill or decode step for a caller-supplied
 compatible model without importing `mlx_lm` (so it works on Windows `mlx-cpu`
 too); `prompt_tokens` must be 2D `[batch, seq_len]`. The upstream `mlx_lm`
@@ -99,6 +102,34 @@ E8M0 `0xFF` or FP8 E4M3 NaN. The 6 built-in contracts are
 `linear/mlx-mxfp8-w8a16/v1`, `linear/mlx-mxfp8-w8a16-bf16/v1`,
 `linear/mlx-nvfp4-w4a16/v1`, and `linear/mlx-nvfp4-w4a16-bf16/v1` with
 capability `quantization/mlx-microscaling/v1`.
+
+MoE `QuantizedSwitchLinear` contracts take `x`, integer expert `indices`
+(`int32`/`uint32`/`int64`, broadcast-compatible with `x` leading dimensions),
+and a quantized 3D `[experts, out_features, in_features]` weight with
+`per_group` granularity and `axis=2`. The 18 built-in contracts are the 12
+affine `moe/mlx-switch-linear-affine-w2a16/v1`,
+`moe/mlx-switch-linear-affine-w2a16-bf16/v1`,
+`moe/mlx-switch-linear-affine-w3a16/v1`,
+`moe/mlx-switch-linear-affine-w3a16-bf16/v1`,
+`moe/mlx-switch-linear-affine-w4a16/v1`,
+`moe/mlx-switch-linear-affine-w4a16-bf16/v1`,
+`moe/mlx-switch-linear-affine-w5a16/v1`,
+`moe/mlx-switch-linear-affine-w5a16-bf16/v1`,
+`moe/mlx-switch-linear-affine-w6a16/v1`,
+`moe/mlx-switch-linear-affine-w6a16-bf16/v1`,
+`moe/mlx-switch-linear-affine-w8a16/v1`, and
+`moe/mlx-switch-linear-affine-w8a16-bf16/v1` (features
+`moe/mlx-switch-linear/v1` and `quantization/mlx-affine/v1`), plus 6
+microscaling `moe/mlx-switch-linear-mxfp4-w4a16/v1`,
+`moe/mlx-switch-linear-mxfp4-w4a16-bf16/v1`,
+`moe/mlx-switch-linear-mxfp8-w8a16/v1`,
+`moe/mlx-switch-linear-mxfp8-w8a16-bf16/v1`,
+`moe/mlx-switch-linear-nvfp4-w4a16/v1`, and
+`moe/mlx-switch-linear-nvfp4-w4a16-bf16/v1` (features
+`moe/mlx-switch-linear/v1` and `quantization/mlx-microscaling/v1`).
+`switch_linear_mlx_reference` in `inferref.quantization.reference` dequantizes
+only active experts, accumulates in float32 with optional per-expert float32
+bias, and rounds once to `float16`/`bfloat16`.
 
 ## 3. Discover the protocol
 
