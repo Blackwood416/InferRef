@@ -1,4 +1,4 @@
-"""Explicit affine INT8/INT4/MLX affine, NF4, LUT, and scaled FP8 semantics with lazy imports."""
+"""Explicit affine INT8/INT4/MLX affine/microscaling, NF4, LUT, and scaled FP8 semantics with lazy imports."""
 
 from typing import TYPE_CHECKING
 
@@ -18,6 +18,8 @@ if TYPE_CHECKING:
         import_gptq,
         import_mlx_affine_linear_testcase,
         import_mlx_affine_weight,
+        import_mlx_microscaling_linear_testcase,
+        import_mlx_microscaling_weight,
         import_torchao,
         parse_gguf,
         unpack_mlx_uint32_weight,
@@ -104,6 +106,8 @@ def __getattr__(name: str):
         "import_gptq",
         "import_mlx_affine_linear_testcase",
         "import_mlx_affine_weight",
+        "import_mlx_microscaling_linear_testcase",
+        "import_mlx_microscaling_weight",
         "import_torchao",
         "parse_gguf",
         "unpack_mlx_uint32_weight",
@@ -210,6 +214,8 @@ __all__ = [
     "import_gptq",
     "import_mlx_affine_linear_testcase",
     "import_mlx_affine_weight",
+    "import_mlx_microscaling_linear_testcase",
+    "import_mlx_microscaling_weight",
     "import_torchao",
     "l2_drift",
     "linear_int4_bf16_reference",

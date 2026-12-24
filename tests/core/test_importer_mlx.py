@@ -1,10 +1,12 @@
-"""Offline MLX affine importer tests (contract D7)."""
+"""Offline MLX affine/microscaling importer tests (contract D7/D5)."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import struct
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -26,16 +28,29 @@ from inferref.quantization import (
     mlx_affine_linear_w6a16_bf16,
     mlx_affine_linear_w8a16,
     mlx_affine_linear_w8a16_bf16,
+    mlx_mxfp4_linear_w4a16,
+    mlx_mxfp4_linear_w4a16_bf16,
+    mlx_mxfp8_linear_w8a16,
+    mlx_mxfp8_linear_w8a16_bf16,
+    mlx_nvfp4_linear_w4a16,
+    mlx_nvfp4_linear_w4a16_bf16,
 )
 from inferref.quantization.importers import (
     ImportedQuantization,
     _finalize,
     import_mlx_affine_linear_testcase,
     import_mlx_affine_weight,
+    import_mlx_microscaling_linear_testcase,
+    import_mlx_microscaling_weight,
     unpack_mlx_uint32_weight,
 )
 from inferref.quantization.importers.mlx import read_safetensors
-from inferref.quantization.spec import MLX_AFFINE_BITS
+from inferref.quantization.spec import (
+    MLX_AFFINE_BITS,
+    MLX_MICROSCALING_GROUP_SIZE,
+    MLX_MICROSCALING_SCALE_DTYPES,
+    MLX_MICROSCALING_SCHEMES,
+)
 from inferref.tensor import codec
 from inferref.tensor.dtype_numpy import bfloat16_bytes_to_float32
 from inferref.testcase.extract import ExtractedTestcase, ExtractionError
@@ -79,6 +94,35 @@ MLX_STORAGE_DTYPES = {
     6: "uint8",
     8: "uint8",
 }
+
+MICROSCALING_LINEAR_HELPERS = {
+    ("mxfp4", "float16"): (
+        "linear/mlx-mxfp4-w4a16/v1",
+        mlx_mxfp4_linear_w4a16,
+    ),
+    ("mxfp4", "bfloat16"): (
+        "linear/mlx-mxfp4-w4a16-bf16/v1",
+        mlx_mxfp4_linear_w4a16_bf16,
+    ),
+    ("mxfp8", "float16"): (
+        "linear/mlx-mxfp8-w8a16/v1",
+        mlx_mxfp8_linear_w8a16,
+    ),
+    ("mxfp8", "bfloat16"): (
+        "linear/mlx-mxfp8-w8a16-bf16/v1",
+        mlx_mxfp8_linear_w8a16_bf16,
+    ),
+    ("nvfp4", "float16"): (
+        "linear/mlx-nvfp4-w4a16/v1",
+        mlx_nvfp4_linear_w4a16,
+    ),
+    ("nvfp4", "bfloat16"): (
+        "linear/mlx-nvfp4-w4a16-bf16/v1",
+        mlx_nvfp4_linear_w4a16_bf16,
+    ),
+}
+
+MICROSCALING_MODES = ("mxfp4", "mxfp8", "nvfp4")
 
 
 def _codes_view(codes: np.ndarray, storage_dtype: str):
@@ -149,6 +193,56 @@ def _input_x(x_dtype: str, shape: tuple[int, ...] = (2, 64)) -> np.ndarray:
     if x_dtype == "float16":
         return values.astype(np.float16)
     return builders.float32_to_bfloat16_carrier(values)
+
+
+def _raw_tensor_view(array: np.ndarray, dtype_name: str):
+    contiguous = np.ascontiguousarray(array).reshape(array.shape)
+    return codec.decode(
+        codec.encode(
+            dtype=dtype_name,
+            shape=contiguous.shape,
+            stride=codec.contiguous_stride(contiguous.shape),
+            payload=contiguous.tobytes(),
+        )
+    )
+
+
+def _microscaling_values(item: ImportedQuantization) -> dict[int, object]:
+    values: dict[int, object] = {}
+    for value_id in item.spec.dependencies:
+        if value_id == item.spec.scale_value_id:
+            values[value_id] = _raw_tensor_view(
+                item.parameters[value_id],
+                MLX_MICROSCALING_SCALE_DTYPES[item.spec.scheme],
+            )
+        elif value_id == item.spec.global_scale_value_id:
+            values[value_id] = _raw_tensor_view(
+                item.parameters[value_id], "float32"
+            )
+        else:  # pragma: no cover
+            raise AssertionError("unexpected microscaling dependency")
+    return values
+
+
+def _dequantize_microscaling_item(item: ImportedQuantization) -> np.ndarray:
+    return dequantize(
+        _codes_view(item.codes, item.spec.storage_dtype),
+        item.spec,
+        values=_microscaling_values(item),
+    )
+
+
+def _microscaling_linear_output(
+    item: ImportedQuantization, x: np.ndarray, x_dtype: str
+) -> np.ndarray:
+    mode = item.spec.scheme.removeprefix("mlx-").removesuffix("/v1")
+    _, helper = MICROSCALING_LINEAR_HELPERS[(mode, x_dtype)]
+    return helper(
+        x,
+        _codes_view(item.codes, item.spec.storage_dtype),
+        item.spec,
+        values=_microscaling_values(item),
+    )
 
 
 # -- unpacking --------------------------------------------------------------
@@ -1818,3 +1912,1077 @@ def test_import_mlx_affine_weight_rejects_nonfinite_float16() -> None:
             scale_value_id=1,
             bias_value_id=2,
         )
+
+
+# -- MLX microscaling importer (0.15 D5) ------------------------------------
+
+
+@pytest.mark.parametrize("mode", MICROSCALING_MODES)
+def test_import_mlx_microscaling_weight_all_modes(mode: str) -> None:
+    fixture = builders.mlx_microscaling_fixture(mode=mode)
+    snapshots = {
+        "weight": fixture["weight"].copy(),
+        "scales": fixture["scales"].copy(),
+    }
+    if mode in ("mxfp4", "mxfp8"):
+        assert 0 in fixture["scales"]
+        assert 254 in fixture["scales"]
+    else:
+        assert 0x7E in fixture["scales"]
+        assert 0x00 in fixture["scales"]
+    item = import_mlx_microscaling_weight(
+        fixture["weight"],
+        fixture["scales"],
+        mode=mode,
+        scale_value_id=10,
+    )
+    scheme = fixture["scheme"]
+    assert item.spec.scheme == scheme
+    assert item.spec.storage_dtype == MLX_MICROSCALING_SCHEMES[scheme]
+    assert item.spec.logical_shape == fixture["codes"].shape
+    assert item.spec.granularity == "per_group"
+    assert item.spec.axis == 1
+    assert item.spec.group_size == MLX_MICROSCALING_GROUP_SIZE[scheme]
+    assert item.spec.scale_value_id == 10
+    assert item.spec.global_scale_value_id is None
+    assert item.spec.dependencies == (10,)
+    assert item.spec.parameter_shape == fixture["scales"].shape
+    assert item.spec.code_range == ((0, 15) if mode != "mxfp8" else (0, 255))
+    assert item.codes.dtype == np.dtype("uint8")
+    assert item.codes.shape == fixture["codes"].shape
+    np.testing.assert_array_equal(item.codes, fixture["codes"])
+    assert set(item.parameters) == {10}
+    scale = item.parameters[10]
+    assert scale.dtype == np.dtype("uint8")
+    assert scale.shape == fixture["scales"].shape
+    np.testing.assert_array_equal(scale, fixture["scales"])
+    assert scale is not fixture["scales"]
+    assert not np.shares_memory(scale, fixture["scales"])
+    assert item.codes is not fixture["codes"]
+    dequant = _dequantize_microscaling_item(item)
+    assert dequant.dtype == np.dtype("float32")
+    assert dequant.shape == fixture["codes"].shape
+    np.testing.assert_array_equal(
+        dequant.view(np.uint32), fixture["dequant"].view(np.uint32)
+    )
+    for key, snapshot in snapshots.items():
+        np.testing.assert_array_equal(fixture[key], snapshot)
+
+
+@pytest.mark.parametrize("global_value", [0.0, -0.0, 1.5, -0.75])
+def test_import_mlx_microscaling_weight_nvfp4_global_scale(global_value: float) -> None:
+    fixture = builders.mlx_microscaling_fixture(mode="nvfp4", global_scale=global_value)
+    item = import_mlx_microscaling_weight(
+        fixture["weight"],
+        fixture["scales"],
+        mode="nvfp4",
+        scale_value_id=10,
+        global_scale=fixture["global_scale"],
+        global_scale_value_id=11,
+    )
+    assert item.spec.scheme == "mlx-nvfp4/v1"
+    assert item.spec.global_scale_value_id == 11
+    assert item.spec.dependencies == (10, 11)
+    global_scale = item.parameters[11]
+    assert global_scale.dtype == np.dtype("float32")
+    assert global_scale.shape == ()
+    np.testing.assert_array_equal(global_scale, fixture["global_scale"])
+    assert np.signbit(global_scale) == np.signbit(fixture["global_scale"])
+    assert global_scale is not fixture["global_scale"]
+    dequant = _dequantize_microscaling_item(item)
+    np.testing.assert_array_equal(
+        dequant.view(np.uint32), fixture["dequant"].view(np.uint32)
+    )
+
+
+@pytest.mark.parametrize("mode", MICROSCALING_MODES)
+def test_import_mlx_microscaling_weight_supports_batched_leading_dimensions(
+    mode: str,
+) -> None:
+    fixture = builders.mlx_microscaling_fixture(mode=mode)
+    weight = np.stack([fixture["weight"], fixture["weight"][::-1]], axis=0)
+    scales = np.stack([fixture["scales"], fixture["scales"][::-1]], axis=0)
+    codes = np.stack([fixture["codes"], fixture["codes"][::-1]], axis=0)
+    dequant = np.stack([fixture["dequant"], fixture["dequant"][::-1]], axis=0)
+    item = import_mlx_microscaling_weight(
+        weight, scales, mode=mode, scale_value_id=10
+    )
+    assert item.spec.logical_shape == codes.shape
+    assert item.spec.axis == 2
+    assert item.spec.parameter_shape == scales.shape
+    np.testing.assert_array_equal(item.codes, codes)
+    result = _dequantize_microscaling_item(item)
+    np.testing.assert_array_equal(result.view(np.uint32), dequant.view(np.uint32))
+
+
+@pytest.mark.parametrize("mode", [None, "", "affine", "mxfp6", "MXFP4", 4, True, 1.0])
+def test_import_mlx_microscaling_weight_rejects_invalid_mode(mode) -> None:
+    fixture = builders.mlx_microscaling_fixture(mode="mxfp4")
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_weight(
+            fixture["weight"], fixture["scales"], mode=mode, scale_value_id=10
+        )
+
+
+@pytest.mark.parametrize("mode", MICROSCALING_MODES)
+def test_import_mlx_microscaling_weight_group_size_rules(mode: str) -> None:
+    fixture = builders.mlx_microscaling_fixture(mode=mode)
+    fixed = fixture["group_size"]
+    item = import_mlx_microscaling_weight(
+        fixture["weight"],
+        fixture["scales"],
+        mode=mode,
+        scale_value_id=10,
+        group_size=fixed,
+    )
+    assert item.spec.group_size == fixed
+    for bad in (fixed * 2, fixed // 2, 0, -1, True, float(fixed), str(fixed), 1.5):
+        with pytest.raises(QuantizationError):
+            import_mlx_microscaling_weight(
+                fixture["weight"],
+                fixture["scales"],
+                mode=mode,
+                scale_value_id=10,
+                group_size=bad,
+            )
+
+
+def test_import_mlx_microscaling_weight_rejects_bad_weight_and_scales() -> None:
+    fixture = builders.mlx_microscaling_fixture(mode="mxfp4")
+    weight, scales = fixture["weight"], fixture["scales"]
+    for bad_weight in (
+        weight.astype(np.int32),
+        weight.astype(np.uint8),
+        weight.astype(np.float32),
+        weight.reshape(-1),
+        weight[0],
+        weight.tolist(),
+        None,
+        "weight",
+    ):
+        with pytest.raises(QuantizationError):
+            import_mlx_microscaling_weight(
+                bad_weight, scales, mode="mxfp4", scale_value_id=10
+            )
+    for bad_scales in (
+        scales.astype(np.int8),
+        scales.astype(np.uint32),
+        scales.astype(np.float32),
+        scales.tolist(),
+        None,
+    ):
+        with pytest.raises(QuantizationError):
+            import_mlx_microscaling_weight(
+                weight, bad_scales, mode="mxfp4", scale_value_id=10
+            )
+    for bad_shape in (
+        scales[:, :1],
+        scales[:, :1].repeat(3, axis=1),
+        scales[0],
+        scales.reshape(1, 4, 2),
+    ):
+        with pytest.raises(QuantizationError):
+            import_mlx_microscaling_weight(
+                weight, bad_shape, mode="mxfp4", scale_value_id=10
+            )
+    # in_features = 5 words * 8 = 40 is not divisible by group_size 32.
+    bad_weight = np.zeros((4, 5), dtype=np.uint32)
+    bad_scales = np.full((4, 1), 127, dtype=np.uint8)
+    with pytest.raises(QuantizationError, match="divisible"):
+        import_mlx_microscaling_weight(
+            bad_weight, bad_scales, mode="mxfp4", scale_value_id=10
+        )
+    for fixture_mode, wrong_mode in (("mxfp4", "mxfp8"), ("mxfp8", "mxfp4")):
+        other = builders.mlx_microscaling_fixture(mode=fixture_mode)
+        with pytest.raises(QuantizationError):
+            import_mlx_microscaling_weight(
+                other["weight"],
+                other["scales"],
+                mode=wrong_mode,
+                scale_value_id=10,
+            )
+
+
+def test_import_mlx_microscaling_weight_rejects_invalid_scale_and_code_bytes() -> None:
+    for mode in ("mxfp4", "mxfp8"):
+        fixture = builders.mlx_microscaling_fixture(mode=mode)
+        bad_scales = fixture["scales"].copy()
+        bad_scales[0, 0] = 0xFF
+        with pytest.raises(QuantizationError, match="0xFF"):
+            import_mlx_microscaling_weight(
+                fixture["weight"], bad_scales, mode=mode, scale_value_id=10
+            )
+    nvfp4 = builders.mlx_microscaling_fixture(mode="nvfp4")
+    for bad_byte in (0x7F, 0xFF):
+        bad_scales = nvfp4["scales"].copy()
+        bad_scales[0, 0] = bad_byte
+        with pytest.raises(QuantizationError, match="NaN"):
+            import_mlx_microscaling_weight(
+                nvfp4["weight"], bad_scales, mode="nvfp4", scale_value_id=10
+            )
+    fixture = builders.mlx_microscaling_fixture(mode="mxfp8")
+    for bad_byte in (0x7F, 0xFF):
+        codes = fixture["codes"].copy()
+        codes[0, 0] = bad_byte
+        bad_weight = builders.pack_mlx_uint32_codes(codes, 8)
+        with pytest.raises(QuantizationError, match="NaN"):
+            import_mlx_microscaling_weight(
+                bad_weight, fixture["scales"], mode="mxfp8", scale_value_id=10
+            )
+
+
+def test_import_mlx_microscaling_weight_rejects_global_scale_rules() -> None:
+    valid_global = np.asarray(1.5, dtype=np.float32)
+    for mode in ("mxfp4", "mxfp8"):
+        fixture = builders.mlx_microscaling_fixture(mode=mode)
+        for kwargs in (
+            {"global_scale": valid_global},
+            {"global_scale": valid_global, "global_scale_value_id": 11},
+            {"global_scale_value_id": 11},
+        ):
+            with pytest.raises(QuantizationError):
+                import_mlx_microscaling_weight(
+                    fixture["weight"],
+                    fixture["scales"],
+                    mode=mode,
+                    scale_value_id=10,
+                    **kwargs,
+                )
+    fixture = builders.mlx_microscaling_fixture(mode="nvfp4")
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_weight(
+            fixture["weight"],
+            fixture["scales"],
+            mode="nvfp4",
+            scale_value_id=10,
+            global_scale=valid_global,
+        )
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_weight(
+            fixture["weight"],
+            fixture["scales"],
+            mode="nvfp4",
+            scale_value_id=10,
+            global_scale_value_id=11,
+        )
+    for bad_global in (
+        np.asarray(1.5, dtype=np.float16),
+        np.asarray(1.5, dtype=np.float64),
+        np.asarray([1.5], dtype=np.float32),
+        np.asarray([[1.5]], dtype=np.float32),
+        np.asarray(np.nan, dtype=np.float32),
+        np.asarray(np.inf, dtype=np.float32),
+        np.asarray(-np.inf, dtype=np.float32),
+        np.float32(1.5),
+        1.5,
+    ):
+        with pytest.raises(QuantizationError):
+            import_mlx_microscaling_weight(
+                fixture["weight"],
+                fixture["scales"],
+                mode="nvfp4",
+                scale_value_id=10,
+                global_scale=bad_global,
+                global_scale_value_id=11,
+            )
+    for bad_id in (-1, True, 1.0, "11"):
+        with pytest.raises(QuantizationError):
+            import_mlx_microscaling_weight(
+                fixture["weight"],
+                fixture["scales"],
+                mode="nvfp4",
+                scale_value_id=10,
+                global_scale=valid_global,
+                global_scale_value_id=bad_id,
+            )
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_weight(
+            fixture["weight"],
+            fixture["scales"],
+            mode="nvfp4",
+            scale_value_id=10,
+            global_scale=valid_global,
+            global_scale_value_id=10,
+        )
+    for bad_scale_id in (-1, True, 1.0, "10"):
+        with pytest.raises(QuantizationError):
+            import_mlx_microscaling_weight(
+                fixture["weight"],
+                fixture["scales"],
+                mode="mxfp4",
+                scale_value_id=bad_scale_id,
+            )
+
+
+@pytest.mark.parametrize("mode", MICROSCALING_MODES)
+def test_finalize_validates_microscaling_codes_and_parameters(mode: str) -> None:
+    fixture = builders.mlx_microscaling_fixture(mode=mode)
+    scheme = fixture["scheme"]
+    codes = fixture["codes"].copy()
+    scales = fixture["scales"].copy()
+    spec = QuantizationSpec(
+        logical_shape=codes.shape,
+        scale_value_id=10,
+        global_scale_value_id=11 if mode == "nvfp4" else None,
+        granularity="per_group",
+        axis=1,
+        group_size=fixture["group_size"],
+        scheme=scheme,
+        storage_dtype=MLX_MICROSCALING_SCHEMES[scheme],
+    )
+    parameters: dict[int, np.ndarray] = {10: scales}
+    if mode == "nvfp4":
+        parameters[11] = np.asarray(0.5, dtype=np.float32)
+    item = _finalize(spec, codes, parameters)
+    assert item.spec is spec
+    assert item.codes is not codes
+    assert not np.shares_memory(item.codes, codes)
+    assert item.parameters[10] is not scales
+    assert not np.shares_memory(item.parameters[10], scales)
+    for bad_codes in (
+        codes.astype(np.int8),
+        codes.astype(np.float32),
+        codes.reshape(-1),
+        codes[:1],
+    ):
+        with pytest.raises(QuantizationError):
+            _finalize(spec, bad_codes, parameters)
+    if mode in ("mxfp4", "nvfp4"):
+        bad_codes = codes.copy()
+        bad_codes[0, 0] = 16
+        with pytest.raises(QuantizationError, match="code range"):
+            _finalize(spec, bad_codes, parameters)
+    else:
+        for bad_byte in (0x7F, 0xFF):
+            bad_codes = codes.copy()
+            bad_codes[0, 0] = bad_byte
+            with pytest.raises(QuantizationError, match="NaN"):
+                _finalize(spec, bad_codes, parameters)
+    with pytest.raises(QuantizationError):
+        _finalize(spec, codes, {10: scales, 99: scales})
+    missing = {key: value for key, value in parameters.items() if key != 10}
+    with pytest.raises(QuantizationError):
+        _finalize(spec, codes, missing)
+    for bad_scale in (
+        scales.astype(np.float32),
+        scales.astype(np.int8),
+        scales.reshape(-1),
+        scales[:1],
+    ):
+        bad_parameters = dict(parameters)
+        bad_parameters[10] = bad_scale
+        with pytest.raises(QuantizationError):
+            _finalize(spec, codes, bad_parameters)
+    if mode == "nvfp4":
+        for bad_byte in (0x7F, 0xFF):
+            bad_scales = scales.copy()
+            bad_scales[0, 0] = bad_byte
+            bad_parameters = dict(parameters)
+            bad_parameters[10] = bad_scales
+            with pytest.raises(QuantizationError, match="NaN"):
+                _finalize(spec, codes, bad_parameters)
+        for bad_global in (
+            np.asarray(0.5, dtype=np.float16),
+            np.asarray([0.5], dtype=np.float32),
+            np.asarray(np.nan, dtype=np.float32),
+            np.asarray(np.inf, dtype=np.float32),
+        ):
+            bad_parameters = dict(parameters)
+            bad_parameters[11] = bad_global
+            with pytest.raises(QuantizationError):
+                _finalize(spec, codes, bad_parameters)
+        for good_global in (
+            np.asarray(0.0, dtype=np.float32),
+            np.asarray(-0.5, dtype=np.float32),
+        ):
+            bad_parameters = dict(parameters)
+            bad_parameters[11] = good_global
+            result = _finalize(spec, codes, bad_parameters)
+            assert result.parameters[11] is not good_global
+            assert result.parameters[11].shape == ()
+    else:
+        bad_scales = scales.copy()
+        bad_scales[0, 0] = 0xFF
+        bad_parameters = dict(parameters)
+        bad_parameters[10] = bad_scales
+        with pytest.raises(QuantizationError, match="0xFF"):
+            _finalize(spec, codes, bad_parameters)
+
+
+@pytest.mark.parametrize("mode", MICROSCALING_MODES)
+@pytest.mark.parametrize("x_dtype", ["float16", "bfloat16"])
+def test_import_mlx_microscaling_linear_testcase_raw_arrays(
+    tmp_path, mode: str, x_dtype: str
+) -> None:
+    fixture = builders.mlx_microscaling_fixture(mode=mode)
+    bits = fixture["bits"]
+    x = _input_x(x_dtype)
+    snapshots = {
+        "x": x.copy(),
+        "weight": fixture["weight"].copy(),
+        "scales": fixture["scales"].copy(),
+    }
+    output = tmp_path / f"micro-{mode}-{x_dtype}"
+    result = import_mlx_microscaling_linear_testcase(
+        x,
+        fixture["weight"],
+        fixture["scales"],
+        output_dir=output,
+        mode=mode,
+        x_dtype=x_dtype,
+    )
+    assert isinstance(result, ExtractedTestcase)
+    assert result.path == output
+    expected_name = f"mlx-{mode}-w{bits}a16" + (
+        "-bf16" if x_dtype == "bfloat16" else ""
+    )
+    assert result.name == expected_name
+    assert result.reproducible
+    assert result.inputs == ["x", "weight"]
+    assert result.outputs == ["y"]
+    validation = validate_testcase(result.path)
+    assert validation.valid, validation.to_dict()
+    manifest = validation.manifest
+    assert manifest["format_version"] == "0.4"
+    assert manifest["origin"] == {
+        "trace": "mlx-microscaling-importer",
+        "operator_id": 0,
+    }
+    assert "inferref-mlx-testcase-" not in (
+        result.path / "testcase.json"
+    ).read_text(encoding="utf-8")
+    contract_id, _ = MICROSCALING_LINEAR_HELPERS[(mode, x_dtype)]
+    assert manifest["contracts"] == [contract_id]
+    assert manifest["nodes"][0]["canonical_name"] == (
+        f"inferref.linear_mlx_{mode}_w{bits}a16.default"
+    )
+    assert manifest["requirements"]["contracts"] == [contract_id]
+    assert (
+        f"quantization/{fixture['scheme']}/per_group"
+        in manifest["requirements"]["features"]
+    )
+    assert [item["name"] for item in manifest["inputs"]] == ["x", "weight"]
+    assert [item["name"] for item in manifest["outputs"]] == ["y"]
+    parameters = manifest["quantization_parameters"]
+    assert [item["value_id"] for item in parameters] == [1]
+    assert parameters[0]["dtype"] == MLX_MICROSCALING_SCALE_DTYPES[fixture["scheme"]]
+    assert parameters[0]["shape"] == list(fixture["scales"].shape)
+    inputs_by_name = {item["name"]: item for item in manifest["inputs"]}
+    x_view = codec.read(result.path / inputs_by_name["x"]["payload"])
+    weight_view = codec.read(result.path / inputs_by_name["weight"]["payload"])
+    scale_view = codec.read(result.path / parameters[0]["payload"])
+    y_view = codec.read(result.path / manifest["outputs"][0]["payload"])
+    assert x_view.dtype == x_dtype
+    assert x_view.shape == x.shape
+    np.testing.assert_array_equal(x_view.data, x)
+    assert weight_view.dtype == MLX_MICROSCALING_SCHEMES[fixture["scheme"]]
+    assert weight_view.shape == fixture["codes"].shape
+    np.testing.assert_array_equal(weight_view.data, fixture["codes"])
+    assert scale_view.dtype == MLX_MICROSCALING_SCALE_DTYPES[fixture["scheme"]]
+    assert scale_view.shape == fixture["scales"].shape
+    np.testing.assert_array_equal(scale_view.data, fixture["scales"])
+    item = import_mlx_microscaling_weight(
+        fixture["weight"],
+        fixture["scales"],
+        mode=mode,
+        scale_value_id=1,
+    )
+    expected_y = _microscaling_linear_output(item, x, x_dtype)
+    assert y_view.dtype == x_dtype
+    assert y_view.shape == (2, 4)
+    np.testing.assert_array_equal(y_view.data, expected_y)
+    for key, snapshot in snapshots.items():
+        np.testing.assert_array_equal(x if key == "x" else fixture[key], snapshot)
+
+
+def test_import_mlx_microscaling_linear_testcase_nvfp4_global_scale(tmp_path) -> None:
+    fixture = builders.mlx_microscaling_fixture(mode="nvfp4", global_scale=-0.75)
+    x = _input_x("float16")
+    result = import_mlx_microscaling_linear_testcase(
+        x,
+        fixture["weight"],
+        fixture["scales"],
+        output_dir=tmp_path / "auto-global",
+        mode="nvfp4",
+        global_scale=fixture["global_scale"],
+        name="nvfp4-global",
+    )
+    assert result.name == "nvfp4-global"
+    validation = validate_testcase(result.path)
+    assert validation.valid, validation.to_dict()
+    manifest = validation.manifest
+    parameters = {
+        item["value_id"]: item for item in manifest["quantization_parameters"]
+    }
+    assert 1 in parameters
+    global_ids = [value_id for value_id in parameters if value_id != 1]
+    assert len(global_ids) == 1
+    global_id = global_ids[0]
+    assert global_id >= 0 and global_id != 1
+    boundary_ids = {
+        item["value_id"]
+        for item in manifest["inputs"] + manifest["outputs"]
+    }
+    assert len(boundary_ids) == 3
+    assert boundary_ids.isdisjoint({1, global_id})
+    assert parameters[1]["dtype"] == "float8_e4m3fn"
+    assert parameters[global_id]["dtype"] == "float32"
+    assert parameters[global_id]["shape"] == []
+    global_view = codec.read(result.path / parameters[global_id]["payload"])
+    assert global_view.dtype == "float32"
+    assert global_view.shape == ()
+    np.testing.assert_array_equal(global_view.data, fixture["global_scale"])
+    weight_record = next(
+        item for item in manifest["values"] if "quantization" in item
+    )
+    spec = QuantizationSpec.from_dict(weight_record["quantization"])
+    assert spec.global_scale_value_id == global_id
+    assert spec.dependencies == (1, global_id)
+    item = import_mlx_microscaling_weight(
+        fixture["weight"],
+        fixture["scales"],
+        mode="nvfp4",
+        scale_value_id=1,
+        global_scale=fixture["global_scale"],
+        global_scale_value_id=global_id,
+    )
+    expected_y = _microscaling_linear_output(item, x, "float16")
+    y_view = codec.read(result.path / manifest["outputs"][0]["payload"])
+    np.testing.assert_array_equal(y_view.data, expected_y)
+
+    explicit = import_mlx_microscaling_linear_testcase(
+        x,
+        fixture["weight"],
+        fixture["scales"],
+        output_dir=tmp_path / "explicit-global",
+        mode="nvfp4",
+        global_scale=fixture["global_scale"],
+        global_scale_value_id=0,
+        scale_value_id=1,
+        name="explicit-global",
+    )
+    explicit_validation = validate_testcase(explicit.path)
+    assert explicit_validation.valid, explicit_validation.to_dict()
+    explicit_manifest = explicit_validation.manifest
+    assert [
+        item["value_id"]
+        for item in explicit_manifest["quantization_parameters"]
+    ] == [0, 1]
+    explicit_boundaries = {
+        item["value_id"]
+        for item in explicit_manifest["inputs"] + explicit_manifest["outputs"]
+    }
+    assert len(explicit_boundaries) == 3
+    assert explicit_boundaries.isdisjoint({0, 1})
+
+
+@pytest.mark.parametrize("mode", MICROSCALING_MODES)
+@pytest.mark.parametrize("x_dtype", ["float16", "bfloat16"])
+def test_import_mlx_microscaling_linear_testcase_safetensors_path(
+    tmp_path, mode: str, x_dtype: str
+) -> None:
+    prefix = "model.layers.0.mlp.gate_proj"
+    fixture = builders.mlx_microscaling_fixture(
+        mode=mode, global_scale=1.5 if mode == "nvfp4" else None
+    )
+    tensors: dict[str, tuple[str, np.ndarray]] = {
+        "extra.i64": ("I64", np.array([1, -2], dtype=np.int64)),
+        "extra.f64": ("F64", np.array([1.0, -2.0], dtype=np.float64)),
+        "extra.bool": ("BOOL", np.array([True, False], dtype=np.bool_)),
+        "extra.f8": ("F8_E4M3", np.array([0x38, 0x40], dtype=np.uint8)),
+        f"{prefix}.weight": ("U32", fixture["weight"]),
+        f"{prefix}.scales": ("U8", fixture["scales"]),
+    }
+    if mode == "nvfp4":
+        # The importer must not automatically select this decoy tensor.
+        tensors[f"{prefix}.global_scale"] = (
+            "F32",
+            np.asarray(-99.0, dtype=np.float32),
+        )
+    path = tmp_path / f"model-{mode}-{x_dtype}.safetensors"
+    path.write_bytes(builders.build_safetensors(tensors))
+    x = _input_x(x_dtype)
+    extra_kwargs = {}
+    if mode == "nvfp4":
+        extra_kwargs["global_scale"] = fixture["global_scale"]
+    via_weight = import_mlx_microscaling_linear_testcase(
+        x,
+        path,
+        output_dir=tmp_path / f"via-weight-{mode}-{x_dtype}",
+        layer_prefix=prefix,
+        mode=mode,
+        x_dtype=x_dtype,
+        **extra_kwargs,
+    )
+    via_keyword = import_mlx_microscaling_linear_testcase(
+        x,
+        safetensors_path=path,
+        output_dir=tmp_path / f"via-keyword-{mode}-{x_dtype}",
+        layer_prefix=prefix,
+        mode=mode,
+        x_dtype=x_dtype,
+        **extra_kwargs,
+    )
+    raw = import_mlx_microscaling_linear_testcase(
+        x,
+        fixture["weight"],
+        fixture["scales"],
+        output_dir=tmp_path / f"raw-{mode}-{x_dtype}",
+        mode=mode,
+        x_dtype=x_dtype,
+        **extra_kwargs,
+    )
+    for result in (via_weight, via_keyword, raw):
+        validation = validate_testcase(result.path)
+        assert validation.valid, validation.to_dict()
+    for result in (via_weight, via_keyword):
+        assert validate_testcase(result.path).manifest["origin"] == {
+            "trace": f"mlx-microscaling-importer:{prefix}",
+            "operator_id": 0,
+        }
+    assert validate_testcase(raw.path).manifest["origin"] == {
+        "trace": "mlx-microscaling-importer",
+        "operator_id": 0,
+    }
+    relative_paths = [
+        "inputs/x.irtensor",
+        "inputs/weight.irtensor",
+        "reference/y.irtensor",
+        "quantization_parameters/v1.irtensor",
+    ]
+    if mode == "nvfp4":
+        global_id = next(
+            item["value_id"]
+            for item in validate_testcase(raw.path).manifest[
+                "quantization_parameters"
+            ]
+            if item["value_id"] != 1
+        )
+        relative_paths.append(f"quantization_parameters/v{global_id}.irtensor")
+    for relative in relative_paths:
+        raw_view = codec.read(raw.path / relative)
+        for other in (via_weight, via_keyword):
+            other_view = codec.read(other.path / relative)
+            assert other_view.dtype == raw_view.dtype
+            assert other_view.shape == raw_view.shape
+            np.testing.assert_array_equal(other_view.data, raw_view.data)
+
+
+def test_import_mlx_microscaling_linear_testcase_safetensors_ignores_decoy_global_scale(
+    tmp_path,
+) -> None:
+    fixture = builders.mlx_microscaling_fixture(mode="nvfp4")
+    prefix = "layer"
+    path = tmp_path / "decoy.safetensors"
+    path.write_bytes(
+        builders.build_safetensors(
+            {
+                f"{prefix}.weight": ("U32", fixture["weight"]),
+                f"{prefix}.scales": ("U8", fixture["scales"]),
+                f"{prefix}.global_scale": (
+                    "F32",
+                    np.asarray(-99.0, dtype=np.float32),
+                ),
+            }
+        )
+    )
+    x = _input_x("float16")
+    result = import_mlx_microscaling_linear_testcase(
+        x,
+        safetensors_path=path,
+        layer_prefix=prefix,
+        output_dir=tmp_path / "decoy-out",
+        mode="nvfp4",
+    )
+    validation = validate_testcase(result.path)
+    assert validation.valid, validation.to_dict()
+    assert [
+        item["value_id"]
+        for item in validation.manifest["quantization_parameters"]
+    ] == [1]
+    weight_record = next(
+        item for item in validation.manifest["values"] if "quantization" in item
+    )
+    spec = QuantizationSpec.from_dict(weight_record["quantization"])
+    assert spec.global_scale_value_id is None
+
+
+def test_import_mlx_microscaling_linear_testcase_rejects_malformed_unselected_safetensors(
+    tmp_path,
+) -> None:
+    fixture = builders.mlx_microscaling_fixture(mode="mxfp4")
+    prefix = "layer"
+    blob = builders.build_safetensors(
+        {
+            "extra.i64": ("I64", np.array([1, 2], dtype=np.int64)),
+            f"{prefix}.weight": ("U32", fixture["weight"]),
+            f"{prefix}.scales": ("U8", fixture["scales"]),
+        }
+    )
+    (header_len,) = struct.unpack("<Q", blob[:8])
+    header = json.loads(blob[8 : 8 + header_len].decode("utf-8"))
+    data = blob[8 + header_len :]
+    header["extra.i64"]["data_offsets"] = [len(data) - 4, len(data) + 4]
+    encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    bad_path = tmp_path / "bad-unselected.safetensors"
+    bad_path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + data)
+    with pytest.raises(QuantizationError, match="out of bounds"):
+        import_mlx_microscaling_linear_testcase(
+            _input_x("float16"),
+            safetensors_path=bad_path,
+            layer_prefix=prefix,
+            output_dir=tmp_path / "bad-unselected",
+            mode="mxfp4",
+        )
+
+
+def test_import_mlx_microscaling_linear_testcase_failures(tmp_path) -> None:
+    fixture = builders.mlx_microscaling_fixture(mode="mxfp4")
+    x = _input_x("float16")
+    output = tmp_path / "case"
+    first = import_mlx_microscaling_linear_testcase(
+        x,
+        fixture["weight"],
+        fixture["scales"],
+        output_dir=output,
+        mode="mxfp4",
+        scale_value_id=10,
+        name="custom",
+    )
+    assert validate_testcase(first.path).valid
+    with pytest.raises(ExtractionError):
+        import_mlx_microscaling_linear_testcase(
+            x,
+            fixture["weight"],
+            fixture["scales"],
+            output_dir=output,
+            mode="mxfp4",
+            scale_value_id=10,
+            name="custom",
+        )
+    marker = output / "stale.txt"
+    marker.write_text("old", encoding="utf-8")
+    import_mlx_microscaling_linear_testcase(
+        x,
+        fixture["weight"],
+        fixture["scales"],
+        output_dir=output,
+        mode="mxfp4",
+        scale_value_id=10,
+        name="custom",
+        force=True,
+    )
+    assert not marker.exists()
+    assert validate_testcase(output).valid
+
+    for bad_kwargs in (
+        {"mode": "affine"},
+        {"mode": "mxfp6"},
+        {"mode": None},
+        {"mode": 4},
+        {"mode": "mxfp4", "x_dtype": "float32"},
+        {"mode": "mxfp4", "x_dtype": "uint16"},
+        {"mode": "mxfp4", "x_dtype": ""},
+        {"mode": "mxfp4", "name": ""},
+        {"mode": "mxfp4", "name": 4},
+        {"mode": "mxfp4", "scale_value_id": -1},
+        {"mode": "mxfp4", "scale_value_id": True},
+        {"mode": "mxfp4", "scale_value_id": 1.0},
+        {"mode": "mxfp4", "global_scale_value_id": 2},
+        {
+            "mode": "mxfp4",
+            "global_scale": np.asarray(1.0, dtype=np.float32),
+            "global_scale_value_id": 2,
+        },
+        {"mode": "mxfp8", "global_scale": np.asarray(1.0, dtype=np.float32)},
+        {
+            "mode": "nvfp4",
+            "global_scale": np.asarray(1.0, dtype=np.float32),
+            "global_scale_value_id": 1,
+        },
+        {"mode": "nvfp4", "global_scale": np.asarray(np.nan, dtype=np.float32)},
+        {"mode": "nvfp4", "global_scale": np.asarray([1.0], dtype=np.float32)},
+        {"mode": "nvfp4", "global_scale": np.asarray(1.0, dtype=np.float16)},
+        {"mode": "nvfp4", "global_scale": 1.0},
+    ):
+        with pytest.raises(QuantizationError):
+            import_mlx_microscaling_linear_testcase(
+                x,
+                fixture["weight"],
+                fixture["scales"],
+                output_dir=tmp_path / "bad",
+                **bad_kwargs,
+            )
+
+    for bad_x in (
+        np.zeros((2, 64), dtype=np.float32),
+        np.zeros((2, 64), dtype=np.float16).astype(np.uint16),
+        np.zeros((), dtype=np.float16),
+        np.zeros((0,), dtype=np.float16),
+        np.zeros((2, 63), dtype=np.float16),
+        np.zeros((2, 64), dtype=np.uint16),
+        [0.0] * 64,
+        None,
+    ):
+        with pytest.raises(QuantizationError):
+            import_mlx_microscaling_linear_testcase(
+                bad_x,
+                fixture["weight"],
+                fixture["scales"],
+                output_dir=tmp_path / "bad-x",
+                mode="mxfp4",
+            )
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_linear_testcase(
+            np.full((2, 64), np.nan, dtype=np.float16),
+            fixture["weight"],
+            fixture["scales"],
+            output_dir=tmp_path / "bad-x-nan",
+            mode="mxfp4",
+        )
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_linear_testcase(
+            builders.float32_to_bfloat16_carrier(np.full((2, 64), np.nan)),
+            fixture["weight"],
+            fixture["scales"],
+            output_dir=tmp_path / "bad-x-bf16-nan",
+            mode="mxfp4",
+            x_dtype="bfloat16",
+        )
+
+    fixture3 = builders.mlx_microscaling_fixture(
+        mode="mxfp4", out_features=1, in_features=64
+    )
+    weight3 = fixture3["weight"].reshape(1, 1, 8)
+    scales3 = fixture3["scales"].reshape(1, 1, 2)
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_linear_testcase(
+            x,
+            weight3,
+            scales3,
+            output_dir=tmp_path / "rank3",
+            mode="mxfp4",
+        )
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_linear_testcase(
+            x,
+            fixture["weight"][0],
+            fixture["scales"],
+            output_dir=tmp_path / "rank1",
+            mode="mxfp4",
+        )
+
+    prefix = "layer"
+    path = tmp_path / "model.safetensors"
+    path.write_bytes(
+        builders.build_safetensors(
+            {
+                f"{prefix}.weight": ("U32", fixture["weight"]),
+                f"{prefix}.scales": ("U8", fixture["scales"]),
+            }
+        )
+    )
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_linear_testcase(
+            x,
+            path,
+            output_dir=tmp_path / "missing-prefix",
+            mode="mxfp4",
+        )
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_linear_testcase(
+            x,
+            path,
+            output_dir=tmp_path / "bad-prefix",
+            layer_prefix="",
+            mode="mxfp4",
+        )
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_linear_testcase(
+            x,
+            path,
+            fixture["scales"],
+            output_dir=tmp_path / "mixed",
+            layer_prefix=prefix,
+            mode="mxfp4",
+        )
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_linear_testcase(
+            x,
+            fixture["weight"],
+            fixture["scales"],
+            output_dir=tmp_path / "mixed2",
+            safetensors_path=path,
+            layer_prefix=prefix,
+            mode="mxfp4",
+        )
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_linear_testcase(
+            x,
+            fixture["weight"],
+            output_dir=tmp_path / "mixed3",
+            safetensors_path=path,
+            layer_prefix=prefix,
+            mode="mxfp4",
+        )
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_linear_testcase(
+            x,
+            fixture["weight"],
+            fixture["scales"],
+            output_dir=tmp_path / "raw-prefix",
+            layer_prefix=prefix,
+            mode="mxfp4",
+        )
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_linear_testcase(
+            x,
+            path,
+            output_dir=tmp_path / "missing-tensor",
+            layer_prefix="other",
+            mode="mxfp4",
+        )
+    with pytest.raises(QuantizationError):
+        import_mlx_microscaling_linear_testcase(
+            x,
+            fixture["weight"],
+            None,
+            output_dir=tmp_path / "missing-scales",
+            mode="mxfp4",
+        )
+    for name, entries in (
+        ("only-weight", {f"{prefix}.weight": ("U32", fixture["weight"])}),
+        ("only-scales", {f"{prefix}.scales": ("U8", fixture["scales"])}),
+    ):
+        missing_path = tmp_path / f"{name}.safetensors"
+        missing_path.write_bytes(builders.build_safetensors(entries))
+        with pytest.raises(QuantizationError, match="not found"):
+            import_mlx_microscaling_linear_testcase(
+                x,
+                safetensors_path=missing_path,
+                layer_prefix=prefix,
+                output_dir=tmp_path / name,
+                mode="mxfp4",
+            )
+    bad_scales_path = tmp_path / "bad-scales-dtype.safetensors"
+    bad_scales_path.write_bytes(
+        builders.build_safetensors(
+            {
+                f"{prefix}.weight": ("U32", fixture["weight"]),
+                f"{prefix}.scales": ("F8_E4M3", fixture["scales"]),
+            }
+        )
+    )
+    with pytest.raises(QuantizationError, match="unsupported safetensors dtype"):
+        import_mlx_microscaling_linear_testcase(
+            x,
+            safetensors_path=bad_scales_path,
+            layer_prefix=prefix,
+            output_dir=tmp_path / "bad-scales-dtype",
+            mode="mxfp4",
+        )
+
+
+def test_validate_testcase_rejects_invalid_microscaling_payloads(tmp_path) -> None:
+    x = _input_x("float16")
+    fixture = builders.mlx_microscaling_fixture(mode="mxfp4")
+    result = import_mlx_microscaling_linear_testcase(
+        x,
+        fixture["weight"],
+        fixture["scales"],
+        output_dir=tmp_path / "bad-e8m0",
+        mode="mxfp4",
+    )
+    manifest = validate_testcase(result.path).manifest
+    scale_entry = manifest["quantization_parameters"][0]
+    bad_scales = fixture["scales"].copy()
+    bad_scales[0, 0] = 0xFF
+    codec.write_array(
+        result.path / scale_entry["payload"], bad_scales, dtype="uint8"
+    )
+    validation = validate_testcase(result.path)
+    assert not validation.valid
+    assert any(issue.code == "quantization_invalid" for issue in validation.errors)
+
+    fixture = builders.mlx_microscaling_fixture(mode="nvfp4")
+    result = import_mlx_microscaling_linear_testcase(
+        x,
+        fixture["weight"],
+        fixture["scales"],
+        output_dir=tmp_path / "bad-fp8-scale",
+        mode="nvfp4",
+    )
+    manifest = validate_testcase(result.path).manifest
+    scale_entry = manifest["quantization_parameters"][0]
+    bad_scales = fixture["scales"].copy()
+    bad_scales[0, 0] = 0x7F
+    codec.write_array(
+        result.path / scale_entry["payload"],
+        bad_scales,
+        dtype="float8_e4m3fn",
+    )
+    validation = validate_testcase(result.path)
+    assert not validation.valid
+    assert any(issue.code == "quantization_invalid" for issue in validation.errors)
+
+    fixture = builders.mlx_microscaling_fixture(mode="nvfp4", global_scale=1.5)
+    result = import_mlx_microscaling_linear_testcase(
+        x,
+        fixture["weight"],
+        fixture["scales"],
+        output_dir=tmp_path / "bad-global-scale",
+        mode="nvfp4",
+        global_scale=fixture["global_scale"],
+    )
+    manifest = validate_testcase(result.path).manifest
+    global_entry = next(
+        item
+        for item in manifest["quantization_parameters"]
+        if item["dtype"] == "float32"
+    )
+    codec.write_array(
+        result.path / global_entry["payload"],
+        np.asarray(np.nan, dtype=np.float32),
+        dtype="float32",
+    )
+    validation = validate_testcase(result.path)
+    assert not validation.valid
+    assert any(issue.code == "quantization_invalid" for issue in validation.errors)
+
+
+def test_microscaling_importer_lazy_exports() -> None:
+    from inferref import quantization
+    from inferref.quantization import importers
+
+    names = (
+        "import_mlx_microscaling_linear_testcase",
+        "import_mlx_microscaling_weight",
+    )
+    for name in names:
+        assert name in quantization.__all__
+        assert name in importers.__all__
+        assert getattr(quantization, name) is getattr(importers, name)
+
+
+def test_quantization_import_does_not_load_numpy_until_microscaling_access() -> None:
+    script = (
+        "import sys\n"
+        "import inferref.quantization as quantization\n"
+        "assert 'numpy' not in sys.modules\n"
+        "assert 'import_mlx_microscaling_weight' in quantization.__all__\n"
+        "assert 'import_mlx_microscaling_linear_testcase' in quantization.__all__\n"
+        "assert 'numpy' not in sys.modules\n"
+        "assert quantization.import_mlx_microscaling_weight is not None\n"
+        "assert 'numpy' in sys.modules\n"
+        "print('micro-lazy-ok')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "micro-lazy-ok" in result.stdout
