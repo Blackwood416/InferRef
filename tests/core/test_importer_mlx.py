@@ -310,8 +310,21 @@ def test_unpack_mlx_uint32_weight_chunked_matches_naive(
 ) -> None:
     import inferref.quantization.importers.mlx as mlx_importer
 
-    monkeypatch.setattr(mlx_importer, "_UNPACK_CHUNK_BYTES", 64)
     columns = (2 * group_size * bits) // 32
+    row_bytes = columns * 4
+    out_row_bytes = 2 * group_size
+    chunk_bytes = 2 * max(row_bytes, out_row_bytes)
+    monkeypatch.setattr(mlx_importer, "_UNPACK_CHUNK_BYTES", chunk_bytes)
+    assert chunk_bytes // max(row_bytes, out_row_bytes) == 2
+    chunk_sizes: list[int] = []
+    if bits not in (2, 4, 8):
+        original = mlx_importer._unpack_lsb_bitstream
+
+        def recording(chunk, chunk_bits, codes_per_row):
+            chunk_sizes.append(chunk.shape[0])
+            return original(chunk, chunk_bits, codes_per_row)
+
+        monkeypatch.setattr(mlx_importer, "_unpack_lsb_bitstream", recording)
     rng = np.random.default_rng(bits * 1000 + group_size)
     words = rng.integers(0, 2**32 - 1, size=(37, columns), dtype=np.uint32)
     shapes = (
@@ -327,7 +340,12 @@ def test_unpack_mlx_uint32_weight_chunked_matches_naive(
         else:
             packed = words[: 5 * 7].reshape(shape)
         snapshot = packed.copy()
+        chunk_sizes.clear()
         unpacked = unpack_mlx_uint32_weight(packed, bits=bits)
+        if bits not in (2, 4, 8):
+            # chunk_rows is 2, so the 37-row and 35-row shapes end with a
+            # one-row partial chunk instead of a full chunk.
+            assert chunk_sizes[-1] == 1
         expected = _naive_unpack(packed, bits=bits)
         assert unpacked.shape == expected.shape
         assert unpacked.dtype == np.dtype("uint8")

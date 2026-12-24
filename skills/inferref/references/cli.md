@@ -77,12 +77,13 @@ resulting trace or testcase into the normal CLI/alignment flow.
   record a module/region-level `TracePackage` (synthetic
   `mlx.<kind>.module` operators, nested regions, `mx.eval` at boundaries,
   `bfloat16` preserved as raw uint16, automatic `QuantizedLinear`/
-  `QuantizedEmbedding` affine attachment, tied `embed_tokens.as_linear`
-  capture as a distinct `LMHead`/`QuantizedLinear` leaf sharing the embedding
-  quantization, and fail-closed multi-input/non-2D MoE quantized leaves).
-  Quantized traces use `format_version` `1.0`; plain traces use `0.1`.
-  Module/region-level only (no op-level `mlx.core` interception);
-  `granularity="region"` keeps nested container regions, while
+  `QuantizedEmbedding` affine attachment for all six bit widths
+  `{2,3,4,5,6,8}` with `uint2`/`uint4` packed or `uint8` storage, tied
+  `embed_tokens.as_linear` capture as a distinct `LMHead`/`QuantizedLinear`
+  leaf sharing the embedding quantization, and fail-closed multi-input/non-2D
+  MoE quantized leaves). Quantized traces use `format_version` `1.0`; plain
+  traces use `0.1`. Module/region-level only (no op-level `mlx.core`
+  interception); `granularity="region"` keeps nested container regions, while
   `granularity="module"` captures `WholeModel` plus flat leaf modules only.
 - `trace_mlx_lm_step(model, prompt_tokens, *, cache=None, output_dir, ...)` -
   `mlx-lm`-compatible prefill/decode step helper that wraps the caller-supplied
@@ -94,20 +95,25 @@ resulting trace or testcase into the normal CLI/alignment flow.
 - Offline MLX affine importer: `inferref.quantization.importers.mlx` exposes
   `unpack_mlx_uint32_weight`, `import_mlx_affine_weight`,
   `import_mlx_affine_linear_testcase`, and `read_safetensors` (lazy exports
-  also from `inferref.quantization`). Pass explicit `bits`/`group_size` when
-  packed/scales shapes are ambiguous; ambiguity fails closed. Imported results
-  and v0.4 testcases preserve native `float32`/`float16`/`bfloat16` scale/bias
-  wire dtypes; `unpack_mlx_uint32_weight` unpacks large weights in bounded
-  chunks; `read_safetensors` validates offsets for all standard safetensors
-  dtypes while only requiring supported dtypes on selected tensors. The
-  resulting testcase uses a v0.4 contract and a stable
-  `mlx-affine-importer[:prefix]` origin. Consistent aliases
-  `linear_mlx_affine_w4a16_reference`, `linear_mlx_affine_w4a16_bf16_reference`,
-  `linear_mlx_affine_w8a16_reference` and
-  `linear_mlx_affine_w8a16_bf16_reference` match the `mlx_affine_linear_*`
-  helpers. For fused kernels, calibrate tolerances between the FP32
-  Mathematical Reference and live MLX traces as documented in the MLX affine
-  contract §12.
+  also from `inferref.quantization`). Supported bit widths are
+  `{2, 3, 4, 5, 6, 8}` with storage `uint2` packed for 2-bit, `uint4` packed
+  for 4-bit, and `uint8` for 3/5/6/8-bit; non-power-of-two widths unpack a
+  contiguous little-endian LSB-first bit stream. Layout inference spans
+  `{2,3,4,5,6,8} × {32,64,128}`; omitting both `bits` and `group_size` can be
+  ambiguous when two candidate pairs share the same `bits * group_size`
+  product (for example 4-bit/32 vs 2-bit/64, 4-bit/64 vs 8-bit/32, or
+  3-bit/64 vs 6-bit/32). Pass explicit `bits`/`group_size` from `config.json`;
+  ambiguity fails closed. Imported results and v0.4 testcases preserve native
+  `float32`/`float16`/`bfloat16` scale/bias wire dtypes;
+  `unpack_mlx_uint32_weight` unpacks large weights in bounded chunks;
+  `read_safetensors` validates offsets for all standard safetensors dtypes
+  while only requiring supported dtypes on selected tensors. The resulting
+  testcase uses a v0.4 contract and a stable `mlx-affine-importer[:prefix]`
+  origin. All twelve helpers
+  `mlx_affine_linear_w{2,3,4,5,6,8}a16{,_bf16}` have matching
+  `linear_mlx_affine_w{2,3,4,5,6,8}a16{,_bf16}_reference` aliases. For fused
+  kernels, calibrate tolerances between the FP32 Mathematical Reference and
+  live MLX traces as documented in the MLX affine contract §12.
 
 ## Agent operations
 

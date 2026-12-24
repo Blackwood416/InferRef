@@ -35,6 +35,7 @@
   [MLX affine/evaluation MCP freeze](spec/InferRef_0.14_MLX_Affine_Contract.md)
   (see §12 for FP32 Mathematical Reference vs MLX Native Execution Reference
   guidance and tolerance calibration for fused kernels)
+- [0.14.3 full-bitwidth MLX affine spec](spec/InferRef_0.14.3_MLX_Affine_Full_Bitwidths.md)
 - [0.13 quantization and Agent loop spec](spec/InferRef_0.13_Quantization_and_Agent_Loop.md),
   [execution plan](spec/InferRef_0.13_Execution_Plan.md),
   [KV cache freeze](spec/InferRef_0.13_KV_Cache_Contract.md),
@@ -43,6 +44,7 @@
   [MoE/GDN contract freeze](spec/InferRef_0.13_MoE_GDN_Contract.md),
   [scaled FP8/importer freeze](spec/InferRef_0.13_Scaled_FP8_Importers.md), and
   [Evaluation v0.3 freeze](spec/InferRef_0.13_Evaluation_v0.3.md)
+- [0.14.3 release notes](releases/0.14.3.md)
 - [0.14.2 patch brief](spec/InferRef_0.14.2_MLX_Real_Checkpoint_Hardening.md)
 - [0.14.2 release notes](releases/0.14.2.md)
 - [0.14.1 patch brief](spec/InferRef_0.14.1_MLX_Frontend_Hardening.md)

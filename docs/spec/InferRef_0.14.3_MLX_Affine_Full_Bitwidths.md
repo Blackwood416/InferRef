@@ -92,7 +92,7 @@
 - **Bit/Group Inference & Fail-Closed Rules**:
   - Update `unpack_mlx_uint32_weight(..., bits=...)` to accept `bits in {2, 3, 4, 5, 6, 8}` and reject `1`, `7`, or any other value with `QuantizationError`.
   - Validate `(packed_u32.shape[-1] * 32) % bits == 0` (fail-closed if misaligned).
-  - Update `import_mlx_affine_weight` and `import_mlx_affine_linear_testcase` to infer/validate `(bits, group_size)` across `{2, 3, 4, 5, 6, 8} × {32, 64, 128}` (still failing closed when omitted `bits`/`group_size` is ambiguous, e.g., `bits=3, group_size=32` vs `bits=6, group_size=64` have the same `packed_last / num_groups` ratio—explicit `bits` or `group_size` resolves it!).
+  - Update `import_mlx_affine_weight` and `import_mlx_affine_linear_testcase` to infer/validate `(bits, group_size)` across `{2, 3, 4, 5, 6, 8} × {32, 64, 128}` (still failing closed when omitted `bits`/`group_size` is ambiguous: ambiguity occurs when two candidate pairs have the same `bits * group_size` product, so the same packed word count and scale column count match both, e.g., `(bits=3, group_size=64)` vs `(bits=6, group_size=32)`, or `(bits=2, group_size=64)` vs `(bits=4, group_size=32)`—explicit `bits` or `group_size` resolves it!).
   - Preserve native `float16` / `bfloat16` / `float32` `scales` & `biases` wire dtypes as established in `0.14.2`.
 
 ### 2.6 MLX Frontend (`inferref/frontend/mlx/hierarchical.py`)
@@ -107,7 +107,7 @@
 |---|---|---|
 | **M1 Python ABI & Contracts** | `tests/test_quantization_mlx_affine.py` | All 6 schemes (`2/3/4/5/6/8-bit`) round-trip JSON & `v0.4 TestCase`; fail-closed on `q > 7` (3-bit), `q > 31` (5-bit), `q > 63` (6-bit); all 12 `linear/mlx-affine-w{2,3,4,5,6,8}a16{,-bf16}/v1` contracts + aliases |
 | **M1 C++ Parity** | `cpp/tests/` | Bit-exact `DequantizeInputToFloat32` vs Python `dequantize_mlx_affine` across all 6 bit-widths (`uint2`, `uint4`, `uint8`), plus C++ rejection of out-of-range codes for `3/5/6-bit` |
-| **M2 Importer** | `tests/test_importer_mlx.py` | Vectorized chunked LSB-first unpacking for `2/3/5/6-bit` (including non-chunk-multiple shapes), ambiguous `(bits, group_size)` fail-closed test (e.g. `3-bit g32` vs `6-bit g64`), `v0.4 TestCase` export preserving `fp16`/`bf16` scales & biases |
+| **M2 Importer** | `tests/test_importer_mlx.py` | Vectorized chunked LSB-first unpacking for `2/3/5/6-bit` (including non-chunk-multiple shapes), ambiguous `(bits, group_size)` fail-closed test (e.g. `3-bit g64` vs `6-bit g32`), `v0.4 TestCase` export preserving `fp16`/`bf16` scales & biases |
 | **M3 Frontend (Mock + Real MLX)** | `tests/test_frontend_mlx_unit.py`, `tests/test_frontend_mlx_integration.py` | Fake-MLX tracing of `2/3/5/6-bit` `QuantizedLinear`; **`@pytest.mark.mlx` real-MLX parity test** on Windows `mlx-cpu` verifying `mx.quantize(..., bits=b, group_size=g, mode="affine")` → `import_mlx_affine_weight` → `dequantize_mlx_affine` matches `mx.dequantize` **bit-for-bit** for every `(b, g) ∈ {2, 3, 5, 6} × {32, 64, 128}` |
 
 ---

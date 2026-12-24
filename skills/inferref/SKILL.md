@@ -1,6 +1,6 @@
 ---
 name: inferref
-description: "Validate and debug inference engines with InferRef 0.14.2: alignment orchestrator sessions (including 2D Step x Layer narrowing), trace inspection, testcase extraction, Engine Adapter v0.3, numerical comparison, diagnostic fingerprints, verify-patch loops, stateful scenarios, quantization contracts (including MLX affine), optional MLX frontend tracing, and suite validation. Use when a coding agent must validate an engine or kernel against InferRef artifacts, align an engine through an alignment session, isolate a failing region from a trace, write or run an engine adapter, interpret an InferRef agent response envelope, or run a prefill/decode scenario."
+description: "Validate and debug inference engines with InferRef 0.14.3: alignment orchestrator sessions (including 2D Step x Layer narrowing), trace inspection, testcase extraction, Engine Adapter v0.3, numerical comparison, diagnostic fingerprints, verify-patch loops, stateful scenarios, quantization contracts (including MLX affine), optional MLX frontend tracing, and suite validation. Use when a coding agent must validate an engine or kernel against InferRef artifacts, align an engine through an alignment session, isolate a failing region from a trace, write or run an engine adapter, interpret an InferRef agent response envelope, or run a prefill/decode scenario."
 ---
 
 # InferRef Engine Validation
@@ -124,21 +124,30 @@ For standalone workflows or multi-step chains:
 - Import MLX affine weights offline with
   `inferref.quantization.importers.mlx.import_mlx_affine_linear_testcase`,
   `import_mlx_affine_weight`, or `unpack_mlx_uint32_weight` (also lazily
-  exported from `inferref.quantization`). Pass explicit `bits`/`group_size` from
-  `config.json` when packed/scales shapes are ambiguous; ambiguity fails closed.
-  Imported results and v0.4 testcases preserve native `float32`/`float16`/
-  `bfloat16` scale/bias wire dtypes; `unpack_mlx_uint32_weight` unpacks large
-  weights in bounded chunks. The module includes a minimal numpy/stdlib
-  `read_safetensors` reader that validates offsets for all standard safetensors
-  dtypes while only requiring supported dtypes on selected tensors.
+  exported from `inferref.quantization`). Supported bit widths are
+  `{2, 3, 4, 5, 6, 8}` (storage `uint2` packed for 2-bit, `uint4` packed for
+  4-bit, `uint8` for 3/5/6/8-bit); non-power-of-two widths unpack a contiguous
+  little-endian LSB-first bit stream in bounded chunks. Layout inference spans
+  `{2,3,4,5,6,8} × {32,64,128}`; because 0.14.3 adds 2/3/5/6-bit candidates,
+  callers omitting both `bits` and `group_size` may now be ambiguous when two
+  candidate pairs share the same `bits * group_size` product (for example
+  4-bit/32 vs 2-bit/64, 4-bit/64 vs 8-bit/32, or 3-bit/64 vs 6-bit/32). Pass
+  explicit `bits`/`group_size` from `config.json`; ambiguity fails closed with
+  `QuantizationError`. Imported results and v0.4 testcases preserve native
+  `float32`/`float16`/`bfloat16` scale/bias wire dtypes. The module includes a
+  minimal numpy/stdlib `read_safetensors` reader that validates offsets for all
+  standard safetensors dtypes while only requiring supported dtypes on selected
+  tensors.
 - Trace an MLX model with `compile_mlx_step_trace` (module/region-level only,
   no op-level `mlx.core` interception; synthetic `mlx.<kind>.module` operators;
   `granularity="region"` keeps nested region hierarchy, `granularity="module"`
   emits `WholeModel` plus flat leaf modules only; `bfloat16` preserved as raw
   uint16; `QuantizedLinear`/`QuantizedEmbedding` auto-attach MLX affine
-  descriptors; quantized trace `format_version` `1.0`, plain `0.1`). Tied
-  embeddings calling `embed_tokens.as_linear(h)` capture the projection as a
-  distinct `LMHead`/`QuantizedLinear` leaf reusing the embedding quantization;
+  descriptors for all six bit widths `{2,3,4,5,6,8}` and fail closed on
+  invalid bit width, group size, mode or missing attributes; quantized trace
+  `format_version` `1.0`, plain `0.1`). Tied embeddings calling
+  `embed_tokens.as_linear(h)` capture the projection as a distinct
+  `LMHead`/`QuantizedLinear` leaf reusing the embedding quantization;
   multi-input or non-2D (MoE expert-stack) quantized leaves fail closed instead
   of dropping inputs.
   `trace_mlx_lm_step` wraps one prefill/decode step for a caller-supplied
@@ -155,31 +164,45 @@ For standalone workflows or multi-step chains:
   FP16/BF16 dequant + FP32 DPAS kernels instead of requiring bit-exact equality
   against the wrong mode (see the MLX affine contract §12).
 
-## 0.14.2 contract quick reference
+## 0.14.3 contract quick reference
 
 - Quantized KV: `kv-cache/quantized-append/v1`, `attention/sdpa-gqa-quant-kv/v1`.
 - Quantization/linear: `linear/affine-int8/v1`, `linear/affine-int8-bias/v1`, `linear/affine-w4a16/v1`, `linear/affine-w4a16-bf16/v1`, `linear/nf4-w4a16/v1`, `linear/nf4-w4a16-bf16/v1`, `linear/lut-q2-w2a16/v1`, `linear/lut-q2-w2a16-bf16/v1`, `linear/mlx-affine-w2a16/v1`, `linear/mlx-affine-w2a16-bf16/v1`, `linear/mlx-affine-w3a16/v1`, `linear/mlx-affine-w3a16-bf16/v1`, `linear/mlx-affine-w4a16/v1`, `linear/mlx-affine-w4a16-bf16/v1`, `linear/mlx-affine-w5a16/v1`, `linear/mlx-affine-w5a16-bf16/v1`, `linear/mlx-affine-w6a16/v1`, `linear/mlx-affine-w6a16-bf16/v1`, `linear/mlx-affine-w8a16/v1`, `linear/mlx-affine-w8a16-bf16/v1`, `linear/w8a8-int32-accum/v1`, `linear/scaled-fp8/v1`, `linear/w8a8-int32-accum-bias/v1`.
 - MLX affine schemes and tokens: `mlx-affine-uint2/v1`, `mlx-affine-uint3/v1`, `mlx-affine-uint4/v1`, `mlx-affine-uint5/v1`, `mlx-affine-uint6/v1`, `mlx-affine-uint8/v1`
-  (`w = q * scale + bias`, `uint4`/`uint8` storage, `per_group` only,
-  `group_size` 32/64/128, exact divisibility, float `bias_value_id`,
-  `scale`/`bias` dtypes float32/float16/bfloat16, zero_point/codebook/
-  block_shape absent); capability tokens `quantization/mlx-affine/v1`,
+  (`w = q * scale + bias`, storage `uint2` packed for 2-bit, `uint4` packed
+  for 4-bit, `uint8` for 3/5/6/8-bit, `per_group` only, `group_size`
+  32/64/128, exact divisibility, float `bias_value_id`, `scale`/`bias` dtypes
+  float32/float16/bfloat16, zero_point/codebook/block_shape absent,
+  scheme-aware code ranges fail closed for 3/5/6-bit: reject `q > 7/31/63`);
+  capability tokens `quantization/mlx-affine/v1`,
   `quantization/mlx-affine-uint2/v1/per_group`,
   `quantization/mlx-affine-uint3/v1/per_group`,
   `quantization/mlx-affine-uint4/v1/per_group`,
   `quantization/mlx-affine-uint5/v1/per_group`,
   `quantization/mlx-affine-uint6/v1/per_group`,
   `quantization/mlx-affine-uint8/v1/per_group`. Reference helpers:
-  `dequantize_mlx_affine`, `mlx_affine_linear_w4a16`,
-  `mlx_affine_linear_w4a16_bf16`, `mlx_affine_linear_w8a16`,
-  `mlx_affine_linear_w8a16_bf16`, plus 0.14.2 aliases
+  `dequantize_mlx_affine`, `mlx_affine_linear_w2a16`,
+  `mlx_affine_linear_w2a16_bf16`, `mlx_affine_linear_w3a16`,
+  `mlx_affine_linear_w3a16_bf16`, `mlx_affine_linear_w4a16`,
+  `mlx_affine_linear_w4a16_bf16`, `mlx_affine_linear_w5a16`,
+  `mlx_affine_linear_w5a16_bf16`, `mlx_affine_linear_w6a16`,
+  `mlx_affine_linear_w6a16_bf16`, `mlx_affine_linear_w8a16`,
+  `mlx_affine_linear_w8a16_bf16`, plus matching aliases
+  `linear_mlx_affine_w2a16_reference`,
+  `linear_mlx_affine_w2a16_bf16_reference`,
+  `linear_mlx_affine_w3a16_reference`,
+  `linear_mlx_affine_w3a16_bf16_reference`,
   `linear_mlx_affine_w4a16_reference`,
   `linear_mlx_affine_w4a16_bf16_reference`,
+  `linear_mlx_affine_w5a16_reference`,
+  `linear_mlx_affine_w5a16_bf16_reference`,
+  `linear_mlx_affine_w6a16_reference`,
+  `linear_mlx_affine_w6a16_bf16_reference`,
   `linear_mlx_affine_w8a16_reference`,
-  `linear_mlx_affine_w8a16_bf16_reference`. Use the FP32 Mathematical Reference
-  for offline importer/kernel math and bit-exact parity, and a live MLX trace
-  for framework behavior; see the MLX affine contract §12 for tolerance
-  calibration on fused kernels.
+  `linear_mlx_affine_w8a16_bf16_reference`. Use the FP32
+  Mathematical Reference for offline importer/kernel math and bit-exact parity,
+  and a live MLX trace for framework behavior; see the MLX affine contract §12
+  for tolerance calibration on fused kernels.
 - Core ops: `rmsnorm/last-dim/v1`, `swiglu/mlp/v1`, `attention/sdpa-gqa/v1`, `rope/rotate-half/v1`, `kv-cache/append/v1`, `kv-cache/indexed-update/v1`.
 - MoE / Gated DeltaNet: `moe/topk-route-combine/v1`, `recurrence/gated-deltanet/v1`; routing uses `topk/index-set/v1` comparator.
-- Offline importers: GGUF (`Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q2_K`), AWQ (explicit `pack_order`), GPTQ (explicit `gptq_version`), TorchAO, and MLX affine (`mlx-affine-uint4/v1`, `mlx-affine-uint8/v1`); read-only and numpy-only.
+- Offline importers: GGUF (`Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q2_K`), AWQ (explicit `pack_order`), GPTQ (explicit `gptq_version`), TorchAO, and MLX affine (`mlx-affine-uint2/v1`, `mlx-affine-uint3/v1`, `mlx-affine-uint4/v1`, `mlx-affine-uint5/v1`, `mlx-affine-uint6/v1`, `mlx-affine-uint8/v1`); read-only and numpy-only. Pass explicit `bits`/`group_size` when MLX affine layout inference is ambiguous.

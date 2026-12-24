@@ -3,6 +3,67 @@
 User-facing changes belong here. Historical implementation evidence remains in
 [development status](docs/dev/status/README.md).
 
+## 0.14.3 — 2026-12-19
+
+Release completing the MLX affine family across the Python core, C++ header,
+offline importer and optional MLX frontend. Wire formats and schema/contract
+versions are unchanged from 0.14.2.
+
+### Added
+
+- **Full MLX affine bit-widths**: schemes `mlx-affine-uint2/v1`,
+  `mlx-affine-uint3/v1`, `mlx-affine-uint4/v1`, `mlx-affine-uint5/v1`,
+  `mlx-affine-uint6/v1` and `mlx-affine-uint8/v1` with storage mapping
+  `uint2` packed for 2-bit, `uint4` packed for 4-bit, and `uint8` for
+  3/5/6/8-bit. All schemes keep `per_group` only, `group_size` in
+  `{32, 64, 128}` with exact divisibility, float `bias_value_id`, and
+  `scale`/`bias` dtypes `float32`/`float16`/`bfloat16`. Code ranges are
+  scheme-aware and fail closed for 3/5/6-bit (`q > 7`, `q > 31`, `q > 63`
+  rejected in both Python and C++).
+- **12 built-in contracts**: `linear/mlx-affine-w{2,3,4,5,6,8}a16/v1` and
+  `linear/mlx-affine-w{2,3,4,5,6,8}a16-bf16/v1`, plus capability tokens
+  `quantization/mlx-affine/v1` and
+  `quantization/mlx-affine-uint{2,3,4,5,6,8}/v1/per_group`.
+- **Reference helpers and aliases**: `mlx_affine_linear_w2a16`,
+  `mlx_affine_linear_w3a16`, `mlx_affine_linear_w5a16`,
+  `mlx_affine_linear_w6a16` and their `_bf16` variants, with matching
+  `linear_mlx_affine_w{2,3,4,5,6,8}a16{,_bf16}_reference` aliases, all lazily
+  exported from `inferref.quantization`.
+- **C++ header parity**: `IsMlxAffine`, `MlxAffineMaxCode` (3/7/15/31/63/255),
+  `ParseQuantizationSpec` storage table for all six schemes, `uint2` decoding
+  and scheme-aware `uint8` code-range rejection in `DequantizeInputToFloat32`,
+  plus extended quantization goldens and selftest negative cases.
+- **Importer full bit-widths**: `unpack_mlx_uint32_weight` accepts
+  `bits in {2, 3, 4, 5, 6, 8}` with LSB-first non-power-of-two bitstream
+  decoding (3 bytes to eight 3-bit codes, 5 bytes to eight 5-bit codes, 3 bytes
+  to four 6-bit codes) while keeping bounded chunked low-peak unpacking;
+  `import_mlx_affine_weight` and `import_mlx_affine_linear_testcase` infer and
+  validate `{2,3,4,5,6,8} × {32,64,128}` layouts and map exports to all 12
+  contracts/helpers.
+- **MLX frontend full bit-widths**: `QuantizedLinear`/`QuantizedEmbedding`
+  leaves accept `bits in {2, 3, 4, 5, 6, 8}` and attach the matching scheme and
+  storage dtype, with real-MLX parity across all widths.
+
+### Changed
+
+- **Importer inference ambiguity**: because layout inference now spans six bit
+  widths, callers omitting both `bits` and `group_size` may now be ambiguous
+  where two candidate pairs share the same `bits * group_size` product (for
+  example 4-bit/g32 vs 2-bit/g64, 4-bit/g64 vs 8-bit/g32, or 3-bit/g64 vs
+  6-bit/g32). Ambiguous shapes fail closed with `QuantizationError`; pass
+  explicit `bits`/`group_size` from `config.json`. In-repo callers pass
+  explicit `bits`/`group_size`.
+- **Single code-range source of truth**: `dequantize_mlx_affine` relies on the
+  scheme-aware `QuantizationSpec.code_range` and no longer re-clamps the upper
+  bound separately.
+
+### Tests
+
+- Added coverage for all six schemes/storage mappings, scheme-aware code-range
+  rejection, 12 contracts and aliases, C++ goldens/selftest, non-power-of-two
+  importer unpacking with partial chunk coverage, ambiguous `(bits, group_size)`
+  inference, and fake/real-MLX frontend parity.
+
 ## 0.14.2 — 2026-12-19
 
 Patch release hardening real-checkpoint integration and engine parity for the

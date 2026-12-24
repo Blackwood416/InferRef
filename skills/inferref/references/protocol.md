@@ -96,6 +96,15 @@ step embeds the complete adapter run record, `state_status` (`ok`,
 `TracePackage` artifacts that feed `inferref align init` and
 `inferref agent context` like any other trace; they are not separate protocol
 operations.
+Quantized leaves attach MLX affine descriptors for all six bit widths
+`{2,3,4,5,6,8}` (storage `uint2` packed for 2-bit, `uint4` packed for 4-bit,
+`uint8` for 3/5/6/8-bit) and fail closed on invalid bit width, group size,
+mode or missing attributes; scheme-aware code ranges reject 3/5/6-bit codes
+above `2**bits - 1`. The offline importer (`import_mlx_affine_weight`/
+`import_mlx_affine_linear_testcase`) raises `QuantizationError` for ambiguous
+omitted `bits`/`group_size` when candidate pairs share the same
+`bits * group_size` product (for example 4-bit/32 vs 2-bit/64 or 3-bit/64 vs
+6-bit/32); pass explicit `bits`/`group_size`.
 Configuration errors (non-2D prompt tokens, multi-input or non-2D MoE
 quantized leaves) raise `HierarchicalTraceError` before an envelope is
 produced. Since 0.14.2 `trace_mlx_lm_step` does not import `mlx_lm` (it works

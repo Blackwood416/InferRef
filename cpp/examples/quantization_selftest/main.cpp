@@ -1998,6 +1998,20 @@ void TestMlxAffineFailClosed(const std::string &base)
     }
     {
         DescriptorFields fields = mlx;
+        fields.scheme = "mlx-affine-uint5/v1";
+        fields.storage_dtype = "uint4";
+        reject_descriptor("mlx-uint5-wrong-storage", fields,
+                          "unsupported storage_dtype");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.scheme = "mlx-affine-uint6/v1";
+        fields.storage_dtype = "uint2";
+        reject_descriptor("mlx-uint6-wrong-storage", fields,
+                          "unsupported storage_dtype");
+    }
+    {
+        DescriptorFields fields = mlx;
         fields.scheme = "mlx-affine-uint4/v2";
         fields.bias_value_id.clear();
         reject_descriptor("mlx-unknown-version", fields,
