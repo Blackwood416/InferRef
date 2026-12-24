@@ -36,6 +36,9 @@
   (see §12 for FP32 Mathematical Reference vs MLX Native Execution Reference
   guidance and tolerance calibration for fused kernels)
 - [0.14.3 full-bitwidth MLX affine spec](spec/InferRef_0.14.3_MLX_Affine_Full_Bitwidths.md)
+- [0.15 MLX microscaling and MoE spec](spec/InferRef_0.15_MLX_Microscaling_and_MoE.md),
+  [execution plan](spec/InferRef_0.15_Execution_Plan.md), and
+  [microscaling/MoE freeze](spec/InferRef_0.15_MLX_Microscaling_and_MoE_Contract.md)
 - [0.13 quantization and Agent loop spec](spec/InferRef_0.13_Quantization_and_Agent_Loop.md),
   [execution plan](spec/InferRef_0.13_Execution_Plan.md),
   [KV cache freeze](spec/InferRef_0.13_KV_Cache_Contract.md),
