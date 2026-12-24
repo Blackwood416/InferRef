@@ -126,8 +126,9 @@ is produced. Since 0.14.2 `trace_mlx_lm_step` does not import `mlx_lm` (it
 works on Windows `mlx-cpu` with a compatible model), and tied
 `embed_tokens.as_linear` calls are captured as a distinct `LMHead`/
 `QuantizedLinear` leaf. Known MLX 0.33.0 limits: no upstream
-`nn.QuantizedSwitchLinear` (the explicit class name is recognized via duck
-typing); `mlx-lm` `QuantizedSwitchLinear(global_scale=True)` uses per-expert
+`nn.QuantizedSwitchLinear` (only the explicit `QuantizedSwitchLinear` class
+name is recognized via duck typing; duck-typed modules without that class name
+remain `QuantizedLinear` and 3D weights fail closed); `mlx-lm` `QuantizedSwitchLinear(global_scale=True)` uses per-expert
 `global_scale` shape `(E,)` and fails closed because `mlx-nvfp4/v1` requires
 scalar `()` (while `nn.quantize(..., mode="nvfp4")` on `mlx-lm` MoE sets
 `global_scale=None` and is captured); unquantized `mlx_lm` `SwitchLinear` has

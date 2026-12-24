@@ -43,7 +43,7 @@ microscaling `moe/mlx-switch-linear-{mxfp4-w4a16,mxfp8-w8a16,nvfp4-w4a16}{,-bf16
 contracts with feature `moe/mlx-switch-linear/v1`, plus
 `switch_linear_mlx_reference` (sparse active-expert dequantization, broadcast
 integer indices, optional per-expert float32 bias, single float16/bfloat16
-output rounding). Built-in contracts increase from 39 to 57.
+output rounding). Built-in contracts increase from 33 to 57.
 - **Offline microscaling importer**: `import_mlx_microscaling_weight` and
 `import_mlx_microscaling_linear_testcase` accept raw NumPy arrays or
 safetensors `<prefix>.weight` + `<prefix>.scales` (no `biases` required), write
@@ -53,8 +53,9 @@ allocate distinct value IDs; lazy exports from `inferref.quantization` and
 `inferref.quantization.importers`.
 - **MLX frontend**: `compile_mlx_step_trace` captures `mxfp4`/`mxfp8`/`nvfp4`
 `QuantizedLinear` and affine+microscaling `QuantizedSwitchLinear` leaves
-(explicit class name or duck-typed module; 3D `[experts, out_features,
-in_features]` weights with `axis=2`; every dynamic input preserved with weight
+(explicit `QuantizedSwitchLinear` class name; other duck-typed quantized
+leaves must be rank-2 `QuantizedLinear`, so 3D duck-typed leaves fail closed;
+3D `[experts, out_features, in_features]` weights with `axis=2`; every dynamic input preserved with weight
 last; optional nvfp4 `global_scale`; no biases for microscaling; fail-closed
 guards). `QuantizedEmbedding` remains affine-only.
 - **C++ parity**: `quantization.hpp` adds `IsMlxMicroscalingScheme`/
@@ -91,8 +92,10 @@ positive/negative cases and 6 new deterministic golden cases (110 total).
   `mx.quantized_matmul(..., global_scale=...)` / `mx.dequantize`.
 - MLX 0.33.0 CPU `mx.gather_qmm` rejects `global_scale` (GPU-only), so nvfp4
   global_scale MoE parity uses a dequantize + gather/matmul forward path.
-- MLX 0.33.0 has no `nn.QuantizedSwitchLinear`; the frontend recognizes the
-  explicit class name via duck typing.
+- MLX 0.33.0 has no `nn.QuantizedSwitchLinear`; the frontend recognizes only
+  the explicit `QuantizedSwitchLinear` class name (checked by name via duck
+  typing; duck-typed modules without that class name remain `QuantizedLinear`
+  and 3D weights fail closed).
 - E8M0 byte 254 (`2**127`) can overflow float32 for nonzero codes; the
   reference/C++ runtime fail closed while MLX yields `inf` (E8M0 `0xFF` is
   rejected as NaN everywhere).

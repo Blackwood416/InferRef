@@ -81,8 +81,9 @@ resulting trace or testcase into the normal CLI/alignment flow.
   `{2,3,4,5,6,8}` with `uint2`/`uint4` packed or `uint8` storage, plus
   `QuantizedLinear` microscaling modes `mxfp4`/`mxfp8`/`nvfp4` mapping to
   `mlx-mxfp4/v1`, `mlx-mxfp8/v1` and `mlx-nvfp4/v1`; `QuantizedEmbedding`
-  remains affine-only). `QuantizedSwitchLinear` leaves (explicit class name or
-  duck-typed module) capture 3D `[experts, out_features, in_features]` affine
+  remains affine-only). `QuantizedSwitchLinear` leaves (explicit
+  `QuantizedSwitchLinear` class name; other duck-typed quantized leaves must
+  be rank-2 `QuantizedLinear`, so 3D duck-typed leaves fail closed) capture 3D `[experts, out_features, in_features]` affine
   and microscaling weights with `axis=2`, preserve every dynamic input (`x`,
   expert `indices`, ...) with the weight last, and capture an optional nvfp4
   `global_scale` attribute as a scalar `float32` parameter. Microscaling

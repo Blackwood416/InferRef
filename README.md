@@ -203,7 +203,7 @@ with capability `quantization/mlx-microscaling/v1` and per-scheme tokens
 `linear_mlx_*_reference` aliases (lazy exports from `inferref.quantization`);
 - **18 MoE contracts** `moe/mlx-switch-linear-affine-w{2,3,4,5,6,8}a16{,-bf16}/v1`
 and `moe/mlx-switch-linear-{mxfp4-w4a16,mxfp8-w8a16,nvfp4-w4a16}{,-bf16}/v1`
-with feature `moe/mlx-switch-linear/v1` (built-in contracts 39 -> 57).
+with feature `moe/mlx-switch-linear/v1` (built-in contracts 33 -> 57).
 `switch_linear_mlx_reference` dequantizes only active experts in float32,
 supports broadcast integer indices, an optional per-expert float32 bias and a
 single final `float16`/`bfloat16` rounding;
@@ -230,8 +230,9 @@ and emits the descriptor/parameter; forward parity is verified against direct
 `mx.quantized_matmul(..., global_scale=...)`/`mx.dequantize`); CPU
 `mx.gather_qmm` rejects `global_scale`, so real-MLX nvfp4 global-scale MoE
 parity uses a dequantize + gather/matmul path; there is no upstream
-`nn.QuantizedSwitchLinear`, so the frontend recognizes the explicit class name
-via duck typing; E8M0 byte 254 (`2**127`) can overflow float32 for nonzero
+`nn.QuantizedSwitchLinear`, so the frontend recognizes only the explicit
+`QuantizedSwitchLinear` class name (checked via duck typing; duck-typed modules
+without that class name remain `QuantizedLinear` and 3D weights fail closed); E8M0 byte 254 (`2**127`) can overflow float32 for nonzero
 codes and fails closed in InferRef while MLX yields `inf` (E8M0 `0xFF` is
 rejected as NaN); built-in MoE contracts take `("x", "indices", "weight")`
 with no bias input, while `switch_linear_mlx_reference` accepts an optional
@@ -362,8 +363,9 @@ trace and how to calibrate tolerances for fused kernels. Known limitations: the 
 `mlx.core` tracing); plain non-quantized leaf weights are not interned as
 parameter values (only `QuantizedLinear`/`QuantizedEmbedding`/
 `QuantizedSwitchLinear` weights/scales/biases and quantized leaf parameters);
-MLX 0.33.0 has no upstream `nn.QuantizedSwitchLinear`, so the explicit class
-name is recognized via duck typing; `mlx-lm` `QuantizedSwitchLinear` with
+MLX 0.33.0 has no upstream `nn.QuantizedSwitchLinear`, so only the explicit
+`QuantizedSwitchLinear` class name is recognized (via duck typing; other
+duck-typed quantized leaves remain `QuantizedLinear` and 3D weights fail closed); `mlx-lm` `QuantizedSwitchLinear` with
 `global_scale=True` exposes per-expert shape `(E,)` and fails closed because
 `mlx-nvfp4/v1` requires scalar `()`; unquantized `mlx_lm` `SwitchLinear` is not
 recognized as a switch-linear leaf; and MLX 0.33.0 `nn.QuantizedLinear.__call__`

@@ -165,8 +165,9 @@ For standalone workflows or multi-step chains:
   descriptors for all six bit widths `{2,3,4,5,6,8}`, and `QuantizedLinear`
   also accepts `mxfp4`/`mxfp8`/`nvfp4` microscaling modes; `QuantizedEmbedding`
   remains affine-only; quantized trace `format_version` `1.0`, plain `0.1`).
-  `QuantizedSwitchLinear` leaves (explicit class name or duck-typed module)
-  capture 3D `[experts, out_features, in_features]` affine and microscaling
+  `QuantizedSwitchLinear` leaves (explicit `QuantizedSwitchLinear` class name;
+  other duck-typed quantized leaves must be rank-2 `QuantizedLinear`, so 3D
+  duck-typed leaves fail closed) capture 3D `[experts, out_features, in_features]` affine and microscaling
   weights with `axis=2`, preserve every dynamic input (`x`, expert `indices`,
   ...) with the weight last, and capture an optional nvfp4 `global_scale`
   attribute as a scalar `float32` parameter. Microscaling leaves reject
@@ -194,8 +195,10 @@ For standalone workflows or multi-step chains:
   against direct `mx.quantized_matmul(..., global_scale=...)`/
   `mx.dequantize`); CPU `mx.gather_qmm` rejects `global_scale`, so nvfp4
   global-scale MoE parity uses a dequantize + gather/matmul forward path; MLX
-  0.33.0 has no `nn.QuantizedSwitchLinear`, so the explicit class name is
-  recognized via duck typing; `mlx-lm` `QuantizedSwitchLinear(global_scale=True)`
+  0.33.0 has no `nn.QuantizedSwitchLinear`, so only the explicit
+  `QuantizedSwitchLinear` class name is recognized (via duck typing; duck-typed
+  modules without that class name remain `QuantizedLinear` and 3D weights fail
+  closed); `mlx-lm` `QuantizedSwitchLinear(global_scale=True)`
   uses per-expert `global_scale` shape `(E,)` and fails closed because
   `mlx-nvfp4/v1` requires scalar `()` (while `nn.quantize(..., mode="nvfp4")`
   on `mlx-lm` MoE sets `global_scale=None` and is captured); unquantized
