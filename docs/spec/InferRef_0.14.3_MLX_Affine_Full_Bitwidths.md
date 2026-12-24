@@ -16,11 +16,11 @@
    | Scheme | Bits | `storage_dtype` | Wire Code | Code Range Check (Fail-Closed) |
    |---|---|---|---|---|
    | `mlx-affine-uint2/v1` | `2` | `uint2` | `21` (packed, already frozen) | `0 <= q <= 3` (enforced by `uint2` codec) |
-   | `mlx-affine-uint3/v1` | `3` | `uint8` | `10` | `0 <= q <= 7` (reject any `q > 7`) |
+   | `mlx-affine-uint3/v1` | `3` | `uint8` | `6` | `0 <= q <= 7` (reject any `q > 7`) |
    | `mlx-affine-uint4/v1` | `4` | `uint4` | `19` (existing) | `0 <= q <= 15` |
-   | `mlx-affine-uint5/v1` | `5` | `uint8` | `10` | `0 <= q <= 31` (reject any `q > 31`) |
-   | `mlx-affine-uint6/v1` | `6` | `uint8` | `10` | `0 <= q <= 63` (reject any `q > 63`) |
-   | `mlx-affine-uint8/v1` | `8` | `uint8` | `10` (existing) | `0 <= q <= 255` |
+   | `mlx-affine-uint5/v1` | `5` | `uint8` | `6` | `0 <= q <= 31` (reject any `q > 31`) |
+   | `mlx-affine-uint6/v1` | `6` | `uint8` | `6` | `0 <= q <= 63` (reject any `q > 63`) |
+   | `mlx-affine-uint8/v1` | `8` | `uint8` | `6` (existing) | `0 <= q <= 255` |
 3. **Fail-Closed Validation**:
    - Both Python (`reference.py`, `spec.py`) and C++ (`quantization.hpp`) MUST reject any `uint8` code exceeding `2^bits - 1` for `mlx-affine-uint{3,5,6}/v1` (e.g., value `8` in `mlx-affine-uint3/v1` raises `QuantizationError` / throws in C++).
    - Continue enforcing `group_size in {32, 64, 128}`, `logical_shape[axis] % group_size == 0`, `bias_value_id` present and distinct from `scale_value_id`, and `zero_point_value_id is None`.
@@ -69,7 +69,10 @@
   - `linear/mlx-affine-w3a16/v1`, `linear/mlx-affine-w3a16-bf16/v1`
   - `linear/mlx-affine-w5a16/v1`, `linear/mlx-affine-w5a16-bf16/v1`
   - `linear/mlx-affine-w6a16/v1`, `linear/mlx-affine-w6a16-bf16/v1`
-- Ensure `capabilities_for_spec(spec)` in `inferref/quantization/artifacts.py` emits both `"quantization/mlx-affine/v1"` and the granular scheme token `"quantization/mlx-affine-uint{2,3,4,5,6,8}/v1/per_group"`.
+- Ensure `feature(spec)` in `inferref/quantization/artifacts.py` plus
+  `QUANTIZATION_FEATURES` and contract `features` expose both
+  `"quantization/mlx-affine/v1"` and the granular scheme token
+  `"quantization/mlx-affine-uint{2,3,4,5,6,8}/v1/per_group"`.
 
 ### 2.4 C++ Header-Only Parity (`cpp/include/inferref/quantization.hpp`)
 - Extend `QuantizationSpec::IsMlxAffine()` and `ParseQuantizationSpec()` to accept `mlx-affine-uint{2,3,4,5,6,8}/v1` with the storage dtype table from Section 1.
@@ -92,7 +95,7 @@
 - **Bit/Group Inference & Fail-Closed Rules**:
   - Update `unpack_mlx_uint32_weight(..., bits=...)` to accept `bits in {2, 3, 4, 5, 6, 8}` and reject `1`, `7`, or any other value with `QuantizationError`.
   - Validate `(packed_u32.shape[-1] * 32) % bits == 0` (fail-closed if misaligned).
-  - Update `import_mlx_affine_weight` and `import_mlx_affine_linear_testcase` to infer/validate `(bits, group_size)` across `{2, 3, 4, 5, 6, 8} × {32, 64, 128}` (still failing closed when omitted `bits`/`group_size` is ambiguous, e.g., `bits=3, group_size=32` vs `bits=6, group_size=64` have the same `packed_last / num_groups` ratio—explicit `bits` or `group_size` resolves it!).
+  - Update `import_mlx_affine_weight` and `import_mlx_affine_linear_testcase` to infer/validate `(bits, group_size)` across `{2, 3, 4, 5, 6, 8} × {32, 64, 128}` (still failing closed when omitted `bits`/`group_size` is ambiguous: ambiguity occurs when two candidate pairs have the same `bits * group_size` product, so the same packed word count and scale column count match both, e.g., `(bits=3, group_size=64)` vs `(bits=6, group_size=32)`, or `(bits=2, group_size=64)` vs `(bits=4, group_size=32)`—explicit `bits` or `group_size` resolves it!).
   - Preserve native `float16` / `bfloat16` / `float32` `scales` & `biases` wire dtypes as established in `0.14.2`.
 
 ### 2.6 MLX Frontend (`inferref/frontend/mlx/hierarchical.py`)
@@ -107,7 +110,7 @@
 |---|---|---|
 | **M1 Python ABI & Contracts** | `tests/test_quantization_mlx_affine.py` | All 6 schemes (`2/3/4/5/6/8-bit`) round-trip JSON & `v0.4 TestCase`; fail-closed on `q > 7` (3-bit), `q > 31` (5-bit), `q > 63` (6-bit); all 12 `linear/mlx-affine-w{2,3,4,5,6,8}a16{,-bf16}/v1` contracts + aliases |
 | **M1 C++ Parity** | `cpp/tests/` | Bit-exact `DequantizeInputToFloat32` vs Python `dequantize_mlx_affine` across all 6 bit-widths (`uint2`, `uint4`, `uint8`), plus C++ rejection of out-of-range codes for `3/5/6-bit` |
-| **M2 Importer** | `tests/test_importer_mlx.py` | Vectorized chunked LSB-first unpacking for `2/3/5/6-bit` (including non-chunk-multiple shapes), ambiguous `(bits, group_size)` fail-closed test (e.g. `3-bit g32` vs `6-bit g64`), `v0.4 TestCase` export preserving `fp16`/`bf16` scales & biases |
+| **M2 Importer** | `tests/test_importer_mlx.py` | Vectorized chunked LSB-first unpacking for `2/3/5/6-bit` (including non-chunk-multiple shapes), ambiguous `(bits, group_size)` fail-closed test (e.g. `3-bit g64` vs `6-bit g32`), `v0.4 TestCase` export preserving `fp16`/`bf16` scales & biases |
 | **M3 Frontend (Mock + Real MLX)** | `tests/test_frontend_mlx_unit.py`, `tests/test_frontend_mlx_integration.py` | Fake-MLX tracing of `2/3/5/6-bit` `QuantizedLinear`; **`@pytest.mark.mlx` real-MLX parity test** on Windows `mlx-cpu` verifying `mx.quantize(..., bits=b, group_size=g, mode="affine")` → `import_mlx_affine_weight` → `dequantize_mlx_affine` matches `mx.dequantize` **bit-for-bit** for every `(b, g) ∈ {2, 3, 5, 6} × {32, 64, 128}` |
 
 ---

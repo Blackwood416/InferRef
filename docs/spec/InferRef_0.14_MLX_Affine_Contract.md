@@ -1,7 +1,8 @@
 # InferRef 0.14 MLX Affine & Evaluation MCP Contract Freeze
 
 - Status: frozen 2026-12-19 for the `0.14.0` implementation wave;
-  0.14.2 patch amendments are marked inline and in §12
+  0.14.2 patch amendments and 0.14.3 full-bit-width amendments are marked
+  inline (with 0.14.3 additions called out explicitly) and in §12
 - Parent scope: [InferRef_0.14_MLX_Quantization_and_Frontend.md](InferRef_0.14_MLX_Quantization_and_Frontend.md)
 - Baseline: `0.13.2` (`3309b11` / release commit `3172d16`)
 - Rule: any change to a wire field, validation rule, helper name or audit
@@ -15,8 +16,9 @@
 2. Do not bump `FORMAT_VERSION`, `QUANTIZED_FORMAT_VERSION`,
    `QUANTIZED_TESTCASE_VERSION`, `PACKED_TENSOR_FORMAT_VERSION`,
    `ENGINE_ADAPTER_VERSION`, `EVALUATION_VERSION` or `ATTESTATION_VERSION`.
-3. Reuse wire dtypes `uint4` (19, packed 2/byte) and `uint8` (10); no new
-   `.irtensor` codes.
+3. Reuse existing wire dtypes: `uint2` (21, packed, already frozen), `uint4`
+   (19, packed 2/byte) and `uint8` (6); no new `.irtensor` codes (0.14.3 adds
+   no `uint3`/`uint5`/`uint6` wire dtypes).
 4. Existing `0.13.x` traces, testcases, adapters, alignment sessions,
    evaluation reports and C++ consumers stay readable and byte-compatible
    (non-MLX `QuantizationSpec.to_dict()` output must not change).
@@ -28,7 +30,21 @@
 
 File: `inferref/quantization/spec.py`
 
-- Add `MLX_AFFINE_SCHEMES = {"mlx-affine-uint4/v1": "uint4", "mlx-affine-uint8/v1": "uint8"}`.
+- Add `MLX_AFFINE_SCHEMES` mapping each MLX affine scheme to its storage dtype
+  (0.14.0 added uint4/uint8; 0.14.3 extends to all six MLX affine widths):
+
+  | Scheme | Bits | `storage_dtype` | Wire code |
+  | --- | --- | --- | --- |
+  | `mlx-affine-uint2/v1` | 2 | `uint2` | 21 (packed, frozen) |
+  | `mlx-affine-uint3/v1` | 3 | `uint8` | 6 |
+  | `mlx-affine-uint4/v1` | 4 | `uint4` | 19 (packed) |
+  | `mlx-affine-uint5/v1` | 5 | `uint8` | 6 |
+  | `mlx-affine-uint6/v1` | 6 | `uint8` | 6 |
+  | `mlx-affine-uint8/v1` | 8 | `uint8` | 6 |
+
+  Add `MLX_AFFINE_BITS = {"mlx-affine-uint2/v1": 2, "mlx-affine-uint3/v1": 3,
+  "mlx-affine-uint4/v1": 4, "mlx-affine-uint5/v1": 5,
+  "mlx-affine-uint6/v1": 6, "mlx-affine-uint8/v1": 8}` (0.14.3).
 - Add dataclass field `bias_value_id: int | None = None` (after
   `zero_point_value_id` in field order; keyword-only dataclass already).
 - Validation for `scheme in MLX_AFFINE_SCHEMES`:
@@ -52,6 +68,11 @@ File: `inferref/quantization/spec.py`
   validation).
 - `parameter_shape` for MLX affine: logical shape with `axis` replaced by
   `logical_shape[axis] // group_size` (exact divisibility already enforced).
+- `code_range` (0.14.3): for every MLX affine scheme return
+  `(0, (1 << MLX_AFFINE_BITS[scheme]) - 1)`, so `uint8` storage for
+  `mlx-affine-uint{3,5,6}/v1` fails closed above `7`/`31`/`63`. This is the
+  single source of truth for code-range validation; Python and C++ must agree
+  with it.
 - `dependencies` returns `(scale_value_id, bias_value_id)` for MLX affine;
   unchanged for every other scheme.
 - `zero_point_dtype` / `codebook_length` remain inapplicable (never consulted
@@ -86,9 +107,10 @@ Files: `inferref/quantization/reference.py`, `inferref/quantization/artifacts.py
   MLX scale/bias parameters preserve their native wire dtype (`float32`,
   `float16`, or `bfloat16` via the `uint16` carrier) as owned writable arrays.
   Validation decodes them to `float32` to reject NaN/Inf, and
-  `dequantize_mlx_affine`/`mlx_affine_linear_w{4,8}a16{,_bf16}` accept all
-  three dtypes and produce bit-identical `float32` results. (0.14.0/0.14.1
-  upcast MLX importer parameters to `float32`.)
+  `dequantize_mlx_affine`/`mlx_affine_linear_w{2,3,4,5,6,8}a16{,_bf16}` accept
+  all three dtypes and produce bit-identical `float32` results. (0.14.0/0.14.1
+  upcast MLX importer parameters to `float32`; 0.14.3 extends the helpers to all
+  six bit widths.)
 
 ## 4. D3 — Reference arithmetic and helper names
 
@@ -99,7 +121,10 @@ File: `inferref/quantization/reference.py`
   `spec.scheme in MLX_AFFINE_SCHEMES`.
 - Decode `codes` with the existing `_tensor(codes, spec.storage_dtype,
   spec.logical_shape, "codes")` check (logical uint8 carrier, codes in
-  `spec.code_range`).
+  `spec.code_range`). Since 0.14.3 the scheme-aware `spec.code_range` is the
+  single source of truth: `uint2`/`uint4` storage enforces `0..3`/`0..15` and
+  `uint8` storage for `uint{3,5,6}` enforces `0..7`/`0..31`/`0..63`; there is
+  no separate duplicate clamp in `reference.py`.
 - Decode scale and bias from `values[scale_value_id]` / `values[bias_value_id]`:
   - `float32`: as-is; `float16`: `astype(np.float32)`; `bfloat16`:
     `bfloat16_bytes_to_float32` (data carrier must be `<u2`).
@@ -111,34 +136,47 @@ File: `inferref/quantization/reference.py`
     overflow/non-finite results.
 - `quantize_affine` is not defined for MLX affine and must raise
   `QuantizationError` if called with an MLX scheme.
-- Reference linear helpers (exact names):
-  - `mlx_affine_linear_w4a16(x, weight_q, spec, *, values)` -> float16 output.
-  - `mlx_affine_linear_w4a16_bf16(x, weight_q, spec, *, values)` -> bfloat16
-    uint16 carrier output.
-  - `mlx_affine_linear_w8a16(x, weight_q, spec, *, values)` -> float16 output.
-  - `mlx_affine_linear_w8a16_bf16(x, weight_q, spec, *, values)` -> bfloat16
-    uint16 carrier output.
-  - Each requires the matching MLX scheme (`uint4` vs `uint8`), rank-2 weight,
-    activation dtype float16/bfloat16, float32 dequant/matmul, and exactly one
-    nearest-even round back to the output dtype (reusing the existing
-    `_linear_reduced_precision` semantics; reject bfloat16 overflow to inf).
-- Export the new reference helpers lazily from `inferref.quantization`
+- Reference linear helpers (exact names; 0.14.0 added w4/w8, 0.14.3 adds
+  w2/w3/w5/w6):
+  - `mlx_affine_linear_w2a16`, `mlx_affine_linear_w3a16`,
+    `mlx_affine_linear_w4a16`, `mlx_affine_linear_w5a16`,
+    `mlx_affine_linear_w6a16`, `mlx_affine_linear_w8a16`
+    `(x, weight_q, spec, *, values)` -> float16 output.
+  - `mlx_affine_linear_w2a16_bf16`, `mlx_affine_linear_w3a16_bf16`,
+    `mlx_affine_linear_w4a16_bf16`, `mlx_affine_linear_w5a16_bf16`,
+    `mlx_affine_linear_w6a16_bf16`, `mlx_affine_linear_w8a16_bf16`
+    `(x, weight_q, spec, *, values)` -> bfloat16 uint16 carrier output.
+  - Each requires the matching MLX scheme (`mlx-affine-uint{2,3,4,5,6,8}/v1`),
+    rank-2 weight, activation dtype float16/bfloat16, float32 dequant/matmul,
+    and exactly one nearest-even round back to the output dtype (reusing the
+    existing `_linear_reduced_precision` semantics; reject bfloat16 overflow to
+    inf).
+- Export the reference helpers lazily from `inferref.quantization`
   (`__getattr__` + `__all__`); keep `import inferref.quantization` stdlib-only.
-- Since 0.14.2, also export consistent `linear_<scheme>_reference` aliases
-  (`linear_mlx_affine_w4a16_reference`, `linear_mlx_affine_w4a16_bf16_reference`,
-  `linear_mlx_affine_w8a16_reference`, `linear_mlx_affine_w8a16_bf16_reference`)
-  bound to the exact same callables; the original names stay unchanged.
+- Since 0.14.2, also export consistent `linear_<scheme>_reference` aliases for
+  all twelve helpers (`linear_mlx_affine_w{2,3,4,5,6,8}a16_reference` and
+  `linear_mlx_affine_w{2,3,4,5,6,8}a16_bf16_reference`) bound to the exact same
+  callables; the original names stay unchanged.
 
 ## 5. D4 — Built-in contracts
 
 File: `inferref/contracts/builtin.py`
 
-Add exactly four contracts with `inputs=("x", "weight")`, `outputs=("y",)`:
+Add twelve contracts with `inputs=("x", "weight")`, `outputs=("y",)` (0.14.0
+added the four w4/w8 contracts; 0.14.3 adds the eight w2/w3/w5/w6 contracts):
 
 | Contract ID | x / y dtype | weight scheme | weight storage |
 | --- | --- | --- | --- |
+| `linear/mlx-affine-w2a16/v1` | `float16` | `mlx-affine-uint2/v1` | `uint2` |
+| `linear/mlx-affine-w2a16-bf16/v1` | `bfloat16` | `mlx-affine-uint2/v1` | `uint2` |
+| `linear/mlx-affine-w3a16/v1` | `float16` | `mlx-affine-uint3/v1` | `uint8` |
+| `linear/mlx-affine-w3a16-bf16/v1` | `bfloat16` | `mlx-affine-uint3/v1` | `uint8` |
 | `linear/mlx-affine-w4a16/v1` | `float16` | `mlx-affine-uint4/v1` | `uint4` |
 | `linear/mlx-affine-w4a16-bf16/v1` | `bfloat16` | `mlx-affine-uint4/v1` | `uint4` |
+| `linear/mlx-affine-w5a16/v1` | `float16` | `mlx-affine-uint5/v1` | `uint8` |
+| `linear/mlx-affine-w5a16-bf16/v1` | `bfloat16` | `mlx-affine-uint5/v1` | `uint8` |
+| `linear/mlx-affine-w6a16/v1` | `float16` | `mlx-affine-uint6/v1` | `uint8` |
+| `linear/mlx-affine-w6a16-bf16/v1` | `bfloat16` | `mlx-affine-uint6/v1` | `uint8` |
 | `linear/mlx-affine-w8a16/v1` | `float16` | `mlx-affine-uint8/v1` | `uint8` |
 | `linear/mlx-affine-w8a16-bf16/v1` | `bfloat16` | `mlx-affine-uint8/v1` | `uint8` |
 
@@ -158,13 +196,18 @@ Validation rules (shared helpers):
 
 File: `inferref/quantization/artifacts.py`
 
-- `QUANTIZATION_FEATURES` adds:
+- `QUANTIZATION_FEATURES` adds (0.14.3 extends the per-group tokens to all
+  six schemes):
+  - `quantization/mlx-affine-uint2/v1/per_group`
+  - `quantization/mlx-affine-uint3/v1/per_group`
   - `quantization/mlx-affine-uint4/v1/per_group`
+  - `quantization/mlx-affine-uint5/v1/per_group`
+  - `quantization/mlx-affine-uint6/v1/per_group`
   - `quantization/mlx-affine-uint8/v1/per_group`
   - umbrella `quantization/mlx-affine/v1`
 - `feature(spec)` returns `quantization/{scheme}/per_group` for MLX schemes
   (existing generic formula).
-- Contract requirements for the four MLX contracts include the matching
+- Contract requirements for the twelve MLX contracts include the matching
   `quantization/mlx-affine-*/v1/per_group` token (derived through the existing
   descriptor-to-requirements path; verify in `tests/core/test_quantization_artifacts.py`
   and contract requirement tests).
@@ -175,33 +218,44 @@ File: `cpp/include/inferref/quantization.hpp`
 
 - `QuantizationSpec` adds `bool has_bias = false;` and
   `std::int64_t bias_value_id = -1;`.
-- `IsMlxAffine()` true for `mlx-affine-uint4/v1` and `mlx-affine-uint8/v1`.
+- `IsMlxAffine()` true for all six schemes `mlx-affine-uint{2,3,4,5,6,8}/v1`
+  (0.14.3 extends the 0.14.0 uint4/uint8 pair); add
+  `MlxAffineMaxCode(scheme)` returning `3/7/15/31/63/255` and throwing for
+  non-MLX schemes (0.14.3).
 - `ParameterValueIds()` returns `{scale_value_id, bias_value_id}` for MLX
   affine (scale then bias), unchanged otherwise.
 - `operator==` compares `has_bias`/`bias_value_id`.
 - `ParseQuantizationSpec`:
   - allowed JSON keys include `"bias_value_id"` only for MLX schemes; non-MLX
     payloads with `bias_value_id` fail closed.
-  - validate: MLX scheme/storage dtype pair, compute/rounding/saturation,
-    per_group only, group_size in {32, 64, 128}, axis in range,
-    `logical_shape[axis] % group_size == 0`, `bias_value_id >= 0`,
+  - validate: MLX scheme/storage dtype pair (uint2 packed for 2-bit, uint4
+    packed for 4-bit, uint8 for 3/5/6/8-bit; 0.14.3 extends the 0.14.0 table),
+    compute/rounding/saturation, per_group only, group_size in {32, 64, 128},
+    axis in range, `logical_shape[axis] % group_size == 0`, `bias_value_id >= 0`,
     `bias_value_id != scale_value_id`, zero point/codebook/block_shape absent.
+  - `CodeRange()` is scheme-aware for MLX affine: `{0, MlxAffineMaxCode(scheme)}`
+    (0.14.3).
 - `DequantizeInputToFloat32` MLX branch:
-  - unpack/read uint4 (low nibble first, existing tail-mask check) or uint8
-    codes to float;
+  - unpack `uint2` / `uint4` (low bits first, existing tail-mask check) or read
+    `uint8` codes (for 3/5/6/8-bit) to float; 0.14.3 adds packed `uint2` and
+    `uint8`-storage handling for 3/5/6-bit schemes;
+  - reject every code outside the scheme-aware `CodeRange()` (so uint8 codes
+    above 7/31/63 fail closed for uint3/uint5/uint6);
   - read scale/bias via `IRTensor::AsFloat32()` (supports float32/float16/
     bfloat16) at parameter shape;
   - compute `static_cast<float>(q) * scale_f32 + bias_f32` per element in
     float32; reject non-finite parameter/output values with
     `QuantizationError`.
 - Goldens: extend `scripts/generate_cpp_golden.py` `QuantizationCase` list with
-  MLX affine cases covering `uint4`/`uint8`, `group_size in {32, 64, 128}` and
-  scale/bias dtypes `{float32, float16, bfloat16}` (at least one case per
-  dtype and a representative full cross), regenerate
+  MLX affine cases covering all six schemes `uint2`/`uint3`/`uint4`/`uint5`/
+  `uint6`/`uint8` (0.14.3 adds the 2/3/5/6-bit cases), `group_size in
+  {32, 64, 128}` and scale/bias dtypes `{float32, float16, bfloat16}` (at least
+  one case per dtype and a representative full cross), regenerate
   `tests/fixtures/cpp_quantization_goldens/`, and extend
   `cpp/examples/quantization_selftest/main.cpp` golden comparison plus
-  descriptor negative tests. Python golden generation must call the Python
-  reference; C++ must be bit-exact float32.
+  descriptor negative tests (0.14.3 adds `MlxAffineMaxCode`, uint3/5/6
+  positives, and wrong-storage negatives for uint5/uint6). Python golden
+  generation must call the Python reference; C++ must be bit-exact float32.
 - `cpp/include/inferref/testcase.hpp`: add a narrow MLX affine branch in
   `Testcase::Load` dependency validation accepting dtype
   `{float32, float16, bfloat16}` and shape `spec.ParameterShape()` for both
@@ -214,15 +268,25 @@ Files: `inferref/quantization/importers/mlx.py`, `importers/__init__.py`,
 `quantization/__init__.py`
 
 - `unpack_mlx_uint32_weight(packed_u32, *, bits) -> np.ndarray`:
-  - input must be a `uint32` numpy array with rank >= 1; `bits in (4, 8)` only.
-  - LSB-first: code `i` of each word is `(word >> (bits*i)) & mask`
-    (`pack_factor = 32 // bits`: 8 for 4-bit, 4 for 8-bit).
-  - output `uint8` shape `(..., packed_last * pack_factor)`; values in
-    `[0, 15]` for 4-bit / `[0, 255]` for 8-bit. Never mutate input.
+  - input must be a `uint32` numpy array with rank >= 1; since 0.14.3
+    `bits in (2, 3, 4, 5, 6, 8)` (0.14.0/0.14.2 allowed only 4/8; reject 1, 7,
+    or any other value with `QuantizationError`).
+  - reject `(packed_last * 32) % bits != 0` (misaligned packed rows fail
+    closed).
+  - Power-of-two widths (`bits in {2, 4, 8}`): LSB-first, code `i` of each word
+    is `(word >> (bits*i)) & mask` (`pack_factor = 32 // bits`: 16 for 2-bit, 8
+    for 4-bit, 4 for 8-bit).
+  - Non-power-of-two widths (`bits in {3, 5, 6}`, added 0.14.3): contiguous
+    little-endian LSB-first bit stream across each row's words: 3 bytes -> eight
+    3-bit codes (`val24 = b0 | b1<<8 | b2<<16`), 5 bytes -> eight 5-bit codes
+    (`val40` in uint64), 3 bytes -> four 6-bit codes.
+  - output `uint8` shape `(..., codes_per_row)`; values in `[0, 2**bits - 1]`.
+    Never mutate input.
   - Since 0.14.2 the output is pre-allocated and unpacked in bounded-memory
     chunks (`_UNPACK_CHUNK_BYTES = 16 MiB`) so large packed weights do not
-    materialize `8x` temporary `uint32` intermediates; results are bit-identical
-    to the naive formula for 1D/2D/3D shapes.
+    materialize `8x` temporary `uint32` intermediates; 0.14.3 applies this to
+    all six widths; results are bit-identical to the naive formula for
+    1D/2D/3D shapes, including partial final chunks.
 - `import_mlx_affine_weight(weight, scales, biases, *, bits=None, group_size=None, mode="affine") -> ImportedQuantization`:
   - `mode` must be exactly `"affine"`; reject `mxfp4`, `nvfp4`, `mxfp8`, etc.
   - `weight` uint32 rank >= 2; `scales` and `biases` numpy arrays with equal
@@ -230,13 +294,19 @@ Files: `inferref/quantization/importers/mlx.py`, `importers/__init__.py`,
     bfloat16 carrier. Since 0.14.2 both preserve their native wire dtype as
     owned copies; they are decoded to `float32` only to validate finiteness
     (NaN/Inf fail closed). Missing `biases`/`scales` fails closed.
-  - Inference when `bits`/`group_size` omitted: try `bits in (4, 8)`, derive
-    `in_features = packed_last * (32 // bits)`, require
+  - Inference when `bits`/`group_size` omitted: try `bits in {2, 3, 4, 5, 6, 8}`
+    (0.14.3 extends the 0.14.0 4/8 set), derive
+    `in_features = packed_last * 32 // bits`, require
     `scales_last * group_size == in_features` with `group_size in {32, 64, 128}`
     and `scales.shape[:-1] == unpacked.shape[:-1]`; exactly one valid
     combination is required, otherwise fail closed as ambiguous/unsupported.
     Explicit `bits`/`group_size` must agree with the derived values and
-    `group_size in {32, 64, 128}`.
+    `group_size in {32, 64, 128}`. Because 0.14.3 inference spans six bit
+    widths, omitting both `bits` and `group_size` is ambiguous whenever two
+    candidate pairs share the same `bits * group_size` product (for example
+    4-bit/32 vs 2-bit/64, 4-bit/64 vs 8-bit/32, or 3-bit/64 vs 6-bit/32); the
+    error lists the candidates and asks for explicit `bits`/`group_size`.
+    In-repo callers pass explicit `bits`/`group_size`.
   - `logical_shape = unpacked.shape`; `axis = len(shape) - 1` (normalized
     non-negative); descriptor uses `scale_value_id` / `bias_value_id` provided
     by the caller (same convention as AWQ/GPTQ importers: explicit IDs passed
@@ -266,20 +336,24 @@ Files: `inferref/quantization/importers/mlx.py`, `importers/__init__.py`,
   - parameters: `x`, `output_dir`, `bits=None`, `group_size=None`,
     `mode="affine"`, `x_dtype="float16"` or `"bfloat16"`, optional `scale_value_id=1`,
     `bias_value_id=2`, `name=None`, `force=False`;
-  - computes reference `y` with the matching `mlx_affine_linear_w{4,8}a16{,_bf16}`
-    helper, writes a complete `v0.4` testcase directory through the existing
-    `testcase` writer (`ExtractedTestcase` return; no new TestCase class),
-    binds the matching `linear/mlx-affine-*` contract, and records inputs
-    `x`, `weight`, output `y`, plus `quantization_parameters` for scale/bias.
-    Since 0.14.2 the saved `v0.4` quantization parameters preserve the
-    `float16`/`bfloat16`/`float32` wire dtype of the imported scales/biases.
+  - computes reference `y` with the matching
+    `mlx_affine_linear_w{2,3,4,5,6,8}a16{,_bf16}` helper (0.14.3 extends the
+    0.14.0 4/8 helpers), writes a complete `v0.4` testcase directory through
+    the existing `testcase` writer (`ExtractedTestcase` return; no new TestCase
+    class), binds the matching `linear/mlx-affine-w{2,3,4,5,6,8}a16{,-bf16}/v1`
+    contract, and records inputs `x`, `weight`, output `y`, plus
+    `quantization_parameters` for scale/bias. Since 0.14.2 the saved `v0.4`
+    quantization parameters preserve the `float16`/`bfloat16`/`float32` wire
+    dtype of the imported scales/biases.
   - `origin.trace` must be deterministic and not contain a deleted temporary
     path (e.g. `mlx-affine-importer` or `mlx-affine-importer:<layer_prefix>`),
     via the approved additive `origin` keyword on `extract_operator`.
   - Note: real MLX shapes can be ambiguous without config hints (e.g. packed
     `[4096, 128]` + scales `[4096, 16]` matches both `(bits=4, group=64)` and
-    `(bits=8, group=32)`); callers with `config.json` must pass explicit
-    `bits` and `group_size`, and ambiguity fails closed.
+    `(bits=8, group=32)`; 0.14.3 adds non-power-of-two ambiguity pairs such as
+    `(bits=3, group=64)` vs `(bits=6, group=32)` whenever `bits * group_size`
+    matches); callers with `config.json` must pass explicit `bits` and
+    `group_size`, and ambiguity fails closed.
 - Lazy exports: add `unpack_mlx_uint32_weight`, `import_mlx_affine_weight`,
   `import_mlx_affine_linear_testcase` to `importers.__all__` / `_EXPORTS` and
   `inferref.quantization.__getattr__` / `__all__`; keep
@@ -413,14 +487,17 @@ default; tests must skip cleanly when mlx is unavailable).
 - Automatic leaf quantization (`include_leaf_quantization=True`):
   - detect QuantizedLinear by class name `QuantizedLinear` (or attributes
     `bits`, `group_size`, `mode` + `weight`/`scales`/`biases`):
-    require `bits in (4, 8)`, `group_size in (32, 64, 128)`, `mode == "affine"`,
-    and presence of `weight`, `scales`, `biases`; otherwise raise
+    require `bits in _MLX_BITS = (2, 3, 4, 5, 6, 8)` (0.14.3 extends the 0.14.0
+    `(4, 8)` pair), `group_size in (32, 64, 128)`, `mode == "affine"`, and
+    presence of `weight`, `scales`, `biases`; otherwise raise
     `HierarchicalTraceError` (fail closed, never silently drop).
   - unpack weight with M2 `unpack_mlx_uint32_weight`; weight trace value uses
-    `dtype=spec.storage_dtype` (`uint4`/`uint8`), `shape=logical_shape`, data =
-    logical uint8 codes. Attach `QuantizationSpec(scheme=mlx-affine-uint{4,8}/v1,
+    `dtype=spec.storage_dtype` (`uint2` packed for 2-bit, `uint4` packed for
+    4-bit, `uint8` for 3/5/6/8-bit), `shape=logical_shape`, data = logical
+    uint8 codes. Attach `QuantizationSpec(scheme=mlx-affine-uint{2,3,4,5,6,8}/v1,
     storage_dtype=..., logical_shape=..., scale_value_id=..., bias_value_id=...,
-    granularity="per_group", axis=rank-1, group_size=group_size)`.
+    granularity="per_group", axis=rank-1, group_size=group_size)`; codes are
+    validated against the scheme-aware code range (0.14.3).
   - scales/biases trace values preserve source dtype: float32 -> `float32`,
     float16 -> `float16`, mx.bfloat16 -> `bfloat16` (uint16 carrier), shape
     `spec.parameter_shape`. Both referenced by descriptor.
@@ -640,6 +717,12 @@ support needs a directory copy).
 - `0.14.0` gate: W1 (M1) + W2 (M2) + W3 (M3) + W4 (M4) + docs/skill/version
   alignment, all reviewed and merged, branch CI green, full pytest, Python
   3.10 core, C++ Release ctest 6/6, ruff, skill check, distribution check.
+- `0.14.3` gate (added 0.14.3): full MLX affine `{2,3,4,5,6,8}` bit-width
+  support reviewed and merged (core/contracts/helpers, C++ parity and goldens,
+  importer bitstream/ambiguity, frontend all-widths), version/docs/skill
+  alignment, ruff, focused core tests, full core/agent suites, C++ Release
+  build/ctest/selftest, skill check, doc parity, and real `mlx==0.33.0`
+  `@pytest.mark.mlx` parity on Windows `mlx-cpu`.
 - Real MLX validation (local, not core CI dependency): `mlx==0.33.0` +
   `mlx-cpu==0.33.0` in Python 3.13 venv; `mlx-community/Qwen3.5-0.8B-4bit`
   downloaded to `.scratch/models/Qwen3.5-0.8B-4bit`; env-gated integration
@@ -662,9 +745,10 @@ the wrong mode with bit-exact tolerances.
 
 - **Sources**: `inferref/quantization/importers/mlx.py` and
   `inferref/quantization/reference.py` (`dequantize_mlx_affine`,
-  `mlx_affine_linear_w{4,8}a16{,_bf16}`, and the
+  `mlx_affine_linear_w{2,3,4,5,6,8}a16{,_bf16}`, and the
   `linear_mlx_affine_*_reference` aliases), plus the C++ header
-  `cpp/include/inferref/quantization.hpp`.
+  `cpp/include/inferref/quantization.hpp`. The 0.14.3 bit-width extension does
+  not change this guidance.
 - **Semantics**: decode `scale`/`bias` (`float32`/`float16`/`bfloat16`) exactly
   to `float32`; compute `float32(q) * scale + bias` in `float32`; multiply in
   `float32`; add any unquantized bias in `float32`; round once to the declared

@@ -101,18 +101,20 @@ literal braces as `{{` and `}}`.
   - `quantization/lut-q2/v1` (and granularity form `quantization/lut-q2/v1/per_block`)
   - `quantization/scaled-fp8/v1`
   - `quantization/w8a8-int32-accum/v1`
-  - MLX affine (0.14): `quantization/mlx-affine/v1` (umbrella) and
-    `quantization/mlx-affine-uint4/v1/per_group`,
-    `quantization/mlx-affine-uint8/v1/per_group`. The MLX contracts
-    `linear/mlx-affine-w4a16/v1`, `linear/mlx-affine-w4a16-bf16/v1`,
-    `linear/mlx-affine-w8a16/v1` and `linear/mlx-affine-w8a16-bf16/v1`
-    derive the matching per-group token plus the contract ID. Since 0.14.2,
-    imported v0.4 MLX testcases preserve native `float32`/`float16`/`bfloat16`
-    scale/bias parameter dtypes, so declare every parameter dtype the engine
-    loads. For tolerance policy, distinguish the FP32 Mathematical Reference
-    (offline importer / kernel math, bit-exact) from the MLX Native Execution
-    Reference (live frontend trace); calibrate fused FP16/BF16-dequant +
-    FP32-DPAS kernels empirically (MLX affine contract §12).
+  - MLX affine (0.14.3 full bit widths): `quantization/mlx-affine/v1`
+    (umbrella) and `quantization/mlx-affine-uint{2,3,4,5,6,8}/v1/per_group`.
+    Schemes use storage `uint2` packed for 2-bit, `uint4` packed for 4-bit,
+    and `uint8` for 3/5/6/8-bit; code ranges are scheme-aware and fail closed
+    for 3/5/6-bit. The twelve MLX contracts
+    `linear/mlx-affine-w{2,3,4,5,6,8}a16/v1` and
+    `linear/mlx-affine-w{2,3,4,5,6,8}a16-bf16/v1` derive the matching
+    per-group token plus the contract ID. Since 0.14.2, imported v0.4 MLX
+    testcases preserve native `float32`/`float16`/`bfloat16` scale/bias
+    parameter dtypes, so declare every parameter dtype the engine loads. For
+    tolerance policy, distinguish the FP32 Mathematical Reference (offline
+    importer / kernel math, bit-exact) from the MLX Native Execution Reference
+    (live frontend trace); calibrate fused FP16/BF16-dequant + FP32-DPAS
+    kernels empirically (MLX affine contract §12).
 - `contracts` - optional list of versioned contract IDs the engine supports.
 - `contract_capabilities` - per-contract refinements. Each refinement's
   `dtypes`, `max_rank`, and `features` must be a subset of the global

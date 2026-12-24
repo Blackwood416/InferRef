@@ -7,7 +7,7 @@
 //   - DequantizeInputToFloat32 for affine-int8/int4/uint4 (per_tensor,
 //     per_axis, per_group), nf4/v1/lut (per_block/per_group), scaled FP8
 //     e4m3fn/e5m2 (per_tensor/per_axis/per_group/per_block), and MLX affine
-//     uint4/uint8 per_group with float32/float16/bfloat16 scale/bias, compared
+//     uint2/3/4/5/6/8 per_group with float32/float16/bfloat16 scale/bias, compared
 //     as float32 bits.
 //   - Every fail-closed rule with a negative manifest.
 //
@@ -1994,6 +1994,20 @@ void TestMlxAffineFailClosed(const std::string &base)
         fields.scheme = "mlx-affine-uint2/v1";
         fields.storage_dtype = "uint8";
         reject_descriptor("mlx-uint2-wrong-storage", fields,
+                          "unsupported storage_dtype");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.scheme = "mlx-affine-uint5/v1";
+        fields.storage_dtype = "uint4";
+        reject_descriptor("mlx-uint5-wrong-storage", fields,
+                          "unsupported storage_dtype");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.scheme = "mlx-affine-uint6/v1";
+        fields.storage_dtype = "uint2";
+        reject_descriptor("mlx-uint6-wrong-storage", fields,
                           "unsupported storage_dtype");
     }
     {

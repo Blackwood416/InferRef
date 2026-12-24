@@ -124,15 +124,17 @@ the fix; they are omitted in `status_only` evaluation responses.
 
 ## 6. MLX affine import and MLX frontend trace
 
-MLX affine schemes are `mlx-affine-uint4/v1` and `mlx-affine-uint8/v1`
-(`w = q * scale + bias`; `uint4`/`uint8` storage; `per_group` only;
+MLX affine schemes are `mlx-affine-uint2/v1`, `mlx-affine-uint3/v1`,
+`mlx-affine-uint4/v1`, `mlx-affine-uint5/v1`, `mlx-affine-uint6/v1` and
+`mlx-affine-uint8/v1` (`w = q * scale + bias`; storage `uint2` packed for
+2-bit, `uint4` packed for 4-bit, `uint8` for 3/5/6/8-bit; `per_group` only;
 `group_size` 32/64/128 with exact divisibility; float `bias_value_id`;
-`scale`/`bias` dtypes float32/float16/bfloat16). The built-in contracts are
-`linear/mlx-affine-w4a16/v1`, `linear/mlx-affine-w4a16-bf16/v1`,
-`linear/mlx-affine-w8a16/v1`, and `linear/mlx-affine-w8a16-bf16/v1`, with
-capability tokens `quantization/mlx-affine/v1`,
-`quantization/mlx-affine-uint4/v1/per_group`, and
-`quantization/mlx-affine-uint8/v1/per_group`.
+`scale`/`bias` dtypes float32/float16/bfloat16; scheme-aware code ranges fail
+closed for 3/5/6-bit, rejecting `q > 7/31/63`). The twelve built-in contracts
+are `linear/mlx-affine-w{2,3,4,5,6,8}a16/v1` and
+`linear/mlx-affine-w{2,3,4,5,6,8}a16-bf16/v1`, with capability tokens
+`quantization/mlx-affine/v1` and
+`quantization/mlx-affine-uint{2,3,4,5,6,8}/v1/per_group`.
 
 Check the MLX backend before tracing:
 
@@ -142,9 +144,13 @@ inferref doctor --device metal --json
 ```
 
 Import an MLX affine layer offline and write a standalone v0.4 testcase.
-Pass explicit `bits`/`group_size` from `config.json` when the packed weight and
-scales shapes are ambiguous (for example packed `[4096, 128]` with scales
-`[4096, 16]` matches both 4-bit/64 and 8-bit/32); ambiguity fails closed.
+Supported bit widths are `{2, 3, 4, 5, 6, 8}`; non-power-of-two widths unpack
+a contiguous little-endian LSB-first bit stream in bounded chunks. Pass
+explicit `bits`/`group_size` from `config.json` when the packed weight and
+scales shapes are ambiguous: ambiguity occurs when two candidate pairs share
+the same `bits * group_size` product (0.14.3 adds pairs such as 4-bit/32 vs
+2-bit/64 and 3-bit/64 vs 6-bit/32; 4-bit/64 vs 8-bit/32 already existed in
+0.14.0), and ambiguous inference fails closed with `QuantizationError`.
 
 ```python
 from inferref.quantization.importers.mlx import (
@@ -172,15 +178,14 @@ saved v0.4 quantization parameters preserve native `float32`/`float16`/
 standard safetensors dtypes while only requiring supported dtypes on selected
 tensors; `unpack_mlx_uint32_weight` unpacks large weights in bounded chunks.
 The same functions are lazily exported from `inferref.quantization`, together
-with the consistent aliases `linear_mlx_affine_w4a16_reference`,
-`linear_mlx_affine_w4a16_bf16_reference`,
-`linear_mlx_affine_w8a16_reference` and
-`linear_mlx_affine_w8a16_bf16_reference` for the `mlx_affine_linear_*` helpers.
+with all twelve helpers `mlx_affine_linear_w{2,3,4,5,6,8}a16{,_bf16}` and the
+matching `linear_mlx_affine_w{2,3,4,5,6,8}a16{,_bf16}_reference` aliases.
 
 Trace an MLX model at module/region level (no op-level `mlx.core`
 interception; synthetic `mlx.<kind>.module` operators; `bfloat16` preserved as
 raw uint16; `QuantizedLinear`/`QuantizedEmbedding` auto-attach MLX affine
-descriptors; quantized trace `format_version` `1.0`, plain `0.1`):
+descriptors for all six bit widths `{2,3,4,5,6,8}` with `uint2`/`uint4` packed
+or `uint8` storage; quantized trace `format_version` `1.0`, plain `0.1`):
 
 ```python
 from inferref.frontend.mlx import compile_mlx_step_trace, trace_mlx_lm_step

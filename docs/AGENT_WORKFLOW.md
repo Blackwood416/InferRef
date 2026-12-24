@@ -56,7 +56,9 @@ other trace (quantized traces use trace `format_version` `1.0`, plain traces
 emits `WholeModel` plus flat leaf modules only. It is module/region-level only
 (no op-level `mlx.core` tracing), preserves `bfloat16` as a raw uint16 carrier,
 and automatically attaches MLX affine descriptors to
-`QuantizedLinear`/`QuantizedEmbedding` leaves. Tied embeddings that call
+`QuantizedLinear`/`QuantizedEmbedding` leaves for all six MLX affine bit widths
+(`2/3/4/5/6/8`-bit, storage `uint2` packed for 2-bit, `uint4` packed for 4-bit,
+and `uint8` for 3/5/6/8-bit). Tied embeddings that call
 `embed_tokens.as_linear(h)` capture the projection as a distinct
 `LMHead`/`QuantizedLinear` leaf reusing the embedding quantization, and
 multi-input or non-2D (MoE expert-stack) quantized leaves fail closed.
@@ -64,11 +66,27 @@ multi-input or non-2D (MoE expert-stack) quantized leaves fail closed.
 compatible model without importing `mlx_lm` (so it works on Windows `mlx-cpu`
 too); `prompt_tokens` must be 2D `[batch, seq_len]`. The upstream `mlx_lm`
 package and the `inferref[mlx-lm]` extra remain macOS/Linux only because
-upstream imports the POSIX-only `resource` module. The offline MLX affine
-importer (`import_mlx_affine_weight`/`import_mlx_affine_linear_testcase`)
-preserves native `float32`/`float16`/`bfloat16` scale/bias wire dtypes, and
-`read_safetensors` validates offsets for all standard safetensors dtypes while
-only requiring supported dtypes on selected tensors.
+upstream imports the POSIX-only `resource` module.
+
+MLX affine quantization supports schemes `mlx-affine-uint{2,3,4,5,6,8}/v1`
+(`w = q * scale + bias`, `per_group` only, `group_size` `32/64/128` with exact
+divisibility, float `bias_value_id`, `scale`/`bias` dtypes
+`float32`/`float16`/`bfloat16`, scheme-aware code ranges that fail closed for
+3/5/6-bit) and 12 built-in contracts
+`linear/mlx-affine-w{2,3,4,5,6,8}a16{,-bf16}/v1` with per-scheme capability
+tokens. The offline MLX affine importer
+(`import_mlx_affine_weight`/`import_mlx_affine_linear_testcase`) infers and
+validates `(bits, group_size)` across `{2,3,4,5,6,8} × {32,64,128}`, unpacks
+non-power-of-two 3/5/6-bit weights from an LSB-first little-endian bit stream
+in bounded chunks, and preserves native `float32`/`float16`/`bfloat16`
+scale/bias wire dtypes. Because inference now spans six bit widths, omitting
+both `bits` and `group_size` can be ambiguous when two candidate pairs share
+the same `bits * group_size` product (0.14.3 adds pairs such as 4-bit/32 vs
+2-bit/64 and 3-bit/64 vs 6-bit/32; 4-bit/64 vs 8-bit/32 already existed in
+0.14.0); ambiguous layouts fail closed with `QuantizationError`,
+so pass explicit `bits`/`group_size` from `config.json`. `read_safetensors`
+validates offsets for all standard safetensors dtypes while only requiring
+supported dtypes on selected tensors.
 
 ## 3. Discover the protocol
 
@@ -84,7 +102,7 @@ The response is the standard envelope:
   "operation": "capabilities",
   "status": "ok",
   "data": {
-    "inferref_version": "0.14.2",
+    "inferref_version": "0.14.3",
     "formats": {"trace": "...", "testcase": "...", "suite": "...", "scenario": "...", "tensor": "...", "engine_adapter": "..."},
     "operations": [
       {"name": "context", "mutates": false, "description": "..."},

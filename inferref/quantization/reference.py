@@ -15,7 +15,6 @@ import numpy as np
 from inferref.quantization.spec import (
     FP8_SCHEMES,
     LUT_SCHEMES,
-    MLX_AFFINE_BITS,
     MLX_AFFINE_SCHEMES,
     QuantizationError,
     QuantizationSpec,
@@ -193,10 +192,6 @@ def dequantize_mlx_affine(
     scale, bias = _mlx_parameters(spec, values)
     raw = _tensor(codes, spec.storage_dtype, spec.logical_shape, "codes")
     low, high = spec.code_range
-    if spec.scheme in MLX_AFFINE_SCHEMES:
-        # Non-power-of-two widths use uint8 storage; reject codes above
-        # 2**bits - 1 before widening to float32.
-        high = min(high, (1 << MLX_AFFINE_BITS[spec.scheme]) - 1)
     if np.any(raw < low) or np.any(raw > high):
         raise QuantizationError("codes outside storage range")
     try:
