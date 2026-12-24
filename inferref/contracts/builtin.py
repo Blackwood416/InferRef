@@ -299,6 +299,7 @@ def _affine_w4_weight_issues(
     from inferref.quantization.spec import (
         LUT_SCHEMES,
         MLX_AFFINE_SCHEMES,
+        MLX_MICROSCALING_SCHEMES,
         QuantizationError,
         QuantizationSpec,
     )
@@ -307,6 +308,7 @@ def _affine_w4_weight_issues(
         spec = QuantizationSpec.from_dict(weight.get("quantization"))
         if (
             spec.scheme in MLX_AFFINE_SCHEMES
+            or spec.scheme in MLX_MICROSCALING_SCHEMES
             or spec.scheme == "nf4/v1"
             or spec.scheme in LUT_SCHEMES
             or spec.storage_dtype not in {"int4", "uint4"}
@@ -713,6 +715,102 @@ def _mlx_w8a16_bf16_inputs(inputs) -> Sequence[str]:
 def _mlx_w8a16_bf16_relation(inputs, outputs) -> Sequence[str]:
     return _mlx_affine_relation(
         inputs, outputs, dtype="bfloat16", label="MLX affine W8A16 bf16"
+    )
+
+
+def _mlx_mxfp4_w4a16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="float16",
+        scheme="mlx-mxfp4/v1",
+        storage="uint4",
+        label="MLX mxfp4 W4A16",
+    )
+
+
+def _mlx_mxfp4_w4a16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="float16", label="MLX mxfp4 W4A16"
+    )
+
+
+def _mlx_mxfp4_w4a16_bf16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="bfloat16",
+        scheme="mlx-mxfp4/v1",
+        storage="uint4",
+        label="MLX mxfp4 W4A16 bf16",
+    )
+
+
+def _mlx_mxfp4_w4a16_bf16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="bfloat16", label="MLX mxfp4 W4A16 bf16"
+    )
+
+
+def _mlx_mxfp8_w8a16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="float16",
+        scheme="mlx-mxfp8/v1",
+        storage="float8_e4m3fn",
+        label="MLX mxfp8 W8A16",
+    )
+
+
+def _mlx_mxfp8_w8a16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="float16", label="MLX mxfp8 W8A16"
+    )
+
+
+def _mlx_mxfp8_w8a16_bf16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="bfloat16",
+        scheme="mlx-mxfp8/v1",
+        storage="float8_e4m3fn",
+        label="MLX mxfp8 W8A16 bf16",
+    )
+
+
+def _mlx_mxfp8_w8a16_bf16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="bfloat16", label="MLX mxfp8 W8A16 bf16"
+    )
+
+
+def _mlx_nvfp4_w4a16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="float16",
+        scheme="mlx-nvfp4/v1",
+        storage="uint4",
+        label="MLX nvfp4 W4A16",
+    )
+
+
+def _mlx_nvfp4_w4a16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="float16", label="MLX nvfp4 W4A16"
+    )
+
+
+def _mlx_nvfp4_w4a16_bf16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="bfloat16",
+        scheme="mlx-nvfp4/v1",
+        storage="uint4",
+        label="MLX nvfp4 W4A16 bf16",
+    )
+
+
+def _mlx_nvfp4_w4a16_bf16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="bfloat16", label="MLX nvfp4 W4A16 bf16"
     )
 
 
@@ -1983,6 +2081,42 @@ def _build_builtin_contracts() -> tuple[ExecutableContract, ...]:
                     validate_inputs=_mlx_w8a16_bf16_inputs, validate_relation=_mlx_w8a16_bf16_relation,
                     features=("quantization/mlx-affine/v1",),
                     description="Bfloat16 x, MLX affine uint8 per-group scale/bias, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-mxfp4-w4a16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_mxfp4_w4a16_inputs, validate_relation=_mlx_mxfp4_w4a16_relation,
+                    features=("quantization/mlx-microscaling/v1",),
+                    description="Float16 x, MLX mxfp4 uint4 per-group E8M0 scales, float32 dequant/matmul, float16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-mxfp4-w4a16-bf16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_mxfp4_w4a16_bf16_inputs, validate_relation=_mlx_mxfp4_w4a16_bf16_relation,
+                    features=("quantization/mlx-microscaling/v1",),
+                    description="Bfloat16 x, MLX mxfp4 uint4 per-group E8M0 scales, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-mxfp8-w8a16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_mxfp8_w8a16_inputs, validate_relation=_mlx_mxfp8_w8a16_relation,
+                    features=("quantization/mlx-microscaling/v1",),
+                    description="Float16 x, MLX mxfp8 float8_e4m3fn per-group E8M0 scales, float32 dequant/matmul, float16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-mxfp8-w8a16-bf16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_mxfp8_w8a16_bf16_inputs, validate_relation=_mlx_mxfp8_w8a16_bf16_relation,
+                    features=("quantization/mlx-microscaling/v1",),
+                    description="Bfloat16 x, MLX mxfp8 float8_e4m3fn per-group E8M0 scales, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-nvfp4-w4a16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_nvfp4_w4a16_inputs, validate_relation=_mlx_nvfp4_w4a16_relation,
+                    features=("quantization/mlx-microscaling/v1",),
+                    description="Float16 x, MLX nvfp4 uint4 per-group FP8 E4M3 scales and optional global scale, float32 dequant/matmul, float16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-nvfp4-w4a16-bf16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_nvfp4_w4a16_bf16_inputs, validate_relation=_mlx_nvfp4_w4a16_bf16_relation,
+                    features=("quantization/mlx-microscaling/v1",),
+                    description="Bfloat16 x, MLX nvfp4 uint4 per-group FP8 E4M3 scales and optional global scale, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
                 ),
                 ExecutableContract(
                     id="linear/w8a8-int32-accum/v1", inputs=("x", "weight"), outputs=("y",),

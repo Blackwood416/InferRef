@@ -6,19 +6,22 @@
 // inferref/quantization/spec.py) and reconstructs logical float32 values for
 // affine-int8/v1, affine-int4/v1, affine-uint4/v1, mlx-affine-uint2/v1,
 // mlx-affine-uint3/v1, mlx-affine-uint4/v1, mlx-affine-uint5/v1,
-// mlx-affine-uint6/v1, mlx-affine-uint8/v1, nf4/v1, lut-q2/v1, lut-q4/v1,
-// scaled-fp8-e4m3fn/v1, and scaled-fp8-e5m2/v1.
+// mlx-affine-uint6/v1, mlx-affine-uint8/v1, mlx-mxfp4/v1, mlx-mxfp8/v1,
+// mlx-nvfp4/v1, nf4/v1, lut-q2/v1, lut-q4/v1, scaled-fp8-e4m3fn/v1, and
+// scaled-fp8-e5m2/v1.
 //
 // The arithmetic order matches inferref/quantization/reference.py,
 // inferref/quantization/nf4.py, inferref/quantization/lut.py, and
 // inferref/quantization/kv_cache.py exactly: affine is
 // ``(float32(code) - zero_point) * scale``, MLX affine is
 // ``float32(code) * scale + bias`` with float32/float16/bfloat16 parameters,
-// codebook schemes are ``codebook[index] * scale[flat_index / group_size]``,
-// and scaled FP8 is ``DecodeFloat8(code) * scale`` with
-// per_tensor/per_axis/per_group/per_block scale broadcasting; all in float32.
-// Unrepresentable (infinite) results are rejected rather than returned, like
-// the Python reference's ``errstate(over="raise")``.
+// MLX microscaling is ``fp4_or_fp8_code * scale`` (with nvfp4 optional
+// ``fp4 * (scale * (global_scale / 2688.0f))``), codebook schemes are
+// ``codebook[index] * scale[flat_index / group_size]``, and scaled FP8 is
+// ``DecodeFloat8(code) * scale`` with per_tensor/per_axis/per_group/per_block
+// scale broadcasting; all in float32. Unrepresentable (infinite) results are
+// rejected rather than returned, like the Python reference's
+// ``errstate(over="raise")``.
 //
 // Header-only and dependency-free: only the C++ standard library and the
 // InferRef JSON/IRTensor headers are used.
@@ -89,6 +92,36 @@ inline std::int64_t MlxAffineMaxCode(const std::string &scheme)
     throw QuantizationError("scheme '" + scheme + "' is not MLX affine");
 }
 
+// MLX microscaling family (0.15): mxfp4/mxfp8 share OCP E8M0 group scales;
+// nvfp4 uses FP8 E4M3 group scales and an optional scalar float32 global
+// scale.
+inline bool IsMlxMicroscalingScheme(const std::string &scheme)
+{
+    return scheme == "mlx-mxfp4/v1" || scheme == "mlx-mxfp8/v1" ||
+           scheme == "mlx-nvfp4/v1";
+}
+
+// Exact FP4 E2M1 code table; code 8 is signed zero (``-0.0f``).
+inline constexpr float FP4_E2M1_TABLE[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+// Decode one OCP E8M0 scale byte to its exact float32 value.  ``0xFF`` is
+// NaN and throws; ``0`` is the exact subnormal 2**-127 (bits 0x00400000);
+// ``1..254`` are ``uint32(byte) << 23``.
+inline float DecodeE8M0(std::uint8_t byte)
+{
+    if (byte == 0xFF)
+        throw QuantizationError("E8M0 scale byte 0xFF (NaN) is not allowed");
+    const std::uint32_t bits = byte == 0
+        ? 0x00400000u
+        : static_cast<std::uint32_t>(byte) << 23;
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
 // One validated descriptor.  Presence flags distinguish an explicit null from
 // an absent field, matching the Python dataclass's ``None`` semantics.
 struct QuantizationSpec
@@ -103,6 +136,8 @@ struct QuantizationSpec
     std::int64_t zero_point_value_id = -1;
     bool has_bias = false;
     std::int64_t bias_value_id = -1;
+    bool has_global_scale = false;
+    std::int64_t global_scale_value_id = -1;
     bool has_codebook = false;
     std::int64_t codebook_value_id = -1;
     std::string codebook;
@@ -134,6 +169,10 @@ struct QuantizationSpec
     {
         return IsMlxAffineScheme(scheme);
     }
+    bool IsMlxMicroscaling() const
+    {
+        return IsMlxMicroscalingScheme(scheme);
+    }
 
     // Fixed codebook length for codebook schemes; throws for other schemes.
     std::int64_t CodebookLength() const
@@ -147,6 +186,8 @@ struct QuantizationSpec
     std::pair<std::int64_t, std::int64_t> CodeRange() const
     {
         if (IsMlxAffine()) return {0, MlxAffineMaxCode(scheme)};
+        if (IsMlxMicroscaling())
+            return {0, storage_dtype == "uint4" ? 15 : 255};
         if (storage_dtype == "int8") return {-128, 127};
         if (storage_dtype == "int4") return {-8, 7};
         if (storage_dtype == "uint4") return {0, 15};
@@ -197,7 +238,7 @@ struct QuantizationSpec
         {
             return {logical_shape[static_cast<std::size_t>(axis)]};
         }
-        if (IsMlxAffine())
+        if (IsMlxAffine() || IsMlxMicroscaling())
         {
             if (!has_axis || !has_group_size || group_size < 1 ||
                 static_cast<std::size_t>(axis) >= logical_shape.size())
@@ -216,6 +257,12 @@ struct QuantizationSpec
     // Referenced parameter IDs in canonical order.
     std::vector<std::int64_t> ParameterValueIds() const
     {
+        if (IsMlxMicroscaling())
+        {
+            if (has_global_scale)
+                return {scale_value_id, global_scale_value_id};
+            return {scale_value_id};
+        }
         if (IsMlxAffine())
             return {scale_value_id, bias_value_id};
         if (has_codebook)
@@ -277,6 +324,8 @@ inline bool QuantizationSpecsEqual(const QuantizationSpec &left,
            left.zero_point_value_id == right.zero_point_value_id &&
            left.has_bias == right.has_bias &&
            left.bias_value_id == right.bias_value_id &&
+           left.has_global_scale == right.has_global_scale &&
+           left.global_scale_value_id == right.global_scale_value_id &&
            left.has_codebook == right.has_codebook &&
            left.codebook_value_id == right.codebook_value_id &&
            left.codebook == right.codebook &&
@@ -436,6 +485,7 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
                      scheme == "scaled-fp8-e5m2/v1";
     const bool codebook_scheme = nf4 || lut;
     const bool mlx_affine = IsMlxAffineScheme(scheme);
+    const bool mlx_microscaling = IsMlxMicroscalingScheme(scheme);
     if (codebook_scheme)
     {
         expected.push_back("codebook_value_id");
@@ -443,6 +493,8 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
     }
     if (mlx_affine)
         expected.push_back("bias_value_id");
+    if (scheme == "mlx-nvfp4/v1" && value.Has("global_scale_value_id"))
+        expected.push_back("global_scale_value_id");
     // block_shape is an optional scaled FP8 wire field: absent and null are
     // both accepted; non-FP8 descriptors still reject it as unknown.
     if (fp8 && value.Has("block_shape"))
@@ -470,6 +522,9 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
         : scheme == "mlx-affine-uint5/v1" ? "uint8"
         : scheme == "mlx-affine-uint6/v1" ? "uint8"
         : scheme == "mlx-affine-uint8/v1" ? "uint8"
+        : scheme == "mlx-mxfp4/v1" ? "uint4"
+        : scheme == "mlx-mxfp8/v1" ? "float8_e4m3fn"
+        : scheme == "mlx-nvfp4/v1" ? "uint4"
         : scheme == "scaled-fp8-e4m3fn/v1" ? "float8_e4m3fn"
         : scheme == "scaled-fp8-e5m2/v1" ? "float8_e5m2"
         : scheme == "affine-int8/v1" ? "int8"
@@ -601,6 +656,51 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
         if (axis_length % spec.group_size != 0)
             throw QuantizationError(
                 "MLX affine logical_shape[axis] must be divisible by group_size");
+        return spec;
+    }
+
+    if (mlx_microscaling)
+    {
+        if (spec.has_zero_point)
+            throw QuantizationError(
+                "MLX microscaling quantization requires a null zero point");
+        if (spec.granularity != "per_group")
+            throw QuantizationError(
+                "MLX microscaling quantization requires per_group granularity");
+        if (!spec.has_axis)
+            throw QuantizationError("axis must be an integer >= 0");
+        if (static_cast<std::size_t>(spec.axis) >= spec.logical_shape.size())
+            throw QuantizationError("axis must be less than the logical rank");
+        const std::int64_t expected_group =
+            scheme == "mlx-nvfp4/v1" ? 16 : 32;
+        if (!spec.has_group_size)
+            throw QuantizationError("group_size must be an integer >= 1");
+        if (spec.group_size != expected_group)
+            throw QuantizationError(
+                "MLX microscaling " + scheme + " requires group_size " +
+                std::to_string(expected_group));
+        const std::int64_t axis_length =
+            spec.logical_shape[static_cast<std::size_t>(spec.axis)];
+        if (axis_length < 1)
+            throw QuantizationError(
+                "MLX microscaling logical_shape[axis] must be >= 1");
+        if (axis_length % spec.group_size != 0)
+            throw QuantizationError(
+                "MLX microscaling logical_shape[axis] must be divisible by group_size");
+        if (scheme == "mlx-nvfp4/v1" && value.Has("global_scale_value_id"))
+        {
+            const json::Value &global = value.At("global_scale_value_id");
+            if (global.IsNull())
+                throw QuantizationError(
+                    context +
+                    ".global_scale_value_id must be a non-negative integer");
+            spec.has_global_scale = true;
+            spec.global_scale_value_id = detail::IntegerValue(
+                global, context + ".global_scale_value_id", 0);
+            if (spec.global_scale_value_id == spec.scale_value_id)
+                throw QuantizationError(
+                    "scale and global_scale must have distinct value IDs");
+        }
         return spec;
     }
 
@@ -1033,6 +1133,126 @@ inline std::vector<float> DequantizeQuantizationFloat32(
                 throw QuantizationError(
                     "FP8 dequantization overflow in float32");
             out[static_cast<std::size_t>(i)] = value;
+        }
+        return out;
+    }
+
+    if (spec.IsMlxMicroscaling())
+    {
+        if (spec.has_zero_point || spec.has_codebook || spec.has_bias)
+            throw QuantizationError(
+                "MLX microscaling quantization requires no bias, zero point, or codebook");
+        const std::vector<std::int64_t> parameter_shape = spec.ParameterShape();
+        std::vector<float> scale_values;
+        float inv = 1.0f;
+        if (spec.scheme == "mlx-nvfp4/v1")
+        {
+            const IRTensor &scale_tensor = detail::Parameter(
+                parameters, spec.scale_value_id, "scale");
+            detail::RequireParameterShape(scale_tensor, DataType::kFloat8E4M3FN,
+                                          parameter_shape, "scale");
+            if (scale_tensor.data.size() !=
+                static_cast<std::size_t>(scale_tensor.Numel()))
+                throw QuantizationError("FP8 scale payload size mismatch");
+            scale_values.resize(static_cast<std::size_t>(scale_tensor.Numel()));
+            for (std::size_t i = 0; i < scale_values.size(); ++i)
+            {
+                const auto bits =
+                    static_cast<std::uint8_t>(scale_tensor.data[i]);
+                if ((bits & 0x7Fu) == 0x7Fu)
+                    throw QuantizationError(
+                        "FP8 E4M3 scale bytes must not encode NaN");
+                const float decoded =
+                    DecodeFloat8(bits, DataType::kFloat8E4M3FN);
+                if (!std::isfinite(decoded))
+                    throw QuantizationError(
+                        "FP8 E4M3 scale values must be finite");
+                scale_values[i] = decoded;
+            }
+            if (spec.has_global_scale)
+            {
+                const IRTensor &global_tensor = detail::Parameter(
+                    parameters, spec.global_scale_value_id, "global scale");
+                detail::RequireParameterShape(global_tensor, DataType::kFloat32,
+                                              {}, "global scale");
+                if (global_tensor.data.size() != sizeof(float))
+                    throw QuantizationError(
+                        "global scale must be a float32 scalar");
+                const std::vector<float> global = global_tensor.AsFloat32();
+                if (global.size() != 1 || !std::isfinite(global[0]))
+                    throw QuantizationError(
+                        "global scale must be a finite float32 scalar");
+                const float divisor = 448.0f * 6.0f;
+                inv = global[0] / divisor;
+            }
+        }
+        else
+        {
+            if (spec.has_global_scale)
+                throw QuantizationError(
+                    "global scale is only supported for mlx-nvfp4/v1");
+            const IRTensor &scale_tensor = detail::Parameter(
+                parameters, spec.scale_value_id, "scale");
+            detail::RequireParameterShape(scale_tensor, DataType::kUInt8,
+                                          parameter_shape, "scale");
+            if (scale_tensor.data.size() !=
+                static_cast<std::size_t>(scale_tensor.Numel()))
+                throw QuantizationError("E8M0 scale payload size mismatch");
+            scale_values.resize(static_cast<std::size_t>(scale_tensor.Numel()));
+            for (std::size_t i = 0; i < scale_values.size(); ++i)
+            {
+                scale_values[i] = DecodeE8M0(
+                    static_cast<std::uint8_t>(scale_tensor.data[i]));
+            }
+        }
+        std::vector<std::int64_t> coordinates;
+        std::vector<float> out(static_cast<std::size_t>(count));
+        if (spec.scheme == "mlx-mxfp8/v1")
+        {
+            if (codes.data.size() != static_cast<std::size_t>(count))
+                throw QuantizationError("FP8 codes payload size mismatch");
+            for (std::int64_t i = 0; i < count; ++i)
+            {
+                const auto bits = static_cast<std::uint8_t>(
+                    codes.data[static_cast<std::size_t>(i)]);
+                const float decoded =
+                    DecodeFloat8(bits, DataType::kFloat8E4M3FN);
+                if (!std::isfinite(decoded))
+                    throw QuantizationError(
+                        "FP8 E4M3 codes must decode to finite values");
+                const std::size_t parameter_index =
+                    detail::ParameterIndexForFlatIndex(
+                        spec, i, parameter_shape, coordinates);
+                const float value = decoded * scale_values[parameter_index];
+                detail::RequireFiniteResult(value);
+                out[static_cast<std::size_t>(i)] = value;
+            }
+        }
+        else
+        {
+            const std::vector<std::int32_t> raw = detail::DecodeCodes(codes);
+            for (std::int64_t i = 0; i < count; ++i)
+            {
+                const std::int32_t code = raw[static_cast<std::size_t>(i)];
+                if (code < 0 || code > 15)
+                    throw QuantizationError("FP4 codes outside storage range");
+                const float fp4 = FP4_E2M1_TABLE[static_cast<std::size_t>(code)];
+                const std::size_t parameter_index =
+                    detail::ParameterIndexForFlatIndex(
+                        spec, i, parameter_shape, coordinates);
+                float value;
+                if (spec.scheme == "mlx-nvfp4/v1" && spec.has_global_scale)
+                {
+                    const float scaled = scale_values[parameter_index] * inv;
+                    value = fp4 * scaled;
+                }
+                else
+                {
+                    value = fp4 * scale_values[parameter_index];
+                }
+                detail::RequireFiniteResult(value);
+                out[static_cast<std::size_t>(i)] = value;
+            }
         }
         return out;
     }

@@ -1,0 +1,213 @@
+{
+  "format": "inferref-testcase",
+  "format_version": "0.4",
+  "name": "mlx-nvfp4-g16-global-zero",
+  "origin": {
+    "region": "quantization/reference/v1"
+  },
+  "reproducible": true,
+  "inputs": [
+    {
+      "name": "weight",
+      "value_id": 100,
+      "payload": "inputs/weight.irtensor",
+      "role": "parameter",
+      "qualified_name": "weight",
+      "dtype": "uint4",
+      "shape": [
+        2,
+        32
+      ],
+      "stride": [
+        32,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 100,
+      "storage_version": 0,
+      "quantization": {
+        "format": "inferref-quantization",
+        "format_version": "1.0",
+        "scheme": "mlx-nvfp4/v1",
+        "storage_dtype": "uint4",
+        "logical_shape": [
+          2,
+          32
+        ],
+        "scale_value_id": 10,
+        "zero_point_value_id": null,
+        "global_scale_value_id": 14,
+        "granularity": "per_group",
+        "axis": 1,
+        "group_size": 16,
+        "compute_dtype": "float32",
+        "rounding": "nearest_even",
+        "saturation": "clamp"
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "name": "y",
+      "value_id": 101,
+      "payload": "reference/y.irtensor",
+      "dtype": "float32",
+      "shape": [
+        2,
+        32
+      ],
+      "stride": [
+        32,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 101,
+      "storage_version": 0
+    }
+  ],
+  "nodes": [],
+  "values": [
+    {
+      "id": 100,
+      "dtype": "uint4",
+      "shape": [
+        2,
+        32
+      ],
+      "stride": [
+        32,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 100,
+      "storage_version": 0,
+      "quantization": {
+        "format": "inferref-quantization",
+        "format_version": "1.0",
+        "scheme": "mlx-nvfp4/v1",
+        "storage_dtype": "uint4",
+        "logical_shape": [
+          2,
+          32
+        ],
+        "scale_value_id": 10,
+        "zero_point_value_id": null,
+        "global_scale_value_id": 14,
+        "granularity": "per_group",
+        "axis": 1,
+        "group_size": 16,
+        "compute_dtype": "float32",
+        "rounding": "nearest_even",
+        "saturation": "clamp"
+      },
+      "role": "parameter",
+      "qualified_name": "weight",
+      "producer": null
+    },
+    {
+      "id": 101,
+      "dtype": "float32",
+      "shape": [
+        2,
+        32
+      ],
+      "stride": [
+        32,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 101,
+      "storage_version": 0,
+      "role": "output",
+      "qualified_name": "y",
+      "producer": null
+    },
+    {
+      "id": 10,
+      "dtype": "float8_e4m3fn",
+      "shape": [
+        2,
+        2
+      ],
+      "stride": [
+        2,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 10,
+      "storage_version": 0,
+      "role": "parameter",
+      "qualified_name": "v10",
+      "producer": null
+    },
+    {
+      "id": 14,
+      "dtype": "float32",
+      "shape": [],
+      "stride": [],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 14,
+      "storage_version": 0,
+      "role": "parameter",
+      "qualified_name": "v14",
+      "producer": null
+    }
+  ],
+  "quantization_parameters": [
+    {
+      "value_id": 10,
+      "name": "v10",
+      "payload": "quantization_parameters/v10.irtensor",
+      "dtype": "float8_e4m3fn",
+      "shape": [
+        2,
+        2
+      ],
+      "stride": [
+        2,
+        1
+      ],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 10,
+      "storage_version": 0
+    },
+    {
+      "value_id": 14,
+      "name": "v14",
+      "payload": "quantization_parameters/v14.irtensor",
+      "dtype": "float32",
+      "shape": [],
+      "stride": [],
+      "storage_offset": 0,
+      "contiguous": true,
+      "runtime_object_id": null,
+      "storage_id": 14,
+      "storage_version": 0
+    }
+  ],
+  "requirements": {
+    "dtypes": [
+      "float32",
+      "float8_e4m3fn",
+      "uint4"
+    ],
+    "max_rank": 2,
+    "features": [
+      "quantization/mlx-nvfp4/v1/per_group"
+    ]
+  }
+}

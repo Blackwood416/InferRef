@@ -16,6 +16,8 @@ from inferref.quantization.spec import (
     FP8_SCHEMES,
     LUT_SCHEMES,
     MLX_AFFINE_SCHEMES,
+    MLX_MICROSCALING_SCALE_DTYPES,
+    MLX_MICROSCALING_SCHEMES,
     QuantizationError,
     QuantizationSpec,
 )
@@ -37,6 +39,31 @@ def _tensor(value: TensorView, dtype: str, shape: tuple[int, ...], label: str) -
     if not isinstance(data, np.ndarray) or data.dtype != numpy_dtype_for(dtype) or data.shape != shape:
         raise QuantizationError(f"{label} carrier dtype/shape does not match its metadata")
     return data
+
+
+#: Exact FP4 E2M1 code table; code 8 is signed zero (``-0.0``).
+FP4_E2M1_TABLE: tuple[float, ...] = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
+_FP4_E2M1_ARRAY = np.asarray(FP4_E2M1_TABLE, dtype=np.float32)
+
+
+def decode_e8m0_scale(raw: np.ndarray) -> np.ndarray:
+    """Decode OCP E8M0 scale bytes to exact float32 values.
+
+    ``0xFF`` is the E8M0 NaN encoding and fails closed. ``e == 0`` is the
+    exact float32 subnormal ``2**-127`` (bits ``0x00400000``); ``1..254`` are
+    ``uint32(e) << 23`` reinterpreted as float32.
+    """
+    array = np.asarray(raw)
+    if array.dtype != np.dtype("uint8"):
+        raise QuantizationError("E8M0 scale bytes must be a uint8 array")
+    if np.any(array == 0xFF):
+        raise QuantizationError("E8M0 scale byte 0xFF (NaN) is not allowed")
+    bits = (array.astype(np.uint32) << np.uint32(23)).astype(np.uint32)
+    bits = np.where(array == 0, np.uint32(0x00400000), bits).astype(np.uint32)
+    return bits.view(np.float32).reshape(array.shape)
 
 
 def _parameter(
@@ -83,6 +110,10 @@ def _parameters(
         raise QuantizationError("scaled FP8 is not affine quantization")
     if spec.scheme in MLX_AFFINE_SCHEMES:
         raise QuantizationError("MLX affine quantization requires dequantize_mlx_affine")
+    if spec.scheme in MLX_MICROSCALING_SCHEMES:
+        raise QuantizationError(
+            "MLX microscaling quantization requires dequantize_mlx_microscaling"
+        )
     scale = _parameter(values, spec.scale_value_id, "float32", spec.parameter_shape, "scale")
     if not np.all(np.isfinite(scale) & (scale > 0)):
         raise QuantizationError("scale values must be finite and strictly positive")
@@ -206,6 +237,103 @@ def dequantize_mlx_affine(
     return result
 
 
+def _mlx_microscaling_parameters(
+    spec: QuantizationSpec, values: Mapping[int, TensorView],
+) -> tuple[np.ndarray, np.float32 | None]:
+    """Validate microscaling scales and return ``(expanded_scale, inv_or_None)``."""
+    if not isinstance(spec, QuantizationSpec):
+        raise QuantizationError("spec must be a validated QuantizationSpec")
+    if spec.scheme not in MLX_MICROSCALING_SCHEMES:
+        raise QuantizationError("MLX microscaling requires a microscaling scheme")
+    inv: np.float32 | None = None
+    if spec.scheme == "mlx-nvfp4/v1":
+        scale_bytes = _parameter(
+            values,
+            spec.scale_value_id,
+            MLX_MICROSCALING_SCALE_DTYPES[spec.scheme],
+            spec.parameter_shape,
+            "scale",
+        )
+        if np.any((scale_bytes & 0x7F) == 0x7F):
+            raise QuantizationError("FP8 E4M3 scale bytes must not encode NaN")
+        scale = float8_bytes_to_float32(scale_bytes, "float8_e4m3fn")
+        if not np.all(np.isfinite(scale)):
+            raise QuantizationError("FP8 E4M3 scale values must be finite")
+        if spec.global_scale_value_id is not None:
+            global_scale = _parameter(
+                values, spec.global_scale_value_id, "float32", (), "global scale"
+            )
+            if not np.isfinite(global_scale):
+                raise QuantizationError(
+                    "global scale must be a finite float32 scalar"
+                )
+            inv = np.float32(
+                np.float32(global_scale) / np.float32(448.0 * 6.0)
+            )
+    else:
+        if spec.global_scale_value_id is not None:
+            raise QuantizationError(
+                "global scale is only supported for mlx-nvfp4/v1"
+            )
+        scale_bytes = _parameter(
+            values,
+            spec.scale_value_id,
+            MLX_MICROSCALING_SCALE_DTYPES[spec.scheme],
+            spec.parameter_shape,
+            "scale",
+        )
+        if np.any(scale_bytes == 0xFF):
+            raise QuantizationError("E8M0 scale byte 0xFF (NaN) is not allowed")
+        scale = decode_e8m0_scale(scale_bytes)
+    return np.asarray(_expand(scale, spec), dtype=np.float32), inv
+
+
+def dequantize_mlx_microscaling(
+    codes: TensorView, spec: QuantizationSpec, *, values: Mapping[int, TensorView],
+) -> np.ndarray:
+    """Dequantize MLX microscaling weights to float32 bit-exactly.
+
+    ``mxfp4``/``mxfp8`` use OCP E8M0 scales; ``nvfp4`` uses FP8 E4M3 scales
+    and an optional scalar float32 ``global_scale``. With ``global_scale`` the
+    arithmetic order is ``fp4 * (scale * float32(global_scale / 2688))``,
+    matching ``mx.dequantize(..., dtype=mx.float32)`` bit-for-bit.
+    """
+    if (
+        not isinstance(spec, QuantizationSpec)
+        or spec.scheme not in MLX_MICROSCALING_SCHEMES
+    ):
+        raise QuantizationError(
+            "dequantize_mlx_microscaling requires an MLX microscaling scheme"
+        )
+    raw = _tensor(codes, spec.storage_dtype, spec.logical_shape, "codes")
+    scale, inv = _mlx_microscaling_parameters(spec, values)
+    low, high = spec.code_range
+    if np.any(raw < low) or np.any(raw > high):
+        raise QuantizationError("codes outside storage range")
+    if spec.scheme == "mlx-mxfp8/v1":
+        decoded = float8_bytes_to_float32(raw, "float8_e4m3fn")
+        if not np.all(np.isfinite(decoded)):
+            raise QuantizationError("FP8 E4M3 codes must decode to finite values")
+    else:
+        decoded = _FP4_E2M1_ARRAY[raw]
+    try:
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            if inv is not None:
+                scaled = np.asarray(scale * inv, dtype=np.float32)
+                result = np.asarray(decoded * scaled, dtype=np.float32)
+            else:
+                result = np.asarray(decoded * scale, dtype=np.float32)
+    except FloatingPointError:
+        raise QuantizationError(
+            "MLX microscaling dequantization overflow in float32"
+        ) from None
+    if not np.all(np.isfinite(result)):
+        raise QuantizationError(
+            "MLX microscaling dequantization produced nonfinite float32"
+        )
+    return result
+
+
 def _fp8_parameters(spec: QuantizationSpec, values: Mapping[int, TensorView]) -> np.ndarray:
     if not isinstance(spec, QuantizationSpec):
         raise QuantizationError("spec must be a validated QuantizationSpec")
@@ -302,6 +430,8 @@ def validate_parameters(spec, values):
         return _fp8_parameters(spec, values)
     if spec.scheme in MLX_AFFINE_SCHEMES:
         return _mlx_parameters(spec, values)
+    if spec.scheme in MLX_MICROSCALING_SCHEMES:
+        return _mlx_microscaling_parameters(spec, values)
     return _parameters(spec, values)
 
 
@@ -317,6 +447,8 @@ def dequantize(codes, spec, *, values):
         return dequantize_fp8(codes, spec, values=values)
     if spec.scheme in MLX_AFFINE_SCHEMES:
         return dequantize_mlx_affine(codes, spec, values=values)
+    if spec.scheme in MLX_MICROSCALING_SCHEMES:
+        return dequantize_mlx_microscaling(codes, spec, values=values)
     return dequantize_affine(codes, spec, values=values)
 
 
@@ -332,6 +464,10 @@ def quantize_affine(
         raise QuantizationError("spec must be a validated QuantizationSpec")
     if spec.scheme in MLX_AFFINE_SCHEMES:
         raise QuantizationError("quantize_affine is not defined for MLX affine schemes")
+    if spec.scheme in MLX_MICROSCALING_SCHEMES:
+        raise QuantizationError(
+            "quantize_affine is not defined for MLX microscaling schemes"
+        )
     scale, zero = _parameters(spec, values)
     source = _float32(source, spec.logical_shape, "source")
     with np.errstate(over="ignore", invalid="raise", divide="raise", under="ignore"):
@@ -518,6 +654,7 @@ def linear_int4_reference(
         or spec.scheme == "nf4/v1"
         or spec.scheme in LUT_SCHEMES
         or spec.scheme in MLX_AFFINE_SCHEMES
+        or spec.scheme in MLX_MICROSCALING_SCHEMES
     ):
         raise QuantizationError("W4A16 requires explicit affine int4 or uint4 weights")
     return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="float16")
@@ -540,6 +677,7 @@ def linear_int4_bf16_reference(
         or spec.scheme == "nf4/v1"
         or spec.scheme in LUT_SCHEMES
         or spec.scheme in MLX_AFFINE_SCHEMES
+        or spec.scheme in MLX_MICROSCALING_SCHEMES
     ):
         raise QuantizationError("W4A16 bf16 requires explicit affine int4 or uint4 weights")
     return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="bfloat16")
@@ -677,6 +815,69 @@ def mlx_affine_linear_w8a16_bf16(inputs, weights, spec, *, values):
     )
 
 
+def _require_mlx_microscaling_scheme(spec, expected_scheme: str, label: str) -> None:
+    if not isinstance(spec, QuantizationSpec):
+        raise QuantizationError(f"{label} requires an explicit QuantizationSpec")
+    if spec.scheme != expected_scheme:
+        raise QuantizationError(
+            f"{label} requires {expected_scheme}, got {spec.scheme!r}"
+        )
+
+
+def mlx_mxfp4_linear_w4a16(inputs, weights, spec, *, values):
+    """MLX mxfp4 W4A16: float16 I/O, float32 dequant/matmul, one cast."""
+    _require_mlx_microscaling_scheme(spec, "mlx-mxfp4/v1", "MLX mxfp4 W4A16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="float16",
+        label="MLX mxfp4 W4A16",
+    )
+
+
+def mlx_mxfp4_linear_w4a16_bf16(inputs, weights, spec, *, values):
+    """MLX mxfp4 W4A16 bf16 I/O with one nearest-even output cast."""
+    _require_mlx_microscaling_scheme(spec, "mlx-mxfp4/v1", "MLX mxfp4 W4A16 bf16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="bfloat16",
+        label="MLX mxfp4 W4A16 bf16",
+    )
+
+
+def mlx_mxfp8_linear_w8a16(inputs, weights, spec, *, values):
+    """MLX mxfp8 W8A16: float16 I/O, float32 dequant/matmul, one cast."""
+    _require_mlx_microscaling_scheme(spec, "mlx-mxfp8/v1", "MLX mxfp8 W8A16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="float16",
+        label="MLX mxfp8 W8A16",
+    )
+
+
+def mlx_mxfp8_linear_w8a16_bf16(inputs, weights, spec, *, values):
+    """MLX mxfp8 W8A16 bf16 I/O with one nearest-even output cast."""
+    _require_mlx_microscaling_scheme(spec, "mlx-mxfp8/v1", "MLX mxfp8 W8A16 bf16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="bfloat16",
+        label="MLX mxfp8 W8A16 bf16",
+    )
+
+
+def mlx_nvfp4_linear_w4a16(inputs, weights, spec, *, values):
+    """MLX nvfp4 W4A16: float16 I/O, float32 dequant/matmul, one cast."""
+    _require_mlx_microscaling_scheme(spec, "mlx-nvfp4/v1", "MLX nvfp4 W4A16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="float16",
+        label="MLX nvfp4 W4A16",
+    )
+
+
+def mlx_nvfp4_linear_w4a16_bf16(inputs, weights, spec, *, values):
+    """MLX nvfp4 W4A16 bf16 I/O with one nearest-even output cast."""
+    _require_mlx_microscaling_scheme(spec, "mlx-nvfp4/v1", "MLX nvfp4 W4A16 bf16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="bfloat16",
+        label="MLX nvfp4 W4A16 bf16",
+    )
+
+
 #: Consistent ``linear_<scheme>_reference`` aliases for the MLX helpers.
 linear_mlx_affine_w2a16_reference = mlx_affine_linear_w2a16
 linear_mlx_affine_w2a16_bf16_reference = mlx_affine_linear_w2a16_bf16
@@ -690,6 +891,12 @@ linear_mlx_affine_w6a16_reference = mlx_affine_linear_w6a16
 linear_mlx_affine_w6a16_bf16_reference = mlx_affine_linear_w6a16_bf16
 linear_mlx_affine_w8a16_reference = mlx_affine_linear_w8a16
 linear_mlx_affine_w8a16_bf16_reference = mlx_affine_linear_w8a16_bf16
+linear_mlx_mxfp4_w4a16_reference = mlx_mxfp4_linear_w4a16
+linear_mlx_mxfp4_w4a16_bf16_reference = mlx_mxfp4_linear_w4a16_bf16
+linear_mlx_mxfp8_w8a16_reference = mlx_mxfp8_linear_w8a16
+linear_mlx_mxfp8_w8a16_bf16_reference = mlx_mxfp8_linear_w8a16_bf16
+linear_mlx_nvfp4_w4a16_reference = mlx_nvfp4_linear_w4a16
+linear_mlx_nvfp4_w4a16_bf16_reference = mlx_nvfp4_linear_w4a16_bf16
 
 
 def _linear_reduced_precision(inputs, weights, spec, *, values, dtype, label="W4A16"):

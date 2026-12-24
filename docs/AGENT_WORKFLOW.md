@@ -88,6 +88,18 @@ so pass explicit `bits`/`group_size` from `config.json`. `read_safetensors`
 validates offsets for all standard safetensors dtypes while only requiring
 supported dtypes on selected tensors.
 
+MLX microscaling quantization adds schemes `mlx-mxfp4/v1` (`uint4`,
+`group_size=32`, E8M0 `uint8` scales), `mlx-mxfp8/v1` (`float8_e4m3fn`,
+`group_size=32`, E8M0 `uint8` scales), and `mlx-nvfp4/v1` (`uint4`,
+`group_size=16`, `float8_e4m3fn` scales, optional scalar `float32`
+`global_scale_value_id`). All three require `per_group` granularity, exact
+divisibility along `axis`, no bias/zero point/codebook, and fail closed on
+E8M0 `0xFF` or FP8 E4M3 NaN. The 6 built-in contracts are
+`linear/mlx-mxfp4-w4a16/v1`, `linear/mlx-mxfp4-w4a16-bf16/v1`,
+`linear/mlx-mxfp8-w8a16/v1`, `linear/mlx-mxfp8-w8a16-bf16/v1`,
+`linear/mlx-nvfp4-w4a16/v1`, and `linear/mlx-nvfp4-w4a16-bf16/v1` with
+capability `quantization/mlx-microscaling/v1`.
+
 ## 3. Discover the protocol
 
 ```bash
