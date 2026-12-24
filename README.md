@@ -55,7 +55,7 @@ Implements [InferRef_SPEC.md](https://github.com/Blackwood416/InferRef/blob/main
 
 ## Install
 
-InferRef 0.14.3 is the current release. InferRef is available on
+InferRef 0.15.0 is the current release. InferRef is available on
 [PyPI](https://pypi.org/project/inferref/) for Python
 3.10 or newer:
 
@@ -111,7 +111,7 @@ the PyPI wheel or sdist.
 
 The Trace IR represents `bool`, signed/unsigned 8/16/32/64-bit integers,
 `float16`, `bfloat16`, `float32`, `float64`, `complex64`, and `complex128`.
-The 0.13.x and 0.14.x lines support native `float8_e4m3fn` and `float8_e5m2` payloads
+The 0.13.x, 0.14.x and 0.15.x lines support native `float8_e4m3fn` and `float8_e5m2` payloads
 with numpy-only and dependency-free C++ decoding. FP8 comparison uses decoded
 values with exact tolerances by default; adapters must explicitly declare the
 exact FP8 dtype. FNUZ variants are not supported.
@@ -179,7 +179,73 @@ completes the family across all MLX affine bit widths:
   `mlx-affine-importer[:prefix]` origin and a v0.4 testcase with the matching
   contract.
 
-No wire format or format-version bump is required for MLX affine.
+0.15 adds MLX microscaling quantization and MoE `QuantizedSwitchLinear`:
+
+- **Three microscaling schemes**: `mlx-mxfp4/v1` (FP4 E2M1 codes, OCP E8M0
+group-32 scales, `uint4` storage, `uint8` scales), `mlx-mxfp8/v1` (FP8 E4M3
+weights, E8M0 group-32 scales, `float8_e4m3fn` storage, `uint8` scales) and
+`mlx-nvfp4/v1` (FP4 E2M1 codes, FP8 E4M3 group-16 scales, `uint4` storage,
+`float8_e4m3fn` scales, optional scalar `float32` `global_scale_value_id`).
+All require `per_group` granularity with exact divisibility, reject
+bias/zero-point/codebook/block shape, and fail closed on E8M0 `0xFF`, FP8
+E4M3 NaN (`0x7F`/`0xFF`), non-finite `global_scale` or invalid group size.
+With nvfp4 `global_scale` the reference uses
+`inv = float32(global_scale / (448 * 6))` and `fp4 * (scale * inv)` bit-exactly
+against MLX 0.33.0. `global_scale_value_id` is emitted only when set on
+`mlx-nvfp4/v1`; existing descriptors remain byte-identical. Microscaling
+reuses frozen wire dtypes `uint4` (19), `float8_e4m3fn` (16) and `uint8` (6)
+with no wire or version bump;
+- **6 linear contracts** `linear/mlx-{mxfp4-w4a16,mxfp8-w8a16,nvfp4-w4a16}{,-bf16}/v1`
+with capability `quantization/mlx-microscaling/v1` and per-scheme tokens
+`quantization/mlx-{mxfp4,mxfp8,nvfp4}/v1/per_group`, plus
+`FP4_E2M1_TABLE`, `decode_e8m0_scale`, `dequantize_mlx_microscaling`, the six
+`mlx_{mxfp4,mxfp8,nvfp4}_linear_w{4,8,4}a16{,_bf16}` helpers and matching
+`linear_mlx_*_reference` aliases (lazy exports from `inferref.quantization`);
+- **18 MoE contracts** `moe/mlx-switch-linear-affine-w{2,3,4,5,6,8}a16{,-bf16}/v1`
+and `moe/mlx-switch-linear-{mxfp4-w4a16,mxfp8-w8a16,nvfp4-w4a16}{,-bf16}/v1`
+with feature `moe/mlx-switch-linear/v1` (built-in contracts 39 -> 57).
+`switch_linear_mlx_reference` dequantizes only active experts in float32,
+supports broadcast integer indices, an optional per-expert float32 bias and a
+single final `float16`/`bfloat16` rounding;
+- **offline importer** `import_mlx_microscaling_weight` and
+`import_mlx_microscaling_linear_testcase` for raw NumPy arrays or safetensors
+`<prefix>.weight` + `<prefix>.scales` (no `biases` tensor required), writing
+`v0.4` testcases with native scale wire dtypes, optional nvfp4 `global_scale`,
+stable `mlx-microscaling-importer[:prefix]` origin and distinct value IDs;
+- **MLX frontend** support in `compile_mlx_step_trace` for `mxfp4`/`mxfp8`/
+`nvfp4` `QuantizedLinear` and affine+microscaling `QuantizedSwitchLinear`
+leaves (explicit class name, 3D `[experts, out_features, in_features]`
+weights with `axis=2`, every dynamic input preserved with weight last,
+optional nvfp4 `global_scale` attribute, no biases for microscaling,
+fail-closed guards; `QuantizedEmbedding` remains affine-only);
+- **C++ parity** in `quantization.hpp` (exact E8M0 decode including `e == 0`
+-> `2**-127`, `FP4_E2M1_TABLE`, nvfp4 `global_scale` arithmetic,
+`IsMlxMicroscalingScheme`/`IsMlxMicroscaling()`, `has_global_scale`/
+`global_scale_value_id`) and `testcase.hpp` microscaling parameter validation,
+with selftest and 6 new deterministic golden cases (110 total).
+
+Known MLX 0.33.0 notes: `nn.QuantizedLinear.__call__` does not forward a
+module `global_scale` attribute to `quantized_matmul` (InferRef captures it
+and emits the descriptor/parameter; forward parity is verified against direct
+`mx.quantized_matmul(..., global_scale=...)`/`mx.dequantize`); CPU
+`mx.gather_qmm` rejects `global_scale`, so real-MLX nvfp4 global-scale MoE
+parity uses a dequantize + gather/matmul path; there is no upstream
+`nn.QuantizedSwitchLinear`, so the frontend recognizes the explicit class name
+via duck typing; E8M0 byte 254 (`2**127`) can overflow float32 for nonzero
+codes and fails closed in InferRef while MLX yields `inf` (E8M0 `0xFF` is
+rejected as NaN); built-in MoE contracts take `("x", "indices", "weight")`
+with no bias input, while `switch_linear_mlx_reference` accepts an optional
+unquantized float32 bias; real MLX `float8_e4m3fn` scales are stored as `U8`
+raw bytes in safetensors and selected `F8_E4M3` scale entries fail closed;
+`mlx-lm` `QuantizedSwitchLinear(global_scale=True)` uses per-expert shape
+`(E,)` and fails closed because `mlx-nvfp4/v1` requires scalar `()` (while
+`nn.quantize(..., mode="nvfp4")` on `mlx-lm` MoE sets `global_scale=None` and
+is captured); and unquantized `mlx_lm` `SwitchLinear` has no
+`bits`/`group_size`/`mode` so it is not recognized as a switch-linear leaf
+(pre-existing).
+
+No wire format or format-version bump is required for MLX affine or
+microscaling.
 
 Explicit affine INT8 descriptors carry scale/zero-point semantics through
 trace extraction, adapter preflight, comparison, Agent, Suite and Alignment.
@@ -194,6 +260,18 @@ Unknown profiles and deeper nesting are rejected. See the
 [real-checkpoint audit](https://github.com/Blackwood416/InferRef/blob/main/examples/quantization/README.md#real-bitsandbytes-quantstate-and-double-quantization)
 and the
 [quantization implementation plan](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_Quantization.md).
+
+**0.15.0 scope:** MLX microscaling quantization (`mlx-mxfp4/v1`,
+`mlx-mxfp8/v1`, `mlx-nvfp4/v1`) across the Python reference, 6 linear
+contracts, C++ header, offline importer and frontend; first-class MoE
+`QuantizedSwitchLinear` reference, 18 contracts and frontend capture; and
+`compile_mlx_step_trace` microscaling/MoE support. Wire formats are unchanged
+from 0.14.3. See the
+[0.15.0 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.15.0.md),
+[0.15 specification](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_0.15_MLX_Microscaling_and_MoE.md),
+[contract freeze](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_0.15_MLX_Microscaling_and_MoE_Contract.md)
+and
+[execution plan](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_0.15_Execution_Plan.md).
 
 **0.14.x scope:** MLX affine quantization ABI, contracts and C++ parity for
 all bit widths `{2,3,4,5,6,8}`; the offline MLX importer; the optional
@@ -220,9 +298,11 @@ parity. Wire formats are unchanged from 0.13.2. See the
 and the
 [0.14.0 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.14.0.md).
 
-The 0.13.x and 0.14.x packages provide a standalone, numpy-only quantization reference
-API (`inferref.quantization`) for affine INT8/INT4/UINT4, MLX affine uint2/3/4/5/6/8,
-NF4, LUT, scaled FP8, and W8A8 dequantization and float32 Linear evaluation. Try
+The 0.13.x, 0.14.x and 0.15.x packages provide a standalone, numpy-only
+quantization reference API (`inferref.quantization`) for affine INT8/INT4/UINT4,
+MLX affine uint2/3/4/5/6/8, MLX microscaling mxfp4/mxfp8/nvfp4, NF4, LUT,
+scaled FP8, MoE switch-linear, and W8A8 dequantization and float32 Linear
+evaluation. Try
 `python examples/quantization/int8_reference.py`. For a complete torch-free
 trace → testcase → independent engine workflow, including injected-error
 debugging, see the [INT8 Linear example](https://github.com/Blackwood416/InferRef/blob/main/examples/quantization/README.md).
@@ -255,11 +335,18 @@ hierarchy; `granularity="module"` emits `WholeModel` plus flat leaf modules
 only, skipping intermediate container spans. `QuantizedLinear` and
 `QuantizedEmbedding` leaves automatically attach an MLX affine descriptor for
 all six bit widths `{2,3,4,5,6,8}` (mapping to `mlx-affine-uint{bits}/v1` with
-`uint2`/`uint4` packed or `uint8` storage) and fail closed on invalid bit
-width, group size, mode or missing attributes. Since
+`uint2`/`uint4` packed or `uint8` storage), and `QuantizedLinear` also accepts
+`mxfp4`, `mxfp8` and `nvfp4` microscaling modes (`mlx-mxfp4/v1`,
+`mlx-mxfp8/v1`, `mlx-nvfp4/v1`), failing closed on invalid bit width, group
+size, mode or missing attributes. `QuantizedSwitchLinear` leaves capture 3D
+`[experts, out_features, in_features]` affine and microscaling weights with
+`axis=2`, preserve every dynamic input (`x`, expert `indices`, ...) with the
+weight last, and capture an optional nvfp4 `global_scale` module attribute as
+a scalar `float32` parameter; microscaling leaves reject non-`None` `biases`
+and invalid scale/code bytes. `QuantizedEmbedding` is affine-only. Since
 0.14.2 tied embeddings that call `embed_tokens.as_linear(h)` capture the final
 projection as a distinct `LMHead`/`QuantizedLinear` leaf reusing the embedding
-quantization, and multi-input or non-2D (MoE expert-stack) quantized leaves
+quantization, and unrecognized multi-input or wrong-rank quantized leaves
 fail closed instead of dropping inputs. A quantized trace uses
 `format_version` `1.0`; a plain trace uses `0.1`.
 `trace_mlx_lm_step(model, prompt_tokens, *, cache=None, output_dir, ...)` is an
@@ -271,11 +358,17 @@ integer sequence); 1D/empty sequences and non-2D arrays fail closed. The
 POSIX-only `resource` module. See
 [Reference-mode guidance](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_0.14_MLX_Affine_Contract.md#12-reference-mode-guidance-added-0142)
 for when to compare against the FP32 Mathematical Reference versus a live MLX
-trace and how to calibrate tolerances for fused kernels. Known limitations:
-the frontend is module/region-level only (no op-level `mlx.core` tracing);
-dedicated MoE quantized ops are deferred to 0.15; plain non-quantized leaf
-weights are not interned as parameter values (only `QuantizedLinear`/
-`QuantizedEmbedding` weights/scales/biases and quantized leaf parameters).
+trace and how to calibrate tolerances for fused kernels. Known limitations: the frontend is module/region-level only (no op-level
+`mlx.core` tracing); plain non-quantized leaf weights are not interned as
+parameter values (only `QuantizedLinear`/`QuantizedEmbedding`/
+`QuantizedSwitchLinear` weights/scales/biases and quantized leaf parameters);
+MLX 0.33.0 has no upstream `nn.QuantizedSwitchLinear`, so the explicit class
+name is recognized via duck typing; `mlx-lm` `QuantizedSwitchLinear` with
+`global_scale=True` exposes per-expert shape `(E,)` and fails closed because
+`mlx-nvfp4/v1` requires scalar `()`; unquantized `mlx_lm` `SwitchLinear` is not
+recognized as a switch-linear leaf; and MLX 0.33.0 `nn.QuantizedLinear.__call__`
+does not forward a module `global_scale` attribute to `quantized_matmul` (the
+trace still captures the attribute and emits the descriptor/parameter).
 
 ### Trace and compare
 
@@ -492,7 +585,7 @@ duplicating their content. Release builds also attach
 working outside a source checkout:
 
 ```powershell
-tar -xzf inferref-skill-0.14.3.tar.gz -C "$HOME\.codex\skills"
+tar -xzf inferref-skill-0.15.0.tar.gz -C "$HOME\.codex\skills"
 ```
 
 ### Blind Agent repair evaluation

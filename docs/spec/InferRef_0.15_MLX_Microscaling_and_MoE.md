@@ -1,6 +1,7 @@
 # InferRef 0.15.0 Specification — MLX Microscaling Formats (`mxfp4` / `mxfp8` / `nvfp4`) & MoE `QuantizedSwitchLinear`
 
-- **Status**: Draft Specification (Target Release: `0.15.0`)
+- **Status**: Implemented in `0.15.0` (released 2026-12-24)
+- **Release notes**: [InferRef 0.15.0](../releases/0.15.0.md)
 - **Implementation freeze**: [InferRef_0.15_MLX_Microscaling_and_MoE_Contract.md](InferRef_0.15_MLX_Microscaling_and_MoE_Contract.md) and [execution plan](InferRef_0.15_Execution_Plan.md)
 - **Baseline**: InferRef `0.14.3` (complete MLX Affine `2/3/4/5/6/8-bit`, `FORMAT_VERSION = "0.1"`, `QUANTIZED_FORMAT_VERSION = "1.0"`, `QUANTIZED_TESTCASE_VERSION = "0.4"`, `PACKED_TENSOR_FORMAT_VERSION = 2`)
 - **Primary Motivation**:

@@ -58,13 +58,19 @@ emits `WholeModel` plus flat leaf modules only. It is module/region-level only
 and automatically attaches MLX affine descriptors to
 `QuantizedLinear`/`QuantizedEmbedding` leaves for all six MLX affine bit widths
 (`2/3/4/5/6/8`-bit, storage `uint2` packed for 2-bit, `uint4` packed for 4-bit,
-and `uint8` for 3/5/6/8-bit). Tied embeddings that call
-`embed_tokens.as_linear(h)` capture the projection as a distinct
+and `uint8` for 3/5/6/8-bit). `QuantizedLinear` also accepts microscaling modes
+`mxfp4`, `mxfp8` and `nvfp4` (`mlx-mxfp4/v1`, `mlx-mxfp8/v1`,
+`mlx-nvfp4/v1`); `QuantizedEmbedding` remains affine-only. Tied embeddings that
+call `embed_tokens.as_linear(h)` capture the projection as a distinct
 `LMHead`/`QuantizedLinear` leaf reusing the embedding quantization.
-`QuantizedSwitchLinear` leaves capture 3D `[experts, out_features, in_features]`
-affine weights with every dynamic input (`x`, expert `indices`, ...) preserved
-and the weight last; unrecognized multi-input or non-2D/non-3D quantized leaves
-fail closed.
+`QuantizedSwitchLinear` leaves (explicit class name or duck-typed module)
+capture 3D `[experts, out_features, in_features]` affine and microscaling
+weights with `axis=2`, preserve every dynamic input (`x`, expert `indices`, ...)
+with the weight last, and capture an optional nvfp4 `global_scale` attribute as
+a scalar `float32` parameter. Microscaling leaves reject non-`None` `biases`,
+wrong bits/group sizes or ranks, invalid E8M0/FP8 bytes and non-finite/non-scalar
+`global_scale`; unrecognized multi-input or wrong-rank quantized leaves fail
+closed.
 `trace_mlx_lm_step` wraps one prefill or decode step for a caller-supplied
 compatible model without importing `mlx_lm` (so it works on Windows `mlx-cpu`
 too); `prompt_tokens` must be 2D `[batch, seq_len]`. The upstream `mlx_lm`
@@ -96,12 +102,34 @@ MLX microscaling quantization adds schemes `mlx-mxfp4/v1` (`uint4`,
 `group_size=32`, E8M0 `uint8` scales), and `mlx-nvfp4/v1` (`uint4`,
 `group_size=16`, `float8_e4m3fn` scales, optional scalar `float32`
 `global_scale_value_id`). All three require `per_group` granularity, exact
-divisibility along `axis`, no bias/zero point/codebook, and fail closed on
-E8M0 `0xFF` or FP8 E4M3 NaN. The 6 built-in contracts are
-`linear/mlx-mxfp4-w4a16/v1`, `linear/mlx-mxfp4-w4a16-bf16/v1`,
-`linear/mlx-mxfp8-w8a16/v1`, `linear/mlx-mxfp8-w8a16-bf16/v1`,
-`linear/mlx-nvfp4-w4a16/v1`, and `linear/mlx-nvfp4-w4a16-bf16/v1` with
-capability `quantization/mlx-microscaling/v1`.
+divisibility along `axis`, no bias/zero point/codebook/block shape, and fail
+closed on E8M0 `0xFF`, FP8 E4M3 NaN (`0x7F`/`0xFF`), non-finite `global_scale`,
+invalid group sizes or unknown schemes. `global_scale_value_id` is allowed only
+on `mlx-nvfp4/v1`, is emitted only when set, and uses the exact arithmetic
+`inv = float32(global_scale / (448 * 6))` then `fp4 * (scale * inv)` (matching
+MLX 0.33.0 bit-for-bit). The reference surface adds `FP4_E2M1_TABLE`,
+`decode_e8m0_scale` (`0xFF` reject, `e == 0` exact `2**-127`),
+`dequantize_mlx_microscaling`, the six
+`mlx_{mxfp4,mxfp8,nvfp4}_linear_w{4,8,4}a16{,_bf16}` helpers and matching
+`linear_mlx_*_reference` aliases (lazy exports from `inferref.quantization`).
+The 6 built-in contracts are `linear/mlx-mxfp4-w4a16/v1`,
+`linear/mlx-mxfp4-w4a16-bf16/v1`, `linear/mlx-mxfp8-w8a16/v1`,
+`linear/mlx-mxfp8-w8a16-bf16/v1`, `linear/mlx-nvfp4-w4a16/v1`, and
+`linear/mlx-nvfp4-w4a16-bf16/v1` with capability `quantization/mlx-microscaling/v1` and
+per-scheme tokens `quantization/mlx-mxfp4/v1/per_group`,
+`quantization/mlx-mxfp8/v1/per_group`, `quantization/mlx-nvfp4/v1/per_group`.
+The offline microscaling importer exposes `import_mlx_microscaling_weight` and
+`import_mlx_microscaling_linear_testcase` (lazy exports from
+`inferref.quantization` and `inferref.quantization.importers`). Inputs are
+raw NumPy `(weight, scales)` arrays or a safetensors file selecting
+`<prefix>.weight` and `<prefix>.scales` (no `biases` tensor required);
+`mode` is required (`mxfp4`/`mxfp8`/`nvfp4`) and bits/group sizes are fixed
+(4/32, 8/32, 4/16). The v0.4 testcase preserves native scale wire dtypes
+(`uint8` for mxfp4/mxfp8, `float8_e4m3fn` for nvfp4), writes an optional nvfp4
+`global_scale` as a scalar `float32` parameter, allocates distinct value IDs,
+and uses the stable origin `mlx-microscaling-importer[:prefix]`. Real MLX
+`float8_e4m3fn` scales are stored as `U8` raw bytes in safetensors; selected
+`F8_E4M3` safetensors scale entries fail closed per frozen D5.
 
 MoE `QuantizedSwitchLinear` contracts take `x`, integer expert `indices`
 (`int32`/`uint32`/`int64`, broadcast-compatible with `x` leading dimensions),
@@ -129,7 +157,29 @@ microscaling `moe/mlx-switch-linear-mxfp4-w4a16/v1`,
 `moe/mlx-switch-linear/v1` and `quantization/mlx-microscaling/v1`).
 `switch_linear_mlx_reference` in `inferref.quantization.reference` dequantizes
 only active experts, accumulates in float32 with optional per-expert float32
-bias, and rounds once to `float16`/`bfloat16`.
+bias, and rounds once to `float16`/`bfloat16`. Built-in MoE contracts take
+inputs `("x", "indices", "weight")` and no bias input; `indices` may be
+`int32`/`uint32`/`int64` and broadcast-compatible with `x.shape[:-1]`, and
+out-of-range/negative indices fail closed. C++ `quantization.hpp` and
+`testcase.hpp` mirror the microscaling ABI bit-for-bit (including `DecodeE8M0`
+`e == 0` exact `2**-127`, the 16-entry FP4 table, nvfp4 `global_scale`
+arithmetic and parameter validation).
+
+Known MLX 0.33.0 limitations: `nn.QuantizedLinear.__call__` does not forward a
+module `global_scale` attribute to `quantized_matmul` (InferRef still captures
+the attribute and emits the descriptor/parameter, while forward parity is
+checked against direct `mx.quantized_matmul(..., global_scale=...)` or
+`mx.dequantize`); CPU `mx.gather_qmm` rejects `global_scale`, so nvfp4
+global-scale MoE parity uses a dequantize + gather/matmul forward path; MLX
+0.33.0 has no `nn.QuantizedSwitchLinear`, so the explicit class name is
+recognized via duck typing; `mlx-lm` `QuantizedSwitchLinear(global_scale=True)`
+uses per-expert `global_scale` shape `(E,)` and fails closed because
+`mlx-nvfp4/v1` requires scalar `()` (while `nn.quantize(..., mode="nvfp4")`
+on `mlx-lm` MoE sets `global_scale=None` and is captured); unquantized
+`mlx_lm` `SwitchLinear` has no `bits`/`group_size`/`mode` and is not recognized
+as a switch-linear leaf; and E8M0 byte 254 (`2**127`) can overflow float32 for
+nonzero codes and fails closed in reference dequantization and C++ while MLX
+yields `inf` (E8M0 `0xFF` is rejected as NaN everywhere).
 
 ## 3. Discover the protocol
 
@@ -145,7 +195,7 @@ The response is the standard envelope:
   "operation": "capabilities",
   "status": "ok",
   "data": {
-    "inferref_version": "0.14.3",
+    "inferref_version": "0.15.0",
     "formats": {"trace": "...", "testcase": "...", "suite": "...", "scenario": "...", "tensor": "...", "engine_adapter": "..."},
     "operations": [
       {"name": "context", "mutates": false, "description": "..."},
@@ -547,6 +597,11 @@ inferref agent run_scenario tests/fixtures/scenarios/kv-chain \
   preflight, and 2D alignment;
 - [Evaluation v0.3](spec/InferRef_0.13_Evaluation_v0.3.md) - three arms,
   repeats, and Attestation v0.6;
+- [0.15 MLX microscaling and MoE](spec/InferRef_0.15_MLX_Microscaling_and_MoE.md) -
+  microscaling schemes/contracts/importer/frontend and MoE
+  `QuantizedSwitchLinear`;
+- [0.15 contract freeze](spec/InferRef_0.15_MLX_Microscaling_and_MoE_Contract.md) -
+  frozen decisions D1-D7 and 57-contract surface;
 - [0.14 MLX quantization and frontend](spec/InferRef_0.14_MLX_Quantization_and_Frontend.md) -
   MLX affine schemes/contracts, offline importer, optional MLX frontend, and
   evaluation MCP parity;

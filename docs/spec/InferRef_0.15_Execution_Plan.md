@@ -1,6 +1,6 @@
 # InferRef 0.15.0 execution plan (PM)
 
-- Status: approved 2026-12-24
+- Status: approved 2026-12-24; W1-W4 complete for `0.15.0` (W4b release/docs alignment on `feat/0.15.0-release`)
 - Source scope: [InferRef_0.15_MLX_Microscaling_and_MoE.md](InferRef_0.15_MLX_Microscaling_and_MoE.md)
 - Contract freeze: [InferRef_0.15_MLX_Microscaling_and_MoE_Contract.md](InferRef_0.15_MLX_Microscaling_and_MoE_Contract.md)
 - Baseline: verified `0.14.3` (release commit `afa9c00`, tag `v0.14.3`)
@@ -55,3 +55,24 @@ All details are in the contract freeze. Summary:
   qualification 25/25; GitHub Release assets hashes verified; PyPI publish;
   outside-repo fresh venv validation (Python 3.10/3.11 + Python 3.13
   `inferref[mlx]`).
+
+## 4. Completion record (W1-W4)
+
+All implementation waves are complete on `feat/0.15.0-release` (base
+`1154ae9`); `main` is untouched until release review. Frozen decisions D1-D7
+were not altered.
+
+| Wave | Commit(s) | Delivered | Focused coverage |
+| --- | --- | --- | --- |
+| W1 | `a0e4811`, `14c5956` (merge `121490f`) | M1 microscaling ABI, reference math, 6 linear contracts, C++ parity and goldens | `test_quantization_mlx_microscaling.py` (16 tests), `test_cpp_quantization_goldens.py` (13 tests; 6 new microscaling cases, 110 total), C++ selftest/ctest 6/6 |
+| W2 | `0a33422` (merge `6651817`) | M2 offline microscaling importer and v0.4 testcase writer | `test_importer_mlx.py` (59 tests), importer fixture builders |
+| W3 | `e68b069` (merge `cd7666b`) | M3 MoE `QuantizedSwitchLinear` reference, 18 contracts, affine frontend capture | `test_mlx_moe.py` (17 tests), contract registry/contracts updates |
+| W4a | `1154ae9` | M4 frontend microscaling leaf capture and real-MLX parity suite | `test_frontend_mlx_unit.py` (53 tests), `tests/mlx/test_mlx_microscaling_integration.py` (7 `@pytest.mark.mlx` tests) |
+| W4b | release alignment commit | 0.15.0 version/docs/skill/spec status alignment, release notes, CHANGELOG, README and parity/skill checks | `test_doc_entrypoint_parity.py`, `test_distributions.py`, `scripts/check_agent_workflow_skill.py`, full core/agent suites |
+
+Built-in contract count is 57 (33 prior + 6 linear microscaling + 18 MoE).
+Real-MLX M4 tests live in `tests/mlx/test_mlx_microscaling_integration.py`
+rather than extending `tests/mlx/test_frontend_mlx_integration.py` (the §9
+shorthand in the frozen contract was not edited; this note records the actual
+layout). Actual branch/tag CI, GitHub Release, PyPI publication and the
+post-release status snapshot remain the supervisor's post-merge steps.

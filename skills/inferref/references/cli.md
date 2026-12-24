@@ -78,13 +78,23 @@ resulting trace or testcase into the normal CLI/alignment flow.
   `mlx.<kind>.module` operators, nested regions, `mx.eval` at boundaries,
   `bfloat16` preserved as raw uint16, automatic `QuantizedLinear`/
   `QuantizedEmbedding` affine attachment for all six bit widths
-  `{2,3,4,5,6,8}` with `uint2`/`uint4` packed or `uint8` storage, tied
-  `embed_tokens.as_linear` capture as a distinct `LMHead`/`QuantizedLinear`
-  leaf sharing the embedding quantization, and fail-closed multi-input/non-2D
-  MoE quantized leaves). Quantized traces use `format_version` `1.0`; plain
-  traces use `0.1`. Module/region-level only (no op-level `mlx.core`
-  interception); `granularity="region"` keeps nested container regions, while
-  `granularity="module"` captures `WholeModel` plus flat leaf modules only.
+  `{2,3,4,5,6,8}` with `uint2`/`uint4` packed or `uint8` storage, plus
+  `QuantizedLinear` microscaling modes `mxfp4`/`mxfp8`/`nvfp4` mapping to
+  `mlx-mxfp4/v1`, `mlx-mxfp8/v1` and `mlx-nvfp4/v1`; `QuantizedEmbedding`
+  remains affine-only). `QuantizedSwitchLinear` leaves (explicit class name or
+  duck-typed module) capture 3D `[experts, out_features, in_features]` affine
+  and microscaling weights with `axis=2`, preserve every dynamic input (`x`,
+  expert `indices`, ...) with the weight last, and capture an optional nvfp4
+  `global_scale` attribute as a scalar `float32` parameter. Microscaling
+  leaves reject non-`None` `biases`, invalid bits/group sizes/ranks, E8M0
+  `0xFF`, FP8 E4M3 NaN bytes and non-finite/non-scalar `global_scale`;
+  unrecognized multi-input or wrong-rank quantized leaves fail closed. Tied
+  `embed_tokens.as_linear` calls capture a distinct `LMHead`/`QuantizedLinear`
+  leaf sharing the embedding quantization. Quantized traces use
+  `format_version` `1.0`; plain traces use `0.1`. Module/region-level only (no
+  op-level `mlx.core` interception); `granularity="region"` keeps nested
+  container regions, while `granularity="module"` captures `WholeModel` plus
+  flat leaf modules only.
 - `trace_mlx_lm_step(model, prompt_tokens, *, cache=None, output_dir, ...)` -
   `mlx-lm`-compatible prefill/decode step helper that wraps the caller-supplied
   model without importing `mlx_lm`, so it works on Windows `mlx-cpu` as well as
@@ -115,6 +125,30 @@ resulting trace or testcase into the normal CLI/alignment flow.
   `linear_mlx_affine_w{2,3,4,5,6,8}a16{,_bf16}_reference` aliases. For fused
   kernels, calibrate tolerances between the FP32 Mathematical Reference and
   live MLX traces as documented in the MLX affine contract §12.
+- Offline MLX microscaling importer: `import_mlx_microscaling_weight` and
+  `import_mlx_microscaling_linear_testcase` (lazy exports from
+  `inferref.quantization` and `inferref.quantization.importers`). `mode` is
+  required: `mxfp4` (4-bit/group 32/E8M0 `uint8` scales), `mxfp8`
+  (8-bit/group 32/E8M0 `uint8` scales) or `nvfp4` (4-bit/group 16/FP8 E4M3
+  scales, optional finite scalar `float32` `global_scale` with distinct
+  `global_scale_value_id`). Inputs are raw NumPy `(weight, scales)` arrays or a
+  safetensors path with non-empty `layer_prefix` selecting `<prefix>.weight`
+  and `<prefix>.scales` (no `biases` tensor required). Saved v0.4 testcases
+  preserve native scale wire dtypes (`uint8` for mxfp4/mxfp8, `float8_e4m3fn`
+  for nvfp4), write optional nvfp4 `global_scale` as a scalar `float32`
+  parameter, allocate distinct value IDs, and use the stable origin
+  `mlx-microscaling-importer[:prefix]`. E8M0 `0xFF`, FP8 E4M3 NaN bytes,
+  invalid group sizes, non-finite `global_scale`, and `global_scale` on
+  mxfp4/mxfp8 fail closed. Real MLX `float8_e4m3fn` scales are stored as `U8`
+  raw bytes in safetensors; selected `F8_E4M3` scale entries fail closed per
+  frozen D5.
+- MLX microscaling reference helpers: `FP4_E2M1_TABLE`, `decode_e8m0_scale`,
+  `dequantize_mlx_microscaling`, the six
+  `mlx_{mxfp4,mxfp8,nvfp4}_linear_w{4,8,4}a16{,_bf16}` helpers and matching
+  `linear_mlx_*_reference` aliases. `switch_linear_mlx_reference` handles MoE
+  3D weights for affine and microscaling schemes. C++ `quantization.hpp` and
+  `testcase.hpp` mirror the microscaling ABI bit-for-bit (E8M0 decode, FP4
+  table, nvfp4 `global_scale` arithmetic, microscaling parameter validation).
 
 ## Agent operations
 

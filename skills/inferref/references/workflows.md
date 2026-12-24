@@ -122,7 +122,7 @@ In full-mode compare output, inspect `diagnostic_fingerprints` (for example
 `sign_inversion`, `group_boundary_periodic`, `single_slice_localized`) to guide
 the fix; they are omitted in `status_only` evaluation responses.
 
-## 6. MLX affine import and MLX frontend trace
+## 6. MLX quantization import (affine + microscaling), MoE, and MLX frontend trace
 
 MLX affine schemes are `mlx-affine-uint2/v1`, `mlx-affine-uint3/v1`,
 `mlx-affine-uint4/v1`, `mlx-affine-uint5/v1`, `mlx-affine-uint6/v1` and
@@ -135,6 +135,36 @@ are `linear/mlx-affine-w{2,3,4,5,6,8}a16/v1` and
 `linear/mlx-affine-w{2,3,4,5,6,8}a16-bf16/v1`, with capability tokens
 `quantization/mlx-affine/v1` and
 `quantization/mlx-affine-uint{2,3,4,5,6,8}/v1/per_group`.
+
+MLX microscaling schemes are `mlx-mxfp4/v1` (FP4 E2M1 codes with OCP E8M0
+group-32 scales; `uint4` storage, `uint8` scales), `mlx-mxfp8/v1` (FP8 E4M3
+weights with E8M0 group-32 scales; `float8_e4m3fn` storage, `uint8` scales) and
+`mlx-nvfp4/v1` (FP4 E2M1 codes with FP8 E4M3 group-16 scales; `uint4` storage,
+`float8_e4m3fn` scales, optional scalar `float32` `global_scale_value_id`).
+All three require `per_group` granularity, exact divisibility, no
+bias/zero-point/codebook/block shape, and fail closed on E8M0 `0xFF`, FP8 E4M3
+NaN (`0x7F`/`0xFF`), non-finite `global_scale`, invalid group sizes or unknown
+schemes. With nvfp4 `global_scale` the reference computes
+`inv = float32(global_scale / (448 * 6))` and `fp4 * (scale * inv)`
+bit-exactly against MLX 0.33.0. The six built-in linear contracts are
+`linear/mlx-mxfp4-w4a16/v1`, `linear/mlx-mxfp4-w4a16-bf16/v1`,
+`linear/mlx-mxfp8-w8a16/v1`, `linear/mlx-mxfp8-w8a16-bf16/v1`,
+`linear/mlx-nvfp4-w4a16/v1` and `linear/mlx-nvfp4-w4a16-bf16/v1` with
+capability `quantization/mlx-microscaling/v1` and per-scheme tokens
+`quantization/mlx-mxfp4/v1/per_group`, `quantization/mlx-mxfp8/v1/per_group`
+and `quantization/mlx-nvfp4/v1/per_group`. Reference helpers are
+`FP4_E2M1_TABLE`, `decode_e8m0_scale`, `dequantize_mlx_microscaling`, the six
+`mlx_{mxfp4,mxfp8,nvfp4}_linear_w{4,8,4}a16{,_bf16}` helpers and matching
+`linear_mlx_*_reference` aliases (lazy exports from `inferref.quantization`).
+
+MoE `QuantizedSwitchLinear` adds 18 contracts: the 12 affine
+`moe/mlx-switch-linear-affine-w{2,3,4,5,6,8}a16{,-bf16}/v1` and 6 microscaling
+`moe/mlx-switch-linear-{mxfp4-w4a16,mxfp8-w8a16,nvfp4-w4a16}{,-bf16}/v1`, with
+inputs `("x", "indices", "weight")`, no bias input, and feature
+`moe/mlx-switch-linear/v1`. `switch_linear_mlx_reference` dequantizes only
+active experts, supports broadcast `int32`/`uint32`/`int64` indices, an
+optional per-expert `float32` bias and one final `float16`/`bfloat16`
+rounding. Built-in contracts total 57.
 
 Check the MLX backend before tracing:
 
@@ -181,11 +211,48 @@ The same functions are lazily exported from `inferref.quantization`, together
 with all twelve helpers `mlx_affine_linear_w{2,3,4,5,6,8}a16{,_bf16}` and the
 matching `linear_mlx_affine_w{2,3,4,5,6,8}a16{,_bf16}_reference` aliases.
 
+Import an MLX microscaling layer offline. `mode` is required (`mxfp4`,
+`mxfp8` or `nvfp4`); pass raw NumPy `(weight, scales)` arrays or a safetensors
+path plus `layer_prefix` selecting `<prefix>.weight` and `<prefix>.scales`
+(no `biases` tensor is read):
+
+```python
+from inferref.quantization.importers.mlx import (
+    import_mlx_microscaling_linear_testcase,
+    import_mlx_microscaling_weight,
+)
+
+imported = import_mlx_microscaling_weight(
+    packed_weight, scales, mode="nvfp4", scale_value_id=1,
+    global_scale=global_scale, global_scale_value_id=2,
+)
+case = import_mlx_microscaling_linear_testcase(
+    x,
+    "model.safetensors",
+    layer_prefix="model.layers.0.self_attn.q_proj",
+    mode="mxfp4",
+    x_dtype="float16",
+    output_dir="cases/mlx-mxfp4-q_proj",
+)
+```
+
+The saved v0.4 testcase preserves native scale wire dtypes (`uint8` for
+mxfp4/mxfp8, `float8_e4m3fn` for nvfp4), writes an optional nvfp4
+`global_scale` as a scalar `float32` parameter, allocates distinct value IDs,
+and uses the stable origin `mlx-microscaling-importer[:prefix]`. E8M0 `0xFF`,
+FP8 E4M3 NaN bytes, invalid group sizes, non-finite `global_scale` and
+`global_scale` on mxfp4/mxfp8 fail closed. Real MLX `float8_e4m3fn` scales are
+stored as `U8` raw bytes in safetensors; selected `F8_E4M3` scale entries fail
+closed per frozen D5. Both functions are lazily exported from
+`inferref.quantization` and `inferref.quantization.importers`.
+
 Trace an MLX model at module/region level (no op-level `mlx.core`
 interception; synthetic `mlx.<kind>.module` operators; `bfloat16` preserved as
 raw uint16; `QuantizedLinear`/`QuantizedEmbedding` auto-attach MLX affine
 descriptors for all six bit widths `{2,3,4,5,6,8}` with `uint2`/`uint4` packed
-or `uint8` storage; quantized trace `format_version` `1.0`, plain `0.1`):
+or `uint8` storage, and `QuantizedLinear` also accepts `mxfp4`/`mxfp8`/`nvfp4`
+microscaling modes; `QuantizedEmbedding` remains affine-only; quantized trace
+`format_version` `1.0`, plain `0.1`):
 
 ```python
 from inferref.frontend.mlx import compile_mlx_step_trace, trace_mlx_lm_step
@@ -202,10 +269,31 @@ package = compile_mlx_step_trace(
 Tied embeddings that call `embed_tokens.as_linear(h)` capture the final
 projection as a distinct `LMHead`/`QuantizedLinear` leaf and
 `<embed_path>.as_linear` region span that reuses the embedding quantization.
-Multi-input quantized leaves (for example MoE `QuantizedSwitchLinear(x,
-indices)`) and non-2D expert-stack weights fail closed with
-`HierarchicalTraceError` instead of dropping inputs; dedicated MoE quantized
-ops are deferred to 0.15.
+`QuantizedSwitchLinear` leaves (explicit class name or duck-typed module)
+capture 3D `[experts, out_features, in_features]` affine and microscaling
+weights with `axis=2`, preserve every dynamic input (`x`, expert `indices`,
+...) with the weight last, and capture an optional nvfp4 `global_scale`
+attribute as a scalar `float32` parameter. Microscaling leaves reject
+non-`None` `biases`, wrong bits/group sizes or ranks, E8M0 `0xFF`, FP8 E4M3
+NaN bytes and non-finite/non-scalar `global_scale`; unrecognized multi-input
+or wrong-rank quantized leaves fail closed with `HierarchicalTraceError`
+instead of dropping inputs.
+
+Known MLX 0.33.0 limitations: `nn.QuantizedLinear.__call__` does not forward a
+module `global_scale` attribute to `quantized_matmul` (InferRef captures the
+attribute and emits the descriptor/parameter; forward parity is verified
+against direct `mx.quantized_matmul(..., global_scale=...)`/`mx.dequantize`);
+CPU `mx.gather_qmm` rejects `global_scale`, so nvfp4 global-scale MoE parity
+uses a dequantize + gather/matmul path; MLX 0.33.0 has no upstream
+`nn.QuantizedSwitchLinear`, so the explicit class name is recognized via duck
+typing; `mlx-lm` `QuantizedSwitchLinear(global_scale=True)` uses per-expert
+`global_scale` shape `(E,)` and fails closed because `mlx-nvfp4/v1` requires
+scalar `()` (while `nn.quantize(..., mode="nvfp4")` on `mlx-lm` MoE sets
+`global_scale=None` and is captured); unquantized `mlx_lm` `SwitchLinear` has
+no `bits`/`group_size`/`mode` and is not recognized as a switch-linear leaf;
+and E8M0 byte 254 (`2**127`) can overflow float32 for nonzero codes and fails
+closed in reference dequantization and C++ while MLX yields `inf` (E8M0 `0xFF`
+is rejected as NaN everywhere).
 
 `trace_mlx_lm_step` wraps one `mlx-lm`-compatible prefill or decode step for a
 caller-supplied model without importing `mlx_lm`, so it works on Windows
@@ -264,6 +352,8 @@ payloads in full and `status_only` modes.
 
 ## Deeper docs
 
+- [0.15 MLX microscaling and MoE](../../../docs/spec/InferRef_0.15_MLX_Microscaling_and_MoE.md)
+- [0.15 microscaling/MoE freeze](../../../docs/spec/InferRef_0.15_MLX_Microscaling_and_MoE_Contract.md)
 - [0.14 MLX quantization and frontend](../../../docs/spec/InferRef_0.14_MLX_Quantization_and_Frontend.md)
 - [0.14 MLX affine and evaluation MCP freeze](../../../docs/spec/InferRef_0.14_MLX_Affine_Contract.md)
 - [0.13 quantization and Agent loop](../../../docs/spec/InferRef_0.13_Quantization_and_Agent_Loop.md)

@@ -1,6 +1,6 @@
 ---
 name: inferref
-description: "Validate and debug inference engines with InferRef 0.14.3: alignment orchestrator sessions (including 2D Step x Layer narrowing), trace inspection, testcase extraction, Engine Adapter v0.3, numerical comparison, diagnostic fingerprints, verify-patch loops, stateful scenarios, quantization contracts (including MLX affine), optional MLX frontend tracing, and suite validation. Use when a coding agent must validate an engine or kernel against InferRef artifacts, align an engine through an alignment session, isolate a failing region from a trace, write or run an engine adapter, interpret an InferRef agent response envelope, or run a prefill/decode scenario."
+description: "Validate and debug inference engines with InferRef 0.15.0: alignment orchestrator sessions (including 2D Step x Layer narrowing), trace inspection, testcase extraction, Engine Adapter v0.3, numerical comparison, diagnostic fingerprints, verify-patch loops, stateful scenarios, quantization contracts (including MLX affine, MLX microscaling and MoE switch-linear), optional MLX frontend tracing, and suite validation. Use when a coding agent must validate an engine or kernel against InferRef artifacts, align an engine through an alignment session, isolate a failing region from a trace, write or run an engine adapter, interpret an InferRef agent response envelope, or run a prefill/decode scenario."
 ---
 
 # InferRef Engine Validation
@@ -117,7 +117,7 @@ For standalone workflows or multi-step chains:
 - `ok` means discovery/inspection succeeded; `pass` means validation, extraction, or boundary verification passed; `fail` indicates numerical mismatch; `error` indicates process or protocol failure.
 - Iterate fixes and rerun candidate boundaries until all in-scope frontier boundaries reach `verified` state, emitting `session_verified`.
 
-### 10. MLX affine import and MLX frontend
+### 10. MLX import (affine + microscaling) and MLX frontend
 
 - Check the MLX backend with `inferref doctor --frontend mlx`;
   `inferref doctor --device metal` requires Metal on macOS Apple Silicon.
@@ -139,18 +139,42 @@ For standalone workflows or multi-step chains:
   minimal numpy/stdlib `read_safetensors` reader that validates offsets for all
   standard safetensors dtypes while only requiring supported dtypes on selected
   tensors.
+- Import MLX microscaling weights offline with
+  `import_mlx_microscaling_weight` or
+  `import_mlx_microscaling_linear_testcase` (lazy exports from
+  `inferref.quantization` and `inferref.quantization.importers`). `mode` is
+  required and must be `mxfp4` (4-bit/group 32/E8M0 `uint8` scales), `mxfp8`
+  (8-bit/group 32/E8M0 `uint8` scales) or `nvfp4` (4-bit/group 16/FP8 E4M3
+  scales with optional finite scalar `float32` `global_scale` and distinct
+  `global_scale_value_id`). Inputs are raw NumPy `(weight, scales)` arrays or a
+  safetensors file selecting `<prefix>.weight` and `<prefix>.scales` (no
+  `biases` tensor is required; mixed arguments and missing keys fail closed).
+  Saved v0.4 testcases preserve native scale wire dtypes (`uint8` for
+  mxfp4/mxfp8, `float8_e4m3fn` for nvfp4), write optional nvfp4 `global_scale`
+  as a scalar `float32` parameter, allocate distinct value IDs, and use the
+  stable origin `mlx-microscaling-importer[:prefix]`. Real MLX
+  `float8_e4m3fn` scales are stored as `U8` raw bytes in safetensors; selected
+  `F8_E4M3` scale entries fail closed per frozen D5. Scale/code validation
+  rejects E8M0 `0xFF`, FP8 E4M3 NaN (`0x7F`/`0xFF`), invalid group sizes,
+  non-finite `global_scale`, and `global_scale` on mxfp4/mxfp8.
 - Trace an MLX model with `compile_mlx_step_trace` (module/region-level only,
   no op-level `mlx.core` interception; synthetic `mlx.<kind>.module` operators;
   `granularity="region"` keeps nested region hierarchy, `granularity="module"`
   emits `WholeModel` plus flat leaf modules only; `bfloat16` preserved as raw
   uint16; `QuantizedLinear`/`QuantizedEmbedding` auto-attach MLX affine
-  descriptors for all six bit widths `{2,3,4,5,6,8}` and fail closed on
-  invalid bit width, group size, mode or missing attributes; quantized trace
-  `format_version` `1.0`, plain `0.1`). Tied embeddings calling
-  `embed_tokens.as_linear(h)` capture the projection as a distinct
-  `LMHead`/`QuantizedLinear` leaf reusing the embedding quantization;
-  multi-input or non-2D (MoE expert-stack) quantized leaves fail closed instead
-  of dropping inputs.
+  descriptors for all six bit widths `{2,3,4,5,6,8}`, and `QuantizedLinear`
+  also accepts `mxfp4`/`mxfp8`/`nvfp4` microscaling modes; `QuantizedEmbedding`
+  remains affine-only; quantized trace `format_version` `1.0`, plain `0.1`).
+  `QuantizedSwitchLinear` leaves (explicit class name or duck-typed module)
+  capture 3D `[experts, out_features, in_features]` affine and microscaling
+  weights with `axis=2`, preserve every dynamic input (`x`, expert `indices`,
+  ...) with the weight last, and capture an optional nvfp4 `global_scale`
+  attribute as a scalar `float32` parameter. Microscaling leaves reject
+  non-`None` `biases`, wrong bits/group sizes or ranks, invalid scale/code
+  bytes and non-finite/non-scalar `global_scale`; unrecognized multi-input or
+  wrong-rank quantized leaves fail closed instead of dropping inputs. Tied
+  embeddings calling `embed_tokens.as_linear(h)` capture the projection as a
+  distinct `LMHead`/`QuantizedLinear` leaf reusing the embedding quantization.
   `trace_mlx_lm_step` wraps one prefill/decode step for a caller-supplied
   compatible model without importing `mlx_lm`, so it works on Windows
   `mlx-cpu` as well as macOS/Linux; `prompt_tokens` must be 2D
@@ -164,12 +188,28 @@ For standalone workflows or multi-step chains:
   and real-checkpoint parity; calibrate `atol`/`rtol` empirically for fused
   FP16/BF16 dequant + FP32 DPAS kernels instead of requiring bit-exact equality
   against the wrong mode (see the MLX affine contract §12).
+- Known MLX 0.33.0 limitations: `nn.QuantizedLinear.__call__` does not forward
+  a module `global_scale` attribute to `quantized_matmul` (InferRef captures
+  the attribute and emits the descriptor/parameter; forward parity is checked
+  against direct `mx.quantized_matmul(..., global_scale=...)`/
+  `mx.dequantize`); CPU `mx.gather_qmm` rejects `global_scale`, so nvfp4
+  global-scale MoE parity uses a dequantize + gather/matmul forward path; MLX
+  0.33.0 has no `nn.QuantizedSwitchLinear`, so the explicit class name is
+  recognized via duck typing; `mlx-lm` `QuantizedSwitchLinear(global_scale=True)`
+  uses per-expert `global_scale` shape `(E,)` and fails closed because
+  `mlx-nvfp4/v1` requires scalar `()` (while `nn.quantize(..., mode="nvfp4")`
+  on `mlx-lm` MoE sets `global_scale=None` and is captured); unquantized
+  `mlx_lm` `SwitchLinear` has no `bits`/`group_size`/`mode` and is not
+  recognized as a switch-linear leaf; E8M0 byte 254 (`2**127`) can overflow
+  float32 for nonzero codes and fails closed in reference dequantization and
+  C++ while MLX yields `inf` (E8M0 `0xFF` is rejected as NaN everywhere).
 
-## 0.14.3 contract quick reference
+## 0.15.0 contract quick reference
 
 - Quantized KV: `kv-cache/quantized-append/v1`, `attention/sdpa-gqa-quant-kv/v1`.
 - Quantization/linear: `linear/affine-int8/v1`, `linear/affine-int8-bias/v1`, `linear/affine-w4a16/v1`, `linear/affine-w4a16-bf16/v1`, `linear/nf4-w4a16/v1`, `linear/nf4-w4a16-bf16/v1`, `linear/lut-q2-w2a16/v1`, `linear/lut-q2-w2a16-bf16/v1`, `linear/mlx-affine-w2a16/v1`, `linear/mlx-affine-w2a16-bf16/v1`, `linear/mlx-affine-w3a16/v1`, `linear/mlx-affine-w3a16-bf16/v1`, `linear/mlx-affine-w4a16/v1`, `linear/mlx-affine-w4a16-bf16/v1`, `linear/mlx-affine-w5a16/v1`, `linear/mlx-affine-w5a16-bf16/v1`, `linear/mlx-affine-w6a16/v1`, `linear/mlx-affine-w6a16-bf16/v1`, `linear/mlx-affine-w8a16/v1`, `linear/mlx-affine-w8a16-bf16/v1`, `linear/mlx-mxfp4-w4a16/v1`, `linear/mlx-mxfp4-w4a16-bf16/v1`, `linear/mlx-mxfp8-w8a16/v1`, `linear/mlx-mxfp8-w8a16-bf16/v1`, `linear/mlx-nvfp4-w4a16/v1`, `linear/mlx-nvfp4-w4a16-bf16/v1`, `linear/w8a8-int32-accum/v1`, `linear/scaled-fp8/v1`, `linear/w8a8-int32-accum-bias/v1`.
-- MoE switch-linear: `moe/mlx-switch-linear-affine-w2a16/v1`, `moe/mlx-switch-linear-affine-w2a16-bf16/v1`, `moe/mlx-switch-linear-affine-w3a16/v1`, `moe/mlx-switch-linear-affine-w3a16-bf16/v1`, `moe/mlx-switch-linear-affine-w4a16/v1`, `moe/mlx-switch-linear-affine-w4a16-bf16/v1`, `moe/mlx-switch-linear-affine-w5a16/v1`, `moe/mlx-switch-linear-affine-w5a16-bf16/v1`, `moe/mlx-switch-linear-affine-w6a16/v1`, `moe/mlx-switch-linear-affine-w6a16-bf16/v1`, `moe/mlx-switch-linear-affine-w8a16/v1`, `moe/mlx-switch-linear-affine-w8a16-bf16/v1`, `moe/mlx-switch-linear-mxfp4-w4a16/v1`, `moe/mlx-switch-linear-mxfp4-w4a16-bf16/v1`, `moe/mlx-switch-linear-mxfp8-w8a16/v1`, `moe/mlx-switch-linear-mxfp8-w8a16-bf16/v1`, `moe/mlx-switch-linear-nvfp4-w4a16/v1`, `moe/mlx-switch-linear-nvfp4-w4a16-bf16/v1` (feature `moe/mlx-switch-linear/v1` plus `quantization/mlx-affine/v1` or `quantization/mlx-microscaling/v1`; `switch_linear_mlx_reference` in `inferref.quantization.reference`).
+- MoE switch-linear: `moe/mlx-switch-linear-affine-w2a16/v1`, `moe/mlx-switch-linear-affine-w2a16-bf16/v1`, `moe/mlx-switch-linear-affine-w3a16/v1`, `moe/mlx-switch-linear-affine-w3a16-bf16/v1`, `moe/mlx-switch-linear-affine-w4a16/v1`, `moe/mlx-switch-linear-affine-w4a16-bf16/v1`, `moe/mlx-switch-linear-affine-w5a16/v1`, `moe/mlx-switch-linear-affine-w5a16-bf16/v1`, `moe/mlx-switch-linear-affine-w6a16/v1`, `moe/mlx-switch-linear-affine-w6a16-bf16/v1`, `moe/mlx-switch-linear-affine-w8a16/v1`, `moe/mlx-switch-linear-affine-w8a16-bf16/v1`, `moe/mlx-switch-linear-mxfp4-w4a16/v1`, `moe/mlx-switch-linear-mxfp4-w4a16-bf16/v1`, `moe/mlx-switch-linear-mxfp8-w8a16/v1`, `moe/mlx-switch-linear-mxfp8-w8a16-bf16/v1`, `moe/mlx-switch-linear-nvfp4-w4a16/v1`, `moe/mlx-switch-linear-nvfp4-w4a16-bf16/v1` (inputs `x`, `indices`, 3D `weight` with `axis=2`; no bias input; feature `moe/mlx-switch-linear/v1` plus `quantization/mlx-affine/v1` or `quantization/mlx-microscaling/v1`; `switch_linear_mlx_reference` in `inferref.quantization.reference` dequantizes only active experts, supports broadcast `int32`/`uint32`/`int64` indices, optional per-expert `float32` bias, and one final `float16`/`bfloat16` rounding).
+- MLX microscaling schemes and tokens: `mlx-mxfp4/v1` (FP4 E2M1 + E8M0 group 32; `uint4` storage, `uint8` scales), `mlx-mxfp8/v1` (FP8 E4M3 + E8M0 group 32; `float8_e4m3fn` storage, `uint8` scales), `mlx-nvfp4/v1` (FP4 E2M1 + FP8 E4M3 group 16; `uint4` storage, `float8_e4m3fn` scales, optional scalar `float32` `global_scale_value_id`). All require `per_group`, exact divisibility, no bias/zero-point/codebook/block shape, and fail closed on E8M0 `0xFF`, FP8 E4M3 NaN, non-finite `global_scale` or wrong group size; nvfp4 `global_scale` uses `inv = float32(global_scale / (448 * 6))` then `fp4 * (scale * inv)`. Capability tokens `quantization/mlx-microscaling/v1`, `quantization/mlx-mxfp4/v1/per_group`, `quantization/mlx-mxfp8/v1/per_group`, `quantization/mlx-nvfp4/v1/per_group`. Reference helpers: `FP4_E2M1_TABLE`, `decode_e8m0_scale`, `dequantize_mlx_microscaling`, `mlx_mxfp4_linear_w4a16`, `mlx_mxfp4_linear_w4a16_bf16`, `mlx_mxfp8_linear_w8a16`, `mlx_mxfp8_linear_w8a16_bf16`, `mlx_nvfp4_linear_w4a16`, `mlx_nvfp4_linear_w4a16_bf16`, plus aliases `linear_mlx_mxfp4_w4a16_reference`, `linear_mlx_mxfp4_w4a16_bf16_reference`, `linear_mlx_mxfp8_w8a16_reference`, `linear_mlx_mxfp8_w8a16_bf16_reference`, `linear_mlx_nvfp4_w4a16_reference`, `linear_mlx_nvfp4_w4a16_bf16_reference`.
 - MLX affine schemes and tokens: `mlx-affine-uint2/v1`, `mlx-affine-uint3/v1`, `mlx-affine-uint4/v1`, `mlx-affine-uint5/v1`, `mlx-affine-uint6/v1`, `mlx-affine-uint8/v1`
   (`w = q * scale + bias`, storage `uint2` packed for 2-bit, `uint4` packed
   for 4-bit, `uint8` for 3/5/6/8-bit, `per_group` only, `group_size`
@@ -207,4 +247,4 @@ For standalone workflows or multi-step chains:
   for tolerance calibration on fused kernels.
 - Core ops: `rmsnorm/last-dim/v1`, `swiglu/mlp/v1`, `attention/sdpa-gqa/v1`, `rope/rotate-half/v1`, `kv-cache/append/v1`, `kv-cache/indexed-update/v1`.
 - MoE / Gated DeltaNet: `moe/topk-route-combine/v1`, `recurrence/gated-deltanet/v1`; routing uses `topk/index-set/v1` comparator.
-- Offline importers: GGUF (`Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q2_K`), AWQ (explicit `pack_order`), GPTQ (explicit `gptq_version`), TorchAO, and MLX affine (`mlx-affine-uint2/v1`, `mlx-affine-uint3/v1`, `mlx-affine-uint4/v1`, `mlx-affine-uint5/v1`, `mlx-affine-uint6/v1`, `mlx-affine-uint8/v1`); read-only and numpy-only. Pass explicit `bits`/`group_size` when MLX affine layout inference is ambiguous.
+- Offline importers: GGUF (`Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q2_K`), AWQ (explicit `pack_order`), GPTQ (explicit `gptq_version`), TorchAO, MLX affine (`mlx-affine-uint2/v1`, `mlx-affine-uint3/v1`, `mlx-affine-uint4/v1`, `mlx-affine-uint5/v1`, `mlx-affine-uint6/v1`, `mlx-affine-uint8/v1`; `import_mlx_affine_weight`, `import_mlx_affine_linear_testcase`, `unpack_mlx_uint32_weight`) and MLX microscaling (`mlx-mxfp4/v1`, `mlx-mxfp8/v1`, `mlx-nvfp4/v1`; `import_mlx_microscaling_weight`, `import_mlx_microscaling_linear_testcase`); read-only and numpy-only. Pass explicit `bits`/`group_size` when MLX affine layout inference is ambiguous. MLX microscaling `mode` is required and supports raw NumPy or safetensors `<prefix>.weight`/`<prefix>.scales`; saved v0.4 testcases preserve native scale wire dtypes (`uint8`/`float8_e4m3fn`) and optional nvfp4 `global_scale`, with origin `mlx-microscaling-importer[:prefix]`.
