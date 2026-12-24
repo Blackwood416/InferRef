@@ -15,8 +15,21 @@ SCHEME = "affine-int8/v1"
 AFFINE_SCHEMES = {"affine-int8/v1": "int8", "affine-int4/v1": "int4", "affine-uint4/v1": "uint4"}
 #: MLX affine ``q * scale + bias`` schemes and their unsigned storage dtypes.
 MLX_AFFINE_SCHEMES = {
+    "mlx-affine-uint2/v1": "uint2",
+    "mlx-affine-uint3/v1": "uint8",
     "mlx-affine-uint4/v1": "uint4",
+    "mlx-affine-uint5/v1": "uint8",
+    "mlx-affine-uint6/v1": "uint8",
     "mlx-affine-uint8/v1": "uint8",
+}
+#: MLX affine bit widths; ``storage_dtype`` is uint8 for non-power-of-two widths.
+MLX_AFFINE_BITS = {
+    "mlx-affine-uint2/v1": 2,
+    "mlx-affine-uint3/v1": 3,
+    "mlx-affine-uint4/v1": 4,
+    "mlx-affine-uint5/v1": 5,
+    "mlx-affine-uint6/v1": 6,
+    "mlx-affine-uint8/v1": 8,
 }
 FP8_SCHEMES = {
     "scaled-fp8-e4m3fn/v1": "float8_e4m3fn",
@@ -244,6 +257,8 @@ class QuantizationSpec:
 
     @property
     def code_range(self) -> tuple[int, int]:
+        if self.scheme in MLX_AFFINE_SCHEMES:
+            return (0, (1 << MLX_AFFINE_BITS[self.scheme]) - 1)
         return {"int8": (-128, 127), "int4": (-8, 7), "uint4": (0, 15),
                 "uint8": (0, 255), "int2": (-2, 1), "uint2": (0, 3),
                 "float8_e4m3fn": (0, 255), "float8_e5m2": (0, 255)}[self.storage_dtype]

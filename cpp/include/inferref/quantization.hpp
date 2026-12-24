@@ -4,9 +4,10 @@
 // referenced scale, zero-point, and codebook tensors as ordinary immutable
 // parameters.  This header parses that descriptor strictly (mirroring
 // inferref/quantization/spec.py) and reconstructs logical float32 values for
-// affine-int8/v1, affine-int4/v1, affine-uint4/v1, mlx-affine-uint4/v1,
-// mlx-affine-uint8/v1, nf4/v1, lut-q2/v1, lut-q4/v1, scaled-fp8-e4m3fn/v1,
-// and scaled-fp8-e5m2/v1.
+// affine-int8/v1, affine-int4/v1, affine-uint4/v1, mlx-affine-uint2/v1,
+// mlx-affine-uint3/v1, mlx-affine-uint4/v1, mlx-affine-uint5/v1,
+// mlx-affine-uint6/v1, mlx-affine-uint8/v1, nf4/v1, lut-q2/v1, lut-q4/v1,
+// scaled-fp8-e4m3fn/v1, and scaled-fp8-e5m2/v1.
 //
 // The arithmetic order matches inferref/quantization/reference.py,
 // inferref/quantization/nf4.py, inferref/quantization/lut.py, and
@@ -63,6 +64,31 @@ inline constexpr std::uint32_t kNf4CodebookBits[16] = {
     0x3ee1a4b8u, 0x3f1007abu, 0x3f3913b3u, 0x3f800000u,
 };
 
+// Complete MLX affine family (0.14.3): all six bit widths share the
+// ``q * scale + bias`` semantics, with uint2/uint4 packed storage and uint8
+// storage for 3/5/6/8-bit codes.
+inline bool IsMlxAffineScheme(const std::string &scheme)
+{
+    return scheme == "mlx-affine-uint2/v1" ||
+           scheme == "mlx-affine-uint3/v1" ||
+           scheme == "mlx-affine-uint4/v1" ||
+           scheme == "mlx-affine-uint5/v1" ||
+           scheme == "mlx-affine-uint6/v1" ||
+           scheme == "mlx-affine-uint8/v1";
+}
+
+// Largest legal code for an MLX affine scheme: 3, 7, 15, 31, 63, or 255.
+inline std::int64_t MlxAffineMaxCode(const std::string &scheme)
+{
+    if (scheme == "mlx-affine-uint2/v1") return 3;
+    if (scheme == "mlx-affine-uint3/v1") return 7;
+    if (scheme == "mlx-affine-uint4/v1") return 15;
+    if (scheme == "mlx-affine-uint5/v1") return 31;
+    if (scheme == "mlx-affine-uint6/v1") return 63;
+    if (scheme == "mlx-affine-uint8/v1") return 255;
+    throw QuantizationError("scheme '" + scheme + "' is not MLX affine");
+}
+
 // One validated descriptor.  Presence flags distinguish an explicit null from
 // an absent field, matching the Python dataclass's ``None`` semantics.
 struct QuantizationSpec
@@ -106,8 +132,7 @@ struct QuantizationSpec
     }
     bool IsMlxAffine() const
     {
-        return scheme == "mlx-affine-uint4/v1" ||
-               scheme == "mlx-affine-uint8/v1";
+        return IsMlxAffineScheme(scheme);
     }
 
     // Fixed codebook length for codebook schemes; throws for other schemes.
@@ -121,6 +146,7 @@ struct QuantizationSpec
     // Inclusive range of legal storage codes.
     std::pair<std::int64_t, std::int64_t> CodeRange() const
     {
+        if (IsMlxAffine()) return {0, MlxAffineMaxCode(scheme)};
         if (storage_dtype == "int8") return {-128, 127};
         if (storage_dtype == "int4") return {-8, 7};
         if (storage_dtype == "uint4") return {0, 15};
@@ -409,8 +435,7 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
     const bool fp8 = scheme == "scaled-fp8-e4m3fn/v1" ||
                      scheme == "scaled-fp8-e5m2/v1";
     const bool codebook_scheme = nf4 || lut;
-    const bool mlx_affine = scheme == "mlx-affine-uint4/v1" ||
-                            scheme == "mlx-affine-uint8/v1";
+    const bool mlx_affine = IsMlxAffineScheme(scheme);
     if (codebook_scheme)
     {
         expected.push_back("codebook_value_id");
@@ -439,7 +464,11 @@ inline QuantizationSpec ParseQuantizationSpec(const json::Value &value,
     const std::string expected_dtype = nf4 ? "uint4"
         : scheme == "lut-q2/v1" ? "uint2"
         : scheme == "lut-q4/v1" ? "uint4"
+        : scheme == "mlx-affine-uint2/v1" ? "uint2"
+        : scheme == "mlx-affine-uint3/v1" ? "uint8"
         : scheme == "mlx-affine-uint4/v1" ? "uint4"
+        : scheme == "mlx-affine-uint5/v1" ? "uint8"
+        : scheme == "mlx-affine-uint6/v1" ? "uint8"
         : scheme == "mlx-affine-uint8/v1" ? "uint8"
         : scheme == "scaled-fp8-e4m3fn/v1" ? "float8_e4m3fn"
         : scheme == "scaled-fp8-e5m2/v1" ? "float8_e5m2"
@@ -938,6 +967,8 @@ inline std::vector<float> DequantizeQuantizationFloat32(
             throw QuantizationError(
                 "MLX affine quantization requires a bias and no zero point");
         const std::vector<std::int32_t> raw = detail::DecodeCodes(codes);
+        // CodeRange() is scheme-aware for MLX affine, so uint8 storage for
+        // 3/5/6-bit schemes still rejects codes above 2**bits - 1 here.
         const auto [low, high] = spec.CodeRange();
         const std::vector<std::int64_t> parameter_shape = spec.ParameterShape();
         const IRTensor &scale_tensor = detail::Parameter(

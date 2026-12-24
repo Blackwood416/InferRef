@@ -28,7 +28,22 @@ GENERATOR = REPO_ROOT / "scripts" / "generate_cpp_golden.py"
 FIXTURE_ROOT = REPO_ROOT / "tests" / "fixtures" / "cpp_quantization_goldens"
 SCALED_FP8_SCHEMES = ("scaled-fp8-e4m3fn/v1", "scaled-fp8-e5m2/v1")
 SCALED_FP8_GRANULARITIES = ("per_tensor", "per_axis", "per_group", "per_block")
-MLX_AFFINE_SCHEMES = ("mlx-affine-uint4/v1", "mlx-affine-uint8/v1")
+MLX_AFFINE_SCHEMES = (
+    "mlx-affine-uint2/v1",
+    "mlx-affine-uint3/v1",
+    "mlx-affine-uint4/v1",
+    "mlx-affine-uint5/v1",
+    "mlx-affine-uint6/v1",
+    "mlx-affine-uint8/v1",
+)
+MLX_AFFINE_STORAGE = {
+    "mlx-affine-uint2/v1": "uint2",
+    "mlx-affine-uint3/v1": "uint8",
+    "mlx-affine-uint4/v1": "uint4",
+    "mlx-affine-uint5/v1": "uint8",
+    "mlx-affine-uint6/v1": "uint8",
+    "mlx-affine-uint8/v1": "uint8",
+}
 MLX_GROUP_SIZES = (32, 64, 128)
 MLX_PARAMETER_DTYPES = ("float32", "float16", "bfloat16")
 
@@ -216,9 +231,7 @@ def test_mlx_affine_golden_coverage() -> None:
             assert "bias_value_id" not in descriptor, case["name"]
             continue
         assert descriptor["scheme"] == case["scheme"]
-        assert descriptor["storage_dtype"] == (
-            "uint4" if case["scheme"] == "mlx-affine-uint4/v1" else "uint8"
-        )
+        assert descriptor["storage_dtype"] == MLX_AFFINE_STORAGE[case["scheme"]]
         assert descriptor["granularity"] == "per_group"
         assert descriptor["zero_point_value_id"] is None
         assert isinstance(descriptor["bias_value_id"], int)
