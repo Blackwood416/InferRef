@@ -14,8 +14,16 @@ from inferref.quantization import (
     QuantizationError,
     QuantizationSpec,
     dequantize,
+    mlx_affine_linear_w2a16,
+    mlx_affine_linear_w2a16_bf16,
+    mlx_affine_linear_w3a16,
+    mlx_affine_linear_w3a16_bf16,
     mlx_affine_linear_w4a16,
     mlx_affine_linear_w4a16_bf16,
+    mlx_affine_linear_w5a16,
+    mlx_affine_linear_w5a16_bf16,
+    mlx_affine_linear_w6a16,
+    mlx_affine_linear_w6a16_bf16,
     mlx_affine_linear_w8a16,
     mlx_affine_linear_w8a16_bf16,
 )
@@ -27,6 +35,7 @@ from inferref.quantization.importers import (
     unpack_mlx_uint32_weight,
 )
 from inferref.quantization.importers.mlx import read_safetensors
+from inferref.quantization.spec import MLX_AFFINE_BITS
 from inferref.tensor import codec
 from inferref.tensor.dtype_numpy import bfloat16_bytes_to_float32
 from inferref.testcase.extract import ExtractedTestcase, ExtractionError
@@ -48,29 +57,34 @@ def _load_builders():
 builders = _load_builders()
 
 LINEAR_HELPERS = {
-    (4, "float16"): (
-        "linear/mlx-affine-w4a16/v1",
-        mlx_affine_linear_w4a16,
-    ),
-    (4, "bfloat16"): (
-        "linear/mlx-affine-w4a16-bf16/v1",
-        mlx_affine_linear_w4a16_bf16,
-    ),
-    (8, "float16"): (
-        "linear/mlx-affine-w8a16/v1",
-        mlx_affine_linear_w8a16,
-    ),
-    (8, "bfloat16"): (
-        "linear/mlx-affine-w8a16-bf16/v1",
-        mlx_affine_linear_w8a16_bf16,
-    ),
+    (2, "float16"): ("linear/mlx-affine-w2a16/v1", mlx_affine_linear_w2a16),
+    (2, "bfloat16"): ("linear/mlx-affine-w2a16-bf16/v1", mlx_affine_linear_w2a16_bf16),
+    (3, "float16"): ("linear/mlx-affine-w3a16/v1", mlx_affine_linear_w3a16),
+    (3, "bfloat16"): ("linear/mlx-affine-w3a16-bf16/v1", mlx_affine_linear_w3a16_bf16),
+    (4, "float16"): ("linear/mlx-affine-w4a16/v1", mlx_affine_linear_w4a16),
+    (4, "bfloat16"): ("linear/mlx-affine-w4a16-bf16/v1", mlx_affine_linear_w4a16_bf16),
+    (5, "float16"): ("linear/mlx-affine-w5a16/v1", mlx_affine_linear_w5a16),
+    (5, "bfloat16"): ("linear/mlx-affine-w5a16-bf16/v1", mlx_affine_linear_w5a16_bf16),
+    (6, "float16"): ("linear/mlx-affine-w6a16/v1", mlx_affine_linear_w6a16),
+    (6, "bfloat16"): ("linear/mlx-affine-w6a16-bf16/v1", mlx_affine_linear_w6a16_bf16),
+    (8, "float16"): ("linear/mlx-affine-w8a16/v1", mlx_affine_linear_w8a16),
+    (8, "bfloat16"): ("linear/mlx-affine-w8a16-bf16/v1", mlx_affine_linear_w8a16_bf16),
+}
+
+MLX_STORAGE_DTYPES = {
+    2: "uint2",
+    3: "uint8",
+    4: "uint4",
+    5: "uint8",
+    6: "uint8",
+    8: "uint8",
 }
 
 
 def _codes_view(codes: np.ndarray, storage_dtype: str):
     array = np.asarray(codes, dtype=np.uint8)
-    if storage_dtype == "uint4":
-        payload = codec.pack_nibbles(array, "uint4")
+    if storage_dtype in ("uint2", "uint4"):
+        payload = codec.pack_subbyte(array, storage_dtype)
     else:
         payload = array.tobytes()
     return codec.decode(
@@ -114,7 +128,7 @@ def _dequantize_item(item: ImportedQuantization) -> np.ndarray:
 
 
 def _linear_output(item: ImportedQuantization, x: np.ndarray, x_dtype: str) -> np.ndarray:
-    bits = 4 if item.spec.storage_dtype == "uint4" else 8
+    bits = MLX_AFFINE_BITS[item.spec.scheme]
     _, helper = LINEAR_HELPERS[(bits, x_dtype)]
     values = {
         value_id: _parameter_view(item.parameters[value_id])
@@ -177,24 +191,119 @@ def test_unpack_mlx_uint32_weight_lsb_first_vectors() -> None:
     assert three_dimensional.dtype == np.dtype("uint8")
 
 
-def test_unpack_mlx_uint32_weight_never_mutates_input() -> None:
-    words = np.array([[0x01234567, 0xFEDCBA98]], dtype=np.uint32)
+def test_unpack_mlx_uint32_weight_two_bit_lsb_first_vectors() -> None:
+    words2 = np.array([[0xE4E4E4E4, 0x1B1B1B1B]], dtype=np.uint32)
+    unpacked2 = unpack_mlx_uint32_weight(words2, bits=2)
+    assert unpacked2.dtype == np.dtype("uint8")
+    assert unpacked2.shape == (1, 32)
+    assert unpacked2.flags.c_contiguous
+    np.testing.assert_array_equal(
+        unpacked2[0],
+        np.array([0, 1, 2, 3] * 4 + [3, 2, 1, 0] * 4, dtype=np.uint8),
+    )
+
+
+def _pack_stream_words(codes: np.ndarray, bits: int) -> np.ndarray:
+    """Reference little-endian bit-stream packing for non-power-of-two widths."""
+    raw = bytearray()
+    if bits == 3:
+        for start in range(0, len(codes), 8):
+            value = sum(int(codes[start + i]) << (3 * i) for i in range(8))
+            raw += bytes((value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF))
+    elif bits == 5:
+        for start in range(0, len(codes), 8):
+            value = sum(int(codes[start + i]) << (5 * i) for i in range(8))
+            raw += bytes((value >> (8 * i)) & 0xFF for i in range(5))
+    else:
+        for start in range(0, len(codes), 4):
+            value = sum(int(codes[start + i]) << (6 * i) for i in range(4))
+            raw += bytes((value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF))
+    return np.frombuffer(bytes(raw), dtype="<u4").astype(np.uint32).reshape(1, -1)
+
+
+@pytest.mark.parametrize(
+    ("bits", "codes"),
+    [
+        (3, np.array([(i * 5 + 1) % 8 for i in range(32)], dtype=np.uint8)),
+        (5, np.array([(i * 7 + 3) % 32 for i in range(32)], dtype=np.uint8)),
+        (6, np.array([(i * 11 + 5) % 64 for i in range(32)], dtype=np.uint8)),
+    ],
+)
+def test_unpack_mlx_uint32_weight_bitstream_vectors(bits, codes) -> None:
+    words = _pack_stream_words(codes, bits)
+    assert words.dtype == np.dtype("uint32")
+    unpacked = unpack_mlx_uint32_weight(words, bits=bits)
+    assert unpacked.dtype == np.dtype("uint8")
+    assert unpacked.shape == (1, 32)
+    assert unpacked.flags.c_contiguous
+    np.testing.assert_array_equal(unpacked[0], codes)
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+def test_unpack_mlx_uint32_weight_never_mutates_input(bits) -> None:
+    rng = np.random.default_rng(1000 + bits)
+    words = rng.integers(0, 2**32, size=(4, 15), dtype=np.uint32)
     snapshot = words.copy()
-    unpacked = unpack_mlx_uint32_weight(words, bits=4)
+    unpacked = unpack_mlx_uint32_weight(words, bits=bits)
     np.testing.assert_array_equal(words, snapshot)
     assert not np.shares_memory(unpacked, words)
-    assert unpacked.min() >= 0 and unpacked.max() <= 15
+    assert unpacked.dtype == np.dtype("uint8")
+    assert unpacked.flags.c_contiguous
+    assert unpacked.min() >= 0 and unpacked.max() <= (1 << bits) - 1
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+def test_unpack_mlx_uint32_weight_handles_non_contiguous_input(bits) -> None:
+    rng = np.random.default_rng(2000 + bits)
+    base = rng.integers(0, 2**32, size=(8, 45), dtype=np.uint32)
+    snapshot = base.copy()
+    non_contiguous = base[::2, ::3]
+    assert not non_contiguous.flags.c_contiguous
+    unpacked = unpack_mlx_uint32_weight(non_contiguous, bits=bits)
+    expected = _naive_unpack(np.ascontiguousarray(non_contiguous), bits=bits)
+    assert unpacked.shape == expected.shape
+    assert unpacked.flags.c_contiguous
+    np.testing.assert_array_equal(unpacked, expected)
+    np.testing.assert_array_equal(base, snapshot)
 
 
 def _naive_unpack(packed: np.ndarray, bits: int) -> np.ndarray:
-    pack_factor = 32 // bits
-    shifts = np.arange(pack_factor, dtype=np.uint32) * np.uint32(bits)
-    mask = np.uint32((1 << bits) - 1)
-    codes = ((packed[..., None] >> shifts) & mask).astype(np.uint8)
-    return codes.reshape(*packed.shape[:-1], packed.shape[-1] * pack_factor)
+    """Independent row-by-row reference decoder for all MLX affine widths."""
+    if bits in (2, 4, 8):
+        pack_factor = 32 // bits
+        shifts = np.arange(pack_factor, dtype=np.uint32) * np.uint32(bits)
+        mask = np.uint32((1 << bits) - 1)
+        codes = ((packed[..., None] >> shifts) & mask).astype(np.uint8)
+        return codes.reshape(*packed.shape[:-1], packed.shape[-1] * pack_factor)
+    leading = packed.shape[:-1]
+    last = (packed.shape[-1] * 32) // bits
+    if packed.size == 0:
+        return np.zeros((*leading, last), dtype=np.uint8)
+    rows = packed.reshape(-1, packed.shape[-1])
+    decoded_rows: list[list[int]] = []
+    for row in rows:
+        raw = row.astype("<u4").tobytes()
+        values: list[int] = []
+        if bits == 3:
+            for offset in range(0, len(raw), 3):
+                val = raw[offset] | (raw[offset + 1] << 8) | (raw[offset + 2] << 16)
+                values.extend((val >> (3 * i)) & 0x7 for i in range(8))
+        elif bits == 5:
+            for offset in range(0, len(raw), 5):
+                val = sum(raw[offset + j] << (8 * j) for j in range(5))
+                values.extend((val >> (5 * i)) & 0x1F for i in range(8))
+        else:
+            for offset in range(0, len(raw), 3):
+                val = raw[offset] | (raw[offset + 1] << 8) | (raw[offset + 2] << 16)
+                values.extend((val >> (6 * i)) & 0x3F for i in range(4))
+        decoded_rows.append(values)
+    result = np.array(decoded_rows, dtype=np.uint8)
+    if not leading:
+        return result[0]
+    return result.reshape(*leading, len(decoded_rows[0]))
 
 
-@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 @pytest.mark.parametrize("group_size", [32, 64, 128])
 def test_unpack_mlx_uint32_weight_chunked_matches_naive(
     monkeypatch, bits, group_size
@@ -202,8 +311,7 @@ def test_unpack_mlx_uint32_weight_chunked_matches_naive(
     import inferref.quantization.importers.mlx as mlx_importer
 
     monkeypatch.setattr(mlx_importer, "_UNPACK_CHUNK_BYTES", 64)
-    pack_factor = 32 // bits
-    columns = (2 * group_size) // pack_factor
+    columns = (2 * group_size * bits) // 32
     rng = np.random.default_rng(bits * 1000 + group_size)
     words = rng.integers(0, 2**32 - 1, size=(37, columns), dtype=np.uint32)
     shapes = (
@@ -218,16 +326,18 @@ def test_unpack_mlx_uint32_weight_chunked_matches_naive(
             packed = words
         else:
             packed = words[: 5 * 7].reshape(shape)
+        snapshot = packed.copy()
         unpacked = unpack_mlx_uint32_weight(packed, bits=bits)
         expected = _naive_unpack(packed, bits=bits)
         assert unpacked.shape == expected.shape
         assert unpacked.dtype == np.dtype("uint8")
         assert unpacked.flags.c_contiguous
         np.testing.assert_array_equal(unpacked, expected)
+        np.testing.assert_array_equal(packed, snapshot)
 
 
-@pytest.mark.parametrize("bits", [4, 8])
-@pytest.mark.parametrize("shape", [(3, 0), (0, 4)])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+@pytest.mark.parametrize("shape", [(3, 0), (0, 15)])
 def test_unpack_mlx_uint32_weight_zero_length_shapes(bits, shape) -> None:
     packed = np.zeros(shape, dtype=np.uint32)
     unpacked = unpack_mlx_uint32_weight(packed, bits=bits)
@@ -238,7 +348,19 @@ def test_unpack_mlx_uint32_weight_zero_length_shapes(bits, shape) -> None:
     np.testing.assert_array_equal(unpacked, expected)
 
 
-@pytest.mark.parametrize("bits", [2, 3, 6, 16, True, False, 4.0, "4", None])
+@pytest.mark.parametrize(
+    ("bits", "packed_last"),
+    [(3, 1), (3, 2), (5, 1), (5, 2), (5, 3), (6, 1), (6, 2)],
+)
+def test_unpack_mlx_uint32_weight_rejects_misaligned_packed_last(
+    bits, packed_last
+) -> None:
+    packed = np.zeros((2, packed_last), dtype=np.uint32)
+    with pytest.raises(QuantizationError, match="aligned|divisible"):
+        unpack_mlx_uint32_weight(packed, bits=bits)
+
+
+@pytest.mark.parametrize("bits", [1, 7, 16, True, False, 4.0, "4", None])
 def test_unpack_mlx_uint32_weight_rejects_invalid_bits(bits) -> None:
     with pytest.raises(QuantizationError):
         unpack_mlx_uint32_weight(np.zeros((1, 2), dtype=np.uint32), bits=bits)
@@ -264,7 +386,7 @@ def test_unpack_mlx_uint32_weight_rejects_bad_inputs(packed) -> None:
 # -- weight import ----------------------------------------------------------
 
 
-@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 @pytest.mark.parametrize("group_size", [32, 64, 128])
 @pytest.mark.parametrize("scale_dtype", ["float32", "float16", "bfloat16"])
 @pytest.mark.parametrize("bias_dtype", ["float32", "float16", "bfloat16"])
@@ -294,10 +416,8 @@ def test_import_mlx_affine_weight_projects_all_layouts_and_parameter_dtypes(
     )
     assert isinstance(item, ImportedQuantization)
     spec = item.spec
-    assert spec.scheme == (
-        "mlx-affine-uint4/v1" if bits == 4 else "mlx-affine-uint8/v1"
-    )
-    assert spec.storage_dtype == ("uint4" if bits == 4 else "uint8")
+    assert spec.scheme == f"mlx-affine-uint{bits}/v1"
+    assert spec.storage_dtype == MLX_STORAGE_DTYPES[bits]
     assert spec.granularity == "per_group"
     assert spec.axis == 1
     assert spec.group_size == group_size
@@ -363,49 +483,49 @@ def test_import_mlx_affine_weight_accepts_nonpositive_scales() -> None:
     np.testing.assert_array_equal(_dequantize_item(item), expected)
 
 
-def test_import_mlx_affine_weight_infers_bits_and_group_size_when_unambiguous() -> None:
-    bits4_group32 = builders.mlx_affine_fixture(bits=4, group_size=32)
-    for kwargs in (
-        {"bits": 4},
-        {"group_size": 32},
-        {},
-    ):
-        item = import_mlx_affine_weight(
-            bits4_group32["weight"],
-            bits4_group32["scales"],
-            bits4_group32["biases"],
-            scale_value_id=10,
-            bias_value_id=13,
-            **kwargs,
-        )
-        assert item.spec.scheme == "mlx-affine-uint4/v1"
-        assert item.spec.group_size == 32
-        np.testing.assert_array_equal(item.codes, bits4_group32["codes"])
-
-    bits8_group128 = builders.mlx_affine_fixture(
-        bits=8, group_size=128, out_features=1, in_features=256
+@pytest.mark.parametrize(
+    ("bits", "group_size"),
+    [(2, 32), (3, 32), (5, 32), (5, 64), (5, 128), (6, 128), (8, 128)],
+)
+def test_import_mlx_affine_weight_infers_bits_and_group_size_when_unambiguous(
+    bits, group_size
+) -> None:
+    fixture = builders.mlx_affine_fixture(
+        bits=bits, group_size=group_size, out_features=1, in_features=256
     )
     for kwargs in (
-        {"bits": 8},
-        {"group_size": 128},
+        {"bits": bits},
+        {"group_size": group_size},
         {},
     ):
         item = import_mlx_affine_weight(
-            bits8_group128["weight"],
-            bits8_group128["scales"],
-            bits8_group128["biases"],
+            fixture["weight"],
+            fixture["scales"],
+            fixture["biases"],
             scale_value_id=10,
             bias_value_id=13,
             **kwargs,
         )
-        assert item.spec.scheme == "mlx-affine-uint8/v1"
-        assert item.spec.group_size == 128
-        np.testing.assert_array_equal(item.codes, bits8_group128["codes"])
+        assert item.spec.scheme == f"mlx-affine-uint{bits}/v1"
+        assert item.spec.group_size == group_size
+        np.testing.assert_array_equal(item.codes, fixture["codes"])
 
 
 @pytest.mark.parametrize(
     ("bits", "group_size"),
-    [(4, 64), (4, 128), (8, 64)],
+    [
+        (2, 64),
+        (4, 32),
+        (2, 128),
+        (4, 64),
+        (8, 32),
+        (3, 64),
+        (6, 32),
+        (3, 128),
+        (6, 64),
+        (4, 128),
+        (8, 64),
+    ],
 )
 def test_import_mlx_affine_weight_rejects_ambiguous_inference(bits, group_size) -> None:
     fixture = builders.mlx_affine_fixture(
@@ -422,12 +542,56 @@ def test_import_mlx_affine_weight_rejects_ambiguous_inference(bits, group_size) 
 
 
 @pytest.mark.parametrize(
+    ("bits", "group_size"),
+    [
+        (2, 64),
+        (4, 32),
+        (2, 128),
+        (4, 64),
+        (8, 32),
+        (3, 64),
+        (6, 32),
+        (3, 128),
+        (6, 64),
+        (4, 128),
+        (8, 64),
+    ],
+)
+def test_import_mlx_affine_weight_explicit_resolves_ambiguous_inference(
+    bits, group_size
+) -> None:
+    fixture = builders.mlx_affine_fixture(
+        bits=bits, group_size=group_size, out_features=1, in_features=256
+    )
+    for kwargs in (
+        {"bits": bits},
+        {"group_size": group_size},
+        {"bits": bits, "group_size": group_size},
+    ):
+        item = import_mlx_affine_weight(
+            fixture["weight"],
+            fixture["scales"],
+            fixture["biases"],
+            scale_value_id=10,
+            bias_value_id=13,
+            **kwargs,
+        )
+        assert item.spec.scheme == f"mlx-affine-uint{bits}/v1"
+        assert item.spec.group_size == group_size
+        np.testing.assert_array_equal(item.codes, fixture["codes"])
+
+
+@pytest.mark.parametrize(
     "kwargs",
     [
         {"bits": 4, "group_size": 64},
         {"bits": 8, "group_size": 32},
         {"bits": 8, "group_size": 64},
         {"bits": 4, "group_size": 128},
+        {"bits": 2, "group_size": 32},
+        {"bits": 3, "group_size": 32},
+        {"bits": 5, "group_size": 32},
+        {"bits": 6, "group_size": 64},
     ],
 )
 def test_import_mlx_affine_weight_rejects_explicit_layout_disagreement(kwargs) -> None:
@@ -445,7 +609,7 @@ def test_import_mlx_affine_weight_rejects_explicit_layout_disagreement(kwargs) -
         )
 
 
-@pytest.mark.parametrize("bits", [2, 3, 6, 16, True, "4", 4.0])
+@pytest.mark.parametrize("bits", [1, 7, 16, True, "4", 4.0])
 def test_import_mlx_affine_weight_rejects_unsupported_bits(bits) -> None:
     fixture = builders.mlx_affine_fixture(bits=4, group_size=32)
     with pytest.raises(QuantizationError):
@@ -460,10 +624,8 @@ def test_import_mlx_affine_weight_rejects_unsupported_bits(bits) -> None:
         )
 
 
-@pytest.mark.parametrize("packed_last", [4, 6, 12])
-def test_import_mlx_affine_weight_rejects_2_3_6_bit_packed_shapes(packed_last) -> None:
-    # Shapes that would correspond to 2-bit, 3-bit or 6-bit packing cannot be
-    # interpreted as 4-bit/8-bit MLX affine layouts.
+@pytest.mark.parametrize("packed_last", [1, 2, 5, 7])
+def test_import_mlx_affine_weight_rejects_unmatched_packed_shapes(packed_last) -> None:
     weight = np.zeros((4, packed_last), dtype=np.uint32)
     scales = np.ones((4, 2), dtype=np.float32)
     biases = np.zeros((4, 2), dtype=np.float32)
@@ -475,7 +637,7 @@ def test_import_mlx_affine_weight_rejects_2_3_6_bit_packed_shapes(packed_last) -
             scale_value_id=10,
             bias_value_id=13,
         )
-    with pytest.raises(QuantizationError):
+    with pytest.raises(QuantizationError, match="explicit"):
         import_mlx_affine_weight(
             weight,
             scales,
@@ -487,9 +649,63 @@ def test_import_mlx_affine_weight_rejects_2_3_6_bit_packed_shapes(packed_last) -
         )
 
 
-def test_import_mlx_affine_weight_supports_batched_leading_dimensions() -> None:
+@pytest.mark.parametrize("bits", [3, 5, 6])
+def test_import_mlx_affine_weight_rejects_misaligned_explicit_bits(bits) -> None:
+    weight = np.zeros((4, 1), dtype=np.uint32)
+    scales = np.ones((4, 1), dtype=np.float32)
+    biases = np.zeros((4, 1), dtype=np.float32)
+    with pytest.raises(QuantizationError, match="explicit"):
+        import_mlx_affine_weight(
+            weight,
+            scales,
+            biases,
+            bits=bits,
+            group_size=32,
+            scale_value_id=10,
+            bias_value_id=13,
+        )
+
+
+def test_import_mlx_affine_weight_packed_last_12_ambiguity_is_resolvable() -> None:
+    weight = np.zeros((4, 12), dtype=np.uint32)
+    scales = np.ones((4, 2), dtype=np.float32)
+    biases = np.zeros((4, 2), dtype=np.float32)
+    with pytest.raises(QuantizationError, match="ambiguous"):
+        import_mlx_affine_weight(
+            weight,
+            scales,
+            biases,
+            scale_value_id=10,
+            bias_value_id=13,
+        )
+    for kwargs, expected in (
+        ({"bits": 3}, (3, 64)),
+        ({"group_size": 32}, (6, 32)),
+        ({"bits": 6, "group_size": 32}, (6, 32)),
+    ):
+        item = import_mlx_affine_weight(
+            weight,
+            scales,
+            biases,
+            scale_value_id=10,
+            bias_value_id=13,
+            **kwargs,
+        )
+        expected_bits, expected_group = expected
+        assert item.spec.scheme == f"mlx-affine-uint{expected_bits}/v1"
+        assert item.spec.storage_dtype == MLX_STORAGE_DTYPES[expected_bits]
+        assert item.spec.group_size == expected_group
+        assert item.spec.logical_shape == (
+            4,
+            weight.shape[-1] * 32 // expected_bits,
+        )
+        assert item.codes.shape == item.spec.logical_shape
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+def test_import_mlx_affine_weight_supports_batched_leading_dimensions(bits) -> None:
     fixture = builders.mlx_affine_fixture(
-        bits=4, group_size=32, out_features=2, in_features=64
+        bits=bits, group_size=32, out_features=2, in_features=64
     )
     weight = np.stack([fixture["weight"], fixture["weight"][::-1]], axis=0)
     scales = np.stack([fixture["scales"], fixture["scales"][::-1]], axis=0)
@@ -498,7 +714,7 @@ def test_import_mlx_affine_weight_supports_batched_leading_dimensions() -> None:
         weight,
         scales,
         biases,
-        bits=4,
+        bits=bits,
         group_size=32,
         scale_value_id=10,
         bias_value_id=13,
@@ -980,8 +1196,16 @@ def test_read_safetensors_rejects_malformed_headers_and_offsets(tmp_path) -> Non
 @pytest.mark.parametrize(
     ("bits", "x_dtype", "scale_dtype", "bias_dtype"),
     [
+        (2, "float16", "float32", "bfloat16"),
+        (2, "bfloat16", "float16", "float32"),
+        (3, "float16", "bfloat16", "float16"),
+        (3, "bfloat16", "float32", "bfloat16"),
         (4, "float16", "float32", "bfloat16"),
         (4, "bfloat16", "bfloat16", "float32"),
+        (5, "float16", "float16", "bfloat16"),
+        (5, "bfloat16", "bfloat16", "float16"),
+        (6, "float16", "float32", "float16"),
+        (6, "bfloat16", "float16", "bfloat16"),
         (8, "float16", "float16", "float16"),
         (8, "bfloat16", "float32", "float32"),
     ],
@@ -1034,14 +1258,16 @@ def test_import_mlx_affine_linear_testcase_raw_arrays(
         encoding="utf-8"
     )
     assert manifest["contracts"] == [LINEAR_HELPERS[(bits, x_dtype)][0]]
+    assert manifest["nodes"][0]["canonical_name"] == (
+        f"inferref.linear_mlx_affine_w{bits}a16.default"
+    )
     assert [item["name"] for item in manifest["inputs"]] == ["x", "weight"]
     assert [item["name"] for item in manifest["outputs"]] == ["y"]
     assert [item["value_id"] for item in manifest["quantization_parameters"]] == [1, 2]
-    assert "quantization/mlx-affine-uint4/v1/per_group" in manifest["requirements"][
-        "features"
-    ] or "quantization/mlx-affine-uint8/v1/per_group" in manifest["requirements"][
-        "features"
-    ]
+    assert (
+        f"quantization/mlx-affine-uint{bits}/v1/per_group"
+        in manifest["requirements"]["features"]
+    )
     assert manifest["requirements"]["contracts"] == [
         LINEAR_HELPERS[(bits, x_dtype)][0]
     ]
@@ -1052,7 +1278,7 @@ def test_import_mlx_affine_linear_testcase_raw_arrays(
     assert x_view.dtype == x_dtype
     assert x_view.shape == x.shape
     np.testing.assert_array_equal(x_view.data, x)
-    assert weight_view.dtype == ("uint4" if bits == 4 else "uint8")
+    assert weight_view.dtype == MLX_STORAGE_DTYPES[bits]
     assert weight_view.shape == fixture["codes"].shape
     np.testing.assert_array_equal(weight_view.data, fixture["codes"])
     parameters = {
@@ -1086,15 +1312,55 @@ def test_import_mlx_affine_linear_testcase_raw_arrays(
         )
 
 
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+@pytest.mark.parametrize("x_dtype", ["float16", "bfloat16"])
+def test_import_mlx_affine_linear_testcase_default_name_and_operator(
+    tmp_path, bits, x_dtype
+) -> None:
+    fixture = builders.mlx_affine_fixture(
+        bits=bits, group_size=32, out_features=2, in_features=64
+    )
+    x = _input_x(x_dtype)
+    result = import_mlx_affine_linear_testcase(
+        x,
+        fixture["weight"],
+        fixture["scales"],
+        fixture["biases"],
+        output_dir=tmp_path / f"{bits}-{x_dtype}",
+        bits=bits,
+        group_size=32,
+        x_dtype=x_dtype,
+    )
+    expected_name = f"mlx-affine-w{bits}a16" + (
+        "-bf16" if x_dtype == "bfloat16" else ""
+    )
+    assert result.name == expected_name
+    validation = validate_testcase(result.path)
+    assert validation.valid, validation.to_dict()
+    manifest = validation.manifest
+    assert manifest["contracts"] == [LINEAR_HELPERS[(bits, x_dtype)][0]]
+    assert manifest["nodes"][0]["canonical_name"] == (
+        f"inferref.linear_mlx_affine_w{bits}a16.default"
+    )
+    assert manifest["requirements"]["contracts"] == [
+        LINEAR_HELPERS[(bits, x_dtype)][0]
+    ]
+    assert (
+        f"quantization/mlx-affine-uint{bits}/v1/per_group"
+        in manifest["requirements"]["features"]
+    )
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 @pytest.mark.parametrize(
     ("scale_dtype", "bias_dtype"),
     [("float16", "float16"), ("bfloat16", "bfloat16"), ("float16", "bfloat16")],
 )
 def test_import_mlx_affine_linear_testcase_preserves_native_parameter_dtypes(
-    tmp_path, scale_dtype, bias_dtype
+    tmp_path, bits, scale_dtype, bias_dtype
 ) -> None:
     fixture = builders.mlx_affine_fixture(
-        bits=4,
+        bits=bits,
         group_size=32,
         out_features=4,
         in_features=64,
@@ -1107,8 +1373,8 @@ def test_import_mlx_affine_linear_testcase_preserves_native_parameter_dtypes(
         fixture["weight"],
         fixture["scales"],
         fixture["biases"],
-        output_dir=tmp_path / f"native-{scale_dtype}-{bias_dtype}",
-        bits=4,
+        output_dir=tmp_path / f"native-{bits}-{scale_dtype}-{bias_dtype}",
+        bits=bits,
         group_size=32,
         x_dtype="float16",
     )
@@ -1133,7 +1399,7 @@ def test_import_mlx_affine_linear_testcase_preserves_native_parameter_dtypes(
         fixture["weight"],
         fixture["scales"],
         fixture["biases"],
-        bits=4,
+        bits=bits,
         group_size=32,
         scale_value_id=1,
         bias_value_id=2,
@@ -1143,9 +1409,10 @@ def test_import_mlx_affine_linear_testcase_preserves_native_parameter_dtypes(
         1: _parameter_view(views[1].as_float32()),
         2: _parameter_view(views[2].as_float32()),
     }
-    y_float32 = mlx_affine_linear_w4a16(
+    _, helper = LINEAR_HELPERS[(bits, "float16")]
+    y_float32 = helper(
         x,
-        _codes_view(item.codes, "uint4"),
+        _codes_view(item.codes, item.spec.storage_dtype),
         item.spec,
         values=f32_values,
     )
@@ -1154,9 +1421,13 @@ def test_import_mlx_affine_linear_testcase_preserves_native_parameter_dtypes(
     np.testing.assert_array_equal(saved_y, y_native)
 
 
-def test_mlx_native_parameter_linear_matches_float32_cast_bit_for_bit() -> None:
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+@pytest.mark.parametrize("x_dtype", ["float16", "bfloat16"])
+def test_mlx_native_parameter_linear_matches_float32_cast_bit_for_bit(
+    bits, x_dtype
+) -> None:
     fixture = builders.mlx_affine_fixture(
-        bits=4,
+        bits=bits,
         group_size=32,
         out_features=4,
         in_features=64,
@@ -1178,20 +1449,21 @@ def test_mlx_native_parameter_linear_matches_float32_cast_bit_for_bit() -> None:
         fixture["weight"],
         scales,
         biases,
-        bits=4,
+        bits=bits,
         group_size=32,
         scale_value_id=1,
         bias_value_id=2,
     )
-    x = _input_x("float16")
-    y_native = _linear_output(item, x, "float16")
+    x = _input_x(x_dtype)
+    y_native = _linear_output(item, x, x_dtype)
     f32_values = {
         1: _parameter_view(bfloat16_bytes_to_float32(scales)),
         2: _parameter_view(biases.astype(np.float32)),
     }
-    y_float32 = mlx_affine_linear_w4a16(
+    _, helper = LINEAR_HELPERS[(bits, x_dtype)]
+    y_float32 = helper(
         x,
-        _codes_view(item.codes, "uint4"),
+        _codes_view(item.codes, item.spec.storage_dtype),
         item.spec,
         values=f32_values,
     )
@@ -1200,17 +1472,18 @@ def test_mlx_native_parameter_linear_matches_float32_cast_bit_for_bit() -> None:
     assert not np.array_equal(biases.astype(np.float32), biases_f32)
 
 
-def test_import_mlx_affine_linear_testcase_safetensors_path(tmp_path) -> None:
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+def test_import_mlx_affine_linear_testcase_safetensors_path(tmp_path, bits) -> None:
     prefix = "model.layers.0.self_attn.q_proj"
     fixture = builders.mlx_affine_fixture(
-        bits=4,
+        bits=bits,
         group_size=32,
         out_features=4,
         in_features=64,
         scale_dtype="bfloat16",
         bias_dtype="float16",
     )
-    path = tmp_path / "model.safetensors"
+    path = tmp_path / f"model-{bits}.safetensors"
     path.write_bytes(
         builders.build_safetensors(
             {
@@ -1225,18 +1498,18 @@ def test_import_mlx_affine_linear_testcase_safetensors_path(tmp_path) -> None:
     via_weight = import_mlx_affine_linear_testcase(
         x,
         path,
-        output_dir=tmp_path / "via-weight",
+        output_dir=tmp_path / f"via-weight-{bits}",
         layer_prefix=prefix,
-        bits=4,
+        bits=bits,
         group_size=32,
         name="path-case",
     )
     via_keyword = import_mlx_affine_linear_testcase(
         x,
         safetensors_path=path,
-        output_dir=tmp_path / "via-keyword",
+        output_dir=tmp_path / f"via-keyword-{bits}",
         layer_prefix=prefix,
-        bits=4,
+        bits=bits,
         name="path-case",
     )
     raw = import_mlx_affine_linear_testcase(
@@ -1244,8 +1517,8 @@ def test_import_mlx_affine_linear_testcase_safetensors_path(tmp_path) -> None:
         fixture["weight"],
         fixture["scales"],
         fixture["biases"],
-        output_dir=tmp_path / "raw",
-        bits=4,
+        output_dir=tmp_path / f"raw-{bits}",
+        bits=bits,
         group_size=32,
         name="path-case",
     )

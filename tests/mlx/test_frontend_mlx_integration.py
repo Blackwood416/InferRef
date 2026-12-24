@@ -30,7 +30,11 @@ from inferref.quantization.importers.mlx import (
 )
 from inferref.quantization.reference import (
     dequantize_mlx_affine,
+    mlx_affine_linear_w2a16,
+    mlx_affine_linear_w3a16,
     mlx_affine_linear_w4a16,
+    mlx_affine_linear_w5a16,
+    mlx_affine_linear_w6a16,
     mlx_affine_linear_w8a16,
 )
 from inferref.tensor import codec
@@ -42,6 +46,15 @@ pytestmark = pytest.mark.mlx
 QWEN35_DEFAULT_MODEL_DIR = Path(
     "E:/RiderProjects/InferRef/.scratch/models/Qwen3.5-0.8B-4bit"
 )
+
+LINEAR_HELPERS = {
+    2: mlx_affine_linear_w2a16,
+    3: mlx_affine_linear_w3a16,
+    4: mlx_affine_linear_w4a16,
+    5: mlx_affine_linear_w5a16,
+    6: mlx_affine_linear_w6a16,
+    8: mlx_affine_linear_w8a16,
+}
 
 
 def _tensor_view(data: np.ndarray, dtype: str) -> codec.TensorView:
@@ -62,7 +75,7 @@ def _to_float32(array: mx.array) -> np.ndarray:
     return data.astype(np.float32)
 
 
-@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 def test_quantized_linear_output_matches_reference_helper(bits: int) -> None:
     mx.random.seed(0)
     hidden = 128
@@ -100,7 +113,7 @@ def test_quantized_linear_output_matches_reference_helper(bits: int) -> None:
     )
     spec = imported.spec
     codes = imported.codes
-    assert spec.scheme == ("mlx-affine-uint4/v1" if bits == 4 else "mlx-affine-uint8/v1")
+    assert spec.scheme == f"mlx-affine-uint{bits}/v1"
     assert spec.logical_shape == (out_features, hidden)
     assert spec.parameter_shape == (out_features, hidden // 64)
 
@@ -109,7 +122,7 @@ def test_quantized_linear_output_matches_reference_helper(bits: int) -> None:
         1: _tensor_view(scales_np, "float16"),
         2: _tensor_view(biases_np, "float16"),
     }
-    helper = mlx_affine_linear_w4a16 if bits == 4 else mlx_affine_linear_w8a16
+    helper = LINEAR_HELPERS[bits]
     reference = helper(x_np, weight_view, spec, values=values)
     assert reference.dtype == np.float16
     np.testing.assert_allclose(
@@ -174,6 +187,60 @@ def test_mx_quantize_import_dequantize_bit_exact(bits: int) -> None:
     assert np.array_equal(codes, unpack_mlx_uint32_weight(packed_np, bits=bits))
 
     weight_view = _tensor_view(codes, spec.storage_dtype)
+    values = {
+        1: _tensor_view(scales_np, "float32"),
+        2: _tensor_view(biases_np, "float32"),
+    }
+    dequantized = dequantize_mlx_affine(weight_view, spec, values=values)
+    expected_np = np.array(expected, dtype=np.float32)
+    assert np.array_equal(dequantized, expected_np)
+
+
+@pytest.mark.parametrize("bits", [2, 3, 5, 6])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+def test_mx_quantize_import_dequantize_bit_exact_non_power_of_two_bits(
+    bits: int, group_size: int
+) -> None:
+    mx.random.seed(100 + bits * 10 + group_size)
+    source = mx.random.normal((8, 128)).astype(mx.float32)
+    packed, scales, biases = mx.quantize(
+        source, group_size=group_size, bits=bits, mode="affine"
+    )
+    expected = mx.dequantize(
+        packed, scales, biases, group_size=group_size, bits=bits, mode="affine"
+    )
+    assert expected.dtype == mx.float32
+
+    packed_np, packed_dtype = convert.to_numpy(packed)
+    scales_np, scales_dtype = convert.to_numpy(scales)
+    biases_np, biases_dtype = convert.to_numpy(biases)
+    assert (packed_dtype, scales_dtype, biases_dtype) == (
+        "uint32",
+        "float32",
+        "float32",
+    )
+    assert packed_np.shape == (8, (128 * bits) // 32)
+
+    imported = import_mlx_affine_weight(
+        packed_np,
+        scales_np,
+        biases_np,
+        bits=bits,
+        group_size=group_size,
+        scale_value_id=1,
+        bias_value_id=2,
+    )
+    spec = imported.spec
+    storage = {2: "uint2", 3: "uint8", 5: "uint8", 6: "uint8"}[bits]
+    assert spec.scheme == f"mlx-affine-uint{bits}/v1"
+    assert spec.storage_dtype == storage
+    assert spec.logical_shape == (8, 128)
+    assert spec.parameter_shape == (8, 128 // group_size)
+    codes = imported.codes
+    assert codes.shape == (8, 128)
+    assert np.array_equal(codes, unpack_mlx_uint32_weight(packed_np, bits=bits))
+
+    weight_view = _tensor_view(codes, storage)
     values = {
         1: _tensor_view(scales_np, "float32"),
         2: _tensor_view(biases_np, "float32"),
@@ -295,6 +362,77 @@ def test_compile_mlx_step_trace_on_real_mlx_module(tmp_path: Path) -> None:
     expected, expected_dtype = convert.to_numpy(model(x))
     assert output_view.dtype == expected_dtype
     assert np.allclose(output_view.as_float32(), expected.astype(np.float32))
+
+
+@pytest.mark.parametrize("bits", [2, 3, 5, 6])
+def test_compile_mlx_step_trace_quantized_linear_non_power_of_two_bits(
+    tmp_path: Path, bits: int
+) -> None:
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.QuantizedLinear(
+                128, 8, group_size=64, bits=bits, bias=False
+            )
+
+        def __call__(self, x: mx.array) -> mx.array:
+            return self.proj(x)
+
+    mx.random.seed(40 + bits)
+    model = Model()
+    x = mx.random.normal((2, 128)).astype(mx.float16)
+    package = compile_mlx_step_trace(
+        model,
+        x,
+        output_dir=tmp_path / f"bits-{bits}",
+        step_id="prefill",
+        model_name=f"q{bits}",
+        seed=bits,
+    )
+    assert validate_package(package, check_payloads=True) == []
+    quantized = [
+        value for value in package.graph.values if value.quantization is not None
+    ]
+    assert len(quantized) == 1
+    weight = quantized[0]
+    spec = weight.quantization
+    storage = {2: "uint2", 3: "uint8", 5: "uint8", 6: "uint8"}[bits]
+    assert spec.scheme == f"mlx-affine-uint{bits}/v1"
+    assert spec.storage_dtype == storage
+    assert weight.dtype == storage
+    assert weight.shape == (8, 128)
+    assert spec.logical_shape == (8, 128)
+    assert spec.parameter_shape == (8, 2)
+    assert spec.group_size == 64
+    scales_value = package.graph.value(spec.scale_value_id)
+    biases_value = package.graph.value(spec.bias_value_id)
+    assert scales_value.dtype == biases_value.dtype == "float32"
+    weight_view = codec.read(package.tensor_payload_path(weight.capture.payload))
+    scales_view = codec.read(
+        package.tensor_payload_path(scales_value.capture.payload)
+    )
+    biases_view = codec.read(
+        package.tensor_payload_path(biases_value.capture.payload)
+    )
+    dequantized = dequantize_mlx_affine(
+        weight_view,
+        spec,
+        values={
+            spec.scale_value_id: scales_view,
+            spec.bias_value_id: biases_view,
+        },
+    )
+    expected = _to_float32(
+        mx.dequantize(
+            model.proj.weight,
+            model.proj.scales,
+            model.proj.biases,
+            group_size=64,
+            bits=bits,
+            mode="affine",
+        )
+    )
+    assert np.array_equal(dequantized, expected)
 
 
 class _PassThrough(nn.Module):

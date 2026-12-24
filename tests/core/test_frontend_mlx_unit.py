@@ -25,6 +25,7 @@ from inferref.frontend.mlx.hierarchical import (
 )
 from inferref.ir.manifest import NamedVersion
 from inferref.ir.validate import validate_package
+from inferref.quantization.reference import dequantize_mlx_affine
 from inferref.tensor import codec
 from inferref.tensor.dtype_numpy import float32_to_bfloat16_bytes
 
@@ -32,6 +33,85 @@ HIDDEN = 32
 INTERMEDIATE = 64
 GROUP_SIZE = 32
 BITS = 4
+
+MLX_STORAGE_DTYPES = {
+    2: "uint2",
+    3: "uint8",
+    4: "uint4",
+    5: "uint8",
+    6: "uint8",
+    8: "uint8",
+}
+
+
+def _pack_mlx_codes(codes: np.ndarray, bits: int) -> np.ndarray:
+    """Reference MLX affine packing for fake quantized modules."""
+    codes = np.asarray(codes, dtype=np.uint8)
+    if bits in (2, 4, 8):
+        pack_factor = 32 // bits
+        grouped = codes.reshape(
+            *codes.shape[:-1], codes.shape[-1] // pack_factor, pack_factor
+        )
+        words = np.zeros(grouped.shape[:-1], dtype=np.uint32)
+        for slot in range(pack_factor):
+            words |= grouped[..., slot].astype(np.uint32) << np.uint32(bits * slot)
+        return np.ascontiguousarray(words)
+    leading = codes.shape[:-1]
+    rows = codes.reshape(-1, codes.shape[-1])
+    encoded_rows = []
+    for row in rows:
+        raw = bytearray()
+        if bits == 3:
+            for start in range(0, row.size, 8):
+                value = sum(int(row[start + i]) << (3 * i) for i in range(8))
+                raw += bytes(
+                    (value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF)
+                )
+        elif bits == 5:
+            for start in range(0, row.size, 8):
+                value = sum(int(row[start + i]) << (5 * i) for i in range(8))
+                raw += bytes((value >> (8 * i)) & 0xFF for i in range(5))
+        else:
+            for start in range(0, row.size, 4):
+                value = sum(int(row[start + i]) << (6 * i) for i in range(4))
+                raw += bytes(
+                    (value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF)
+                )
+        encoded_rows.append(np.frombuffer(bytes(raw), dtype="<u4"))
+    return np.ascontiguousarray(
+        np.array(encoded_rows, dtype=np.uint32).reshape(*leading, -1)
+    )
+
+
+def _unpack_mlx_codes(words: np.ndarray, bits: int) -> np.ndarray:
+    """Reference MLX affine unpacking for fake quantized modules."""
+    words = np.asarray(words, dtype=np.uint32)
+    if bits in (2, 4, 8):
+        pack_factor = 32 // bits
+        shifts = np.arange(pack_factor, dtype=np.uint32) * np.uint32(bits)
+        mask = np.uint32((1 << bits) - 1)
+        codes = ((words[..., None] >> shifts) & mask).astype(np.uint8)
+        return codes.reshape(*words.shape[:-1], words.shape[-1] * pack_factor)
+    leading = words.shape[:-1]
+    rows = words.reshape(-1, words.shape[-1])
+    decoded_rows: list[list[int]] = []
+    for row in rows:
+        raw = row.astype("<u4").tobytes()
+        values: list[int] = []
+        if bits == 3:
+            for offset in range(0, len(raw), 3):
+                value = raw[offset] | (raw[offset + 1] << 8) | (raw[offset + 2] << 16)
+                values.extend((value >> (3 * i)) & 0x7 for i in range(8))
+        elif bits == 5:
+            for offset in range(0, len(raw), 5):
+                value = sum(raw[offset + j] << (8 * j) for j in range(5))
+                values.extend((value >> (5 * i)) & 0x1F for i in range(8))
+        else:
+            for offset in range(0, len(raw), 3):
+                value = raw[offset] | (raw[offset + 1] << 8) | (raw[offset + 2] << 16)
+                values.extend((value >> (6 * i)) & 0x3F for i in range(4))
+        decoded_rows.append(values)
+    return np.array(decoded_rows, dtype=np.uint8).reshape(*leading, -1)
 
 
 class FakeArray:
@@ -162,14 +242,11 @@ class QuantizedLinear(FakeModule):
         self.group_size = group_size
         self.mode = mode
         rng = np.random.default_rng(7)
-        pack_factor = 32 // bits
         logical = rng.integers(
             0, 1 << bits, size=(out_features, in_features)
-        ).astype(np.uint32)
-        reshaped = logical.reshape(out_features, in_features // pack_factor, pack_factor)
-        shifts = np.arange(pack_factor, dtype=np.uint32) * np.uint32(bits)
-        packed = np.sum(reshaped << shifts, axis=-1, dtype=np.uint32).astype(np.uint32)
-        self.weight = FakeArray(packed)
+        ).astype(np.uint8)
+        self.codes = logical
+        self.weight = FakeArray(_pack_mlx_codes(logical, bits))
         scale_values = rng.normal(size=(out_features, in_features // group_size)).astype(
             np.float32
         )
@@ -194,14 +271,7 @@ class QuantizedLinear(FakeModule):
     def __call__(self, x):
         self.last_input = x
         xnp = np.array(x, dtype=np.float32)
-        out_features, packed_cols = self.weight.shape
-        pack_factor = 32 // self.bits
-        words = np.array(self.weight)
-        codes = np.zeros((out_features, packed_cols * pack_factor), dtype=np.float32)
-        for slot in range(pack_factor):
-            codes[:, slot::pack_factor] = (
-                (words >> np.uint32(slot * self.bits)) & np.uint32((1 << self.bits) - 1)
-            ).astype(np.float32)
+        codes = _unpack_mlx_codes(np.array(self.weight), self.bits).astype(np.float32)
         scales = np.repeat(self.scale_values, self.group_size, axis=1)
         biases = np.repeat(self.bias_values, self.group_size, axis=1)
         value = xnp @ (codes * scales + biases).T
@@ -563,6 +633,87 @@ def test_quantized_linear_leaf_quantization_and_bfloat16_preservation(tmp_path) 
     assert "bias" not in op1.keyword_args
 
 
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+@pytest.mark.parametrize("scales_dtype", ["float32", "bfloat16"])
+def test_quantized_linear_leaf_supports_all_affine_bit_widths(
+    tmp_path, bits, scales_dtype
+) -> None:
+    class Root(FakeModule):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = self.register(
+                "proj",
+                QuantizedLinear(
+                    4,
+                    64,
+                    bits=bits,
+                    group_size=GROUP_SIZE,
+                    scales_dtype=scales_dtype,
+                ),
+            )
+
+        def __call__(self, x):
+            return self.proj(x)
+
+    model = Root()
+    x = FakeArray(
+        np.random.default_rng(3).normal(size=(2, 64)).astype(np.float32)
+    )
+    package = compile_mlx_step_trace(
+        model,
+        x,
+        output_dir=tmp_path / f"trace-{bits}-{scales_dtype}",
+        mx=FakeMx(),
+    )
+    assert validate_package(package, check_payloads=True) == []
+    quantized = [
+        value for value in package.graph.values if value.quantization is not None
+    ]
+    assert len(quantized) == 1
+    weight = quantized[0]
+    spec = weight.quantization
+    expected_storage = MLX_STORAGE_DTYPES[bits]
+    assert spec.scheme == f"mlx-affine-uint{bits}/v1"
+    assert spec.storage_dtype == expected_storage
+    assert weight.dtype == expected_storage
+    assert weight.shape == (4, 64)
+    assert spec.logical_shape == (4, 64)
+    assert spec.parameter_shape == (4, 2)
+    assert spec.group_size == GROUP_SIZE
+    scales_value = package.graph.value(spec.scale_value_id)
+    biases_value = package.graph.value(spec.bias_value_id)
+    assert scales_value.dtype == scales_dtype
+    assert biases_value.dtype == scales_dtype
+    weight_view = codec.read(package.tensor_payload_path(weight.capture.payload))
+    scales_view = codec.read(package.tensor_payload_path(scales_value.capture.payload))
+    biases_view = codec.read(package.tensor_payload_path(biases_value.capture.payload))
+    dequantized = dequantize_mlx_affine(
+        weight_view,
+        spec,
+        values={spec.scale_value_id: scales_view, spec.bias_value_id: biases_view},
+    )
+    proj = model.proj
+    indices = np.arange(64) // GROUP_SIZE
+    if scales_dtype == "float32":
+        expected_dequant = (
+            proj.codes.astype(np.float32) * proj.scale_values[:, indices]
+            + proj.bias_values[:, indices]
+        )
+        np.testing.assert_array_equal(dequantized, expected_dequant)
+        expected_linear = np.array(x) @ expected_dequant.T
+        np.testing.assert_allclose(
+            np.array(proj.last_output), expected_linear, rtol=0, atol=1e-6
+        )
+    else:
+        assert np.array_equal(scales_view.data, proj.scale_bits)
+        assert np.array_equal(biases_view.data, proj.bias_bits)
+        expected_dequant = (
+            proj.codes.astype(np.float32) * scales_view.as_float32()[:, indices]
+            + biases_view.as_float32()[:, indices]
+        )
+        np.testing.assert_array_equal(dequantized, expected_dequant)
+
+
 def test_include_leaf_quantization_false_keeps_plain_trace(tmp_path) -> None:
     _model, _x, _mx, package = compile_fake(
         tmp_path, include_leaf_quantization=False
@@ -678,7 +829,7 @@ def test_class_call_is_restored_when_model_raises(tmp_path) -> None:
 
 def test_class_call_is_restored_when_quantized_validation_fails(tmp_path) -> None:
     model, x, mx = build_fake_model(num_layers=1, quantized=True)
-    model.layers._list[0].self_attn.q_proj.bits = 3
+    model.layers._list[0].self_attn.q_proj.bits = 7
     original_model_call = type(model).__dict__["__call__"]
     original_quant_call = QuantizedLinear.__dict__["__call__"]
     with pytest.raises(HierarchicalTraceError, match="unsupported bits"):
@@ -743,7 +894,8 @@ def _single_quantized_model() -> tuple[FakeModule, FakeArray]:
 @pytest.mark.parametrize(
     ("attribute", "value", "match"),
     [
-        ("bits", 3, "unsupported bits"),
+        ("bits", 1, "unsupported bits"),
+        ("bits", 7, "unsupported bits"),
         ("group_size", 16, "unsupported group_size"),
         ("mode", "mxfp4", "unsupported mode"),
         ("biases", None, "missing or non-tensor biases"),
@@ -1087,26 +1239,25 @@ def test_quantized_embedding_maps_to_embedding_and_attaches_quantization(
     assert validate_package(package, check_payloads=True) == []
 
 
-def _quantized_embedding(vocab: int = 8, dims: int = 64) -> FakeModule:
+def _quantized_embedding(
+    vocab: int = 8, dims: int = 64, *, bits: int = 4, group_size: int = 32
+) -> FakeModule:
     class QuantizedEmbedding(FakeModule):
         def __init__(self) -> None:
             super().__init__()
-            self.bits = 4
-            self.group_size = 32
+            self.bits = bits
+            self.group_size = group_size
             self.mode = "affine"
             rng = np.random.default_rng(5)
-            logical = rng.integers(0, 16, size=(vocab, dims)).astype(np.uint32)
-            reshaped = logical.reshape(vocab, dims // 8, 8)
-            shifts = np.arange(8, dtype=np.uint32) * np.uint32(4)
-            packed = np.sum(reshaped << shifts, axis=-1, dtype=np.uint32).astype(
-                np.uint32
-            )
-            self.weight = FakeArray(packed)
+            logical = rng.integers(
+                0, 1 << bits, size=(vocab, dims)
+            ).astype(np.uint8)
+            self.weight = FakeArray(_pack_mlx_codes(logical, bits))
             self.scales = FakeArray(
-                rng.normal(size=(vocab, dims // 32)).astype(np.float32)
+                rng.normal(size=(vocab, dims // group_size)).astype(np.float32)
             )
             self.biases = FakeArray(
-                rng.normal(size=(vocab, dims // 32)).astype(np.float32)
+                rng.normal(size=(vocab, dims // group_size)).astype(np.float32)
             )
             self.lookup_calls = 0
             self.as_linear_calls = 0
@@ -1124,10 +1275,11 @@ def _quantized_embedding(vocab: int = 8, dims: int = 64) -> FakeModule:
     return QuantizedEmbedding()
 
 
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 def test_tied_quantized_embedding_as_linear_is_captured_and_shares_quantization(
-    tmp_path,
+    tmp_path, bits
 ) -> None:
-    embed = _quantized_embedding()
+    embed = _quantized_embedding(bits=bits)
     original_as_linear = type(embed).__dict__["as_linear"]
     original_call = type(embed).__dict__["__call__"]
 
@@ -1172,10 +1324,11 @@ def test_tied_quantized_embedding_as_linear_is_captured_and_shares_quantization(
     weight = quantized[0]
     assert weight.id == weight_id
     assert weight.qualified_name == "embed_tokens.weight"
-    assert weight.dtype == "uint4"
+    assert weight.dtype == MLX_STORAGE_DTYPES[bits]
     assert weight.shape == (8, 64)
     spec = weight.quantization
-    assert spec.scheme == "mlx-affine-uint4/v1"
+    assert spec.scheme == f"mlx-affine-uint{bits}/v1"
+    assert spec.storage_dtype == MLX_STORAGE_DTYPES[bits]
     assert spec.logical_shape == (8, 64)
     assert spec.parameter_shape == (8, 2)
     assert spec.group_size == 32
@@ -1236,16 +1389,17 @@ def test_plain_embedding_as_linear_is_captured_as_lmhead(tmp_path) -> None:
     assert type(embed).__dict__["as_linear"] is original_as_linear
 
 
-def test_multi_input_quantized_leaf_fails_closed(tmp_path) -> None:
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+def test_multi_input_quantized_leaf_fails_closed(tmp_path, bits) -> None:
     class QuantizedSwitchLinear(FakeModule):
         def __init__(self) -> None:
             super().__init__()
-            self.bits = 4
+            self.bits = bits
             self.group_size = 32
             self.mode = "affine"
             rng = np.random.default_rng(11)
             self.weight = FakeArray(
-                rng.integers(0, 2**31, size=(4, 4), dtype=np.uint32)
+                rng.integers(0, 2**31, size=(4, bits), dtype=np.uint32)
             )
             self.scales = FakeArray(
                 rng.normal(size=(4, 1)).astype(np.float32)
@@ -1286,16 +1440,17 @@ def test_multi_input_quantized_leaf_fails_closed(tmp_path) -> None:
     assert type(switch).__dict__["__call__"] is original_call
 
 
-def test_3d_expert_stack_quantized_leaf_fails_closed(tmp_path) -> None:
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+def test_3d_expert_stack_quantized_leaf_fails_closed(tmp_path, bits) -> None:
     class QuantizedSwitchLinear(FakeModule):
         def __init__(self) -> None:
             super().__init__()
-            self.bits = 4
+            self.bits = bits
             self.group_size = 32
             self.mode = "affine"
             rng = np.random.default_rng(12)
             self.weight = FakeArray(
-                rng.integers(0, 2**31, size=(2, 4, 4), dtype=np.uint32)
+                rng.integers(0, 2**31, size=(2, 4, bits), dtype=np.uint32)
             )
             self.scales = FakeArray(
                 rng.normal(size=(2, 4, 1)).astype(np.float32)

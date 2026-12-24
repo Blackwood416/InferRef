@@ -1,10 +1,12 @@
-"""Offline MLX affine 4-bit/8-bit importer and minimal safetensors reader.
+"""Offline MLX affine 2/3/4/5/6/8-bit importer and minimal safetensors reader.
 
-Only ``mode="affine"`` MLX checkpoints with ``bits in (4, 8)`` and
+Only ``mode="affine"`` MLX checkpoints with ``bits in (2, 3, 4, 5, 6, 8)`` and
 ``group_size in (32, 64, 128)`` are accepted. Packed weights are ``uint32``
-LSB-first codes; scales and biases preserve their native float32, float16 or
-bfloat16 (uint16 carrier) wire dtype. No MLX, Torch or safetensors package
-is required, and inputs are never mutated.
+LSB-first codes: power-of-two widths pack independent slots per word, while
+3/5/6-bit widths are a contiguous little-endian LSB-first bit stream. Scales
+and biases preserve their native float32, float16 or bfloat16 (uint16 carrier)
+wire dtype. No MLX, Torch or safetensors package is required, and inputs are
+never mutated.
 """
 
 from __future__ import annotations
@@ -22,12 +24,17 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from inferref.quantization.importers import ImportedQuantization, _finalize
-from inferref.quantization.spec import QuantizationError, QuantizationSpec
+from inferref.quantization.spec import (
+    MLX_AFFINE_BITS,
+    MLX_AFFINE_SCHEMES,
+    QuantizationError,
+    QuantizationSpec,
+)
 
 if TYPE_CHECKING:
     from inferref.testcase.extract import ExtractedTestcase
 
-_MLX_BITS = (4, 8)
+_MLX_BITS = (2, 3, 4, 5, 6, 8)
 _MLX_GROUP_SIZES = (32, 64, 128)
 _MLX_PARAMETER_DTYPES = (
     np.dtype("float32"),
@@ -77,40 +84,103 @@ class _SafetensorsEntry:
 def unpack_mlx_uint32_weight(packed_u32: np.ndarray, *, bits: int) -> np.ndarray:
     """Unpack MLX uint32 words into LSB-first uint8 logical codes.
 
-    ``bits=4`` yields eight codes per word in ``[0, 15]``; ``bits=8`` yields
-    four codes per word in ``[0, 255]``. The input array is never mutated.
-    Bounded-memory chunking assumes a C-contiguous input; a non-contiguous
-    view is materialised once as a contiguous copy before chunking.
+    ``bits in (2, 4, 8)`` packs ``32 // bits`` independent slots per word.
+    ``bits in (3, 5, 6)`` is a contiguous little-endian LSB-first bit stream
+    across the row's words (3 bytes -> eight 3-bit codes, 5 bytes -> eight
+    5-bit codes, 3 bytes -> four 6-bit codes). The input array is never
+    mutated. Bounded-memory chunking assumes a C-contiguous input; a
+    non-contiguous view is materialised once as a contiguous copy before
+    chunking.
     """
     if type(bits) is not int or bits not in _MLX_BITS:
-        raise QuantizationError("MLX affine bits must be 4 or 8")
+        raise QuantizationError(
+            "MLX affine bits must be one of 2, 3, 4, 5, 6, or 8"
+        )
     if not isinstance(packed_u32, np.ndarray) or packed_u32.dtype != np.dtype("uint32"):
         raise QuantizationError("MLX affine weight must be a uint32 numpy array")
     if packed_u32.ndim < 1:
         raise QuantizationError("MLX affine weight must have rank >= 1")
-    pack_factor = 32 // bits
-    shifts = np.arange(pack_factor, dtype=np.uint32) * np.uint32(bits)
-    mask = np.uint32((1 << bits) - 1)
+    columns = packed_u32.shape[-1]
+    total_bits = columns * 32
+    if total_bits % bits:
+        raise QuantizationError(
+            f"MLX affine packed weight is misaligned: {columns} uint32 words "
+            f"({total_bits} bits) is not divisible by {bits}-bit packing"
+        )
+    codes_per_row = total_bits // bits
     out_shape = (
         *packed_u32.shape[:-1],
-        packed_u32.shape[-1] * pack_factor,
+        codes_per_row,
     )
     out = np.empty(out_shape, dtype=np.uint8)
-    columns = packed_u32.shape[-1]
     if columns == 0 or out.size == 0:
         return out
     leading_count = math.prod(packed_u32.shape[:-1])
     rows = np.ascontiguousarray(packed_u32).reshape(leading_count, columns)
-    out_rows = out.reshape(leading_count, columns * pack_factor)
+    out_rows = out.reshape(leading_count, codes_per_row)
     row_bytes = columns * packed_u32.dtype.itemsize
-    chunk_rows = max(1, _UNPACK_CHUNK_BYTES // row_bytes)
+    out_row_bytes = codes_per_row * np.dtype(np.uint8).itemsize
+    chunk_rows = max(1, _UNPACK_CHUNK_BYTES // max(row_bytes, out_row_bytes))
+    power_of_two = bits in (2, 4, 8)
+    if power_of_two:
+        pack_factor = 32 // bits
+        shifts = np.arange(pack_factor, dtype=np.uint32) * np.uint32(bits)
+        mask = np.uint32((1 << bits) - 1)
     for start in range(0, leading_count, chunk_rows):
         chunk = rows[start : start + chunk_rows]
-        codes = ((chunk[..., None] >> shifts) & mask).astype(np.uint8)
-        out_rows[start : start + len(chunk)] = codes.reshape(
-            len(chunk), columns * pack_factor
-        )
+        if power_of_two:
+            codes = ((chunk[..., None] >> shifts) & mask).astype(np.uint8)
+            out_rows[start : start + len(chunk)] = codes.reshape(
+                len(chunk), codes_per_row
+            )
+        else:
+            out_rows[start : start + len(chunk)] = _unpack_lsb_bitstream(
+                chunk, bits, codes_per_row
+            )
     return out
+
+
+def _unpack_lsb_bitstream(
+    chunk: np.ndarray, bits: int, codes_per_row: int
+) -> np.ndarray:
+    """Decode one contiguous chunk of non-power-of-two rows from LE words."""
+    row_count = chunk.shape[0]
+    little_endian_words = np.ascontiguousarray(chunk, dtype=np.dtype("<u4"))
+    raw = little_endian_words.view(np.uint8).reshape(row_count, -1)
+    if bits == 3:
+        groups = raw.shape[1] // 3
+        triplets = raw.reshape(row_count, groups, 3).astype(np.uint32)
+        values = (
+            triplets[..., 0]
+            | (triplets[..., 1] << np.uint32(8))
+            | (triplets[..., 2] << np.uint32(16))
+        )
+        shifts = np.arange(8, dtype=np.uint32) * np.uint32(3)
+        codes = ((values[..., None] >> shifts) & np.uint32(0x7)).astype(np.uint8)
+        return codes.reshape(row_count, codes_per_row)
+    if bits == 5:
+        groups = raw.shape[1] // 5
+        quintuplets = raw.reshape(row_count, groups, 5).astype(np.uint64)
+        values = (
+            quintuplets[..., 0]
+            | (quintuplets[..., 1] << np.uint64(8))
+            | (quintuplets[..., 2] << np.uint64(16))
+            | (quintuplets[..., 3] << np.uint64(24))
+            | (quintuplets[..., 4] << np.uint64(32))
+        )
+        shifts = np.arange(8, dtype=np.uint64) * np.uint64(5)
+        codes = ((values[..., None] >> shifts) & np.uint64(0x1F)).astype(np.uint8)
+        return codes.reshape(row_count, codes_per_row)
+    groups = raw.shape[1] // 3
+    triplets = raw.reshape(row_count, groups, 3).astype(np.uint32)
+    values = (
+        triplets[..., 0]
+        | (triplets[..., 1] << np.uint32(8))
+        | (triplets[..., 2] << np.uint32(16))
+    )
+    shifts = np.arange(4, dtype=np.uint32) * np.uint32(6)
+    codes = ((values[..., None] >> shifts) & np.uint32(0x3F)).astype(np.uint8)
+    return codes.reshape(row_count, codes_per_row)
 
 
 def _parameter_wire_dtype(array: np.ndarray) -> str:
@@ -155,7 +225,9 @@ def _infer_mlx_affine_layout(
 ) -> tuple[int, int]:
     """Resolve ``(bits, group_size)`` from explicit values or shapes only."""
     if bits is not None and (type(bits) is not int or bits not in _MLX_BITS):
-        raise QuantizationError("MLX affine bits must be 4 or 8")
+        raise QuantizationError(
+            "MLX affine bits must be one of 2, 3, 4, 5, 6, or 8"
+        )
     if group_size is not None and (
         type(group_size) is not int or group_size not in _MLX_GROUP_SIZES
     ):
@@ -172,7 +244,10 @@ def _infer_mlx_affine_layout(
     for candidate_bits in _MLX_BITS:
         if bits is not None and candidate_bits != bits:
             continue
-        in_features = weight.shape[-1] * (32 // candidate_bits)
+        total_bits = weight.shape[-1] * 32
+        if total_bits % candidate_bits:
+            continue
+        in_features = total_bits // candidate_bits
         for candidate_group in _MLX_GROUP_SIZES:
             if group_size is not None and candidate_group != group_size:
                 continue
@@ -189,9 +264,13 @@ def _infer_mlx_affine_layout(
             "combination matches"
         )
     if len(candidates) > 1:
+        options = ", ".join(
+            f"bits={candidate_bits}, group_size={candidate_group}"
+            for candidate_bits, candidate_group in candidates
+        )
         raise QuantizationError(
-            "ambiguous MLX affine bits/group_size inference; pass bits and/or "
-            "group_size explicitly"
+            f"ambiguous MLX affine bits/group_size inference ({options}); pass "
+            "bits and/or group_size explicitly"
         )
     return candidates[0]
 
@@ -233,12 +312,8 @@ def import_mlx_affine_weight(
     scales_checked = _validate_mlx_parameter(scales, "scales")
     biases_checked = _validate_mlx_parameter(biases, "biases")
     codes = unpack_mlx_uint32_weight(weight, bits=resolved_bits)
-    scheme = (
-        "mlx-affine-uint4/v1"
-        if resolved_bits == 4
-        else "mlx-affine-uint8/v1"
-    )
-    storage_dtype = "uint4" if resolved_bits == 4 else "uint8"
+    scheme = f"mlx-affine-uint{resolved_bits}/v1"
+    storage_dtype = MLX_AFFINE_SCHEMES[scheme]
     spec = QuantizationSpec(
         logical_shape=codes.shape,
         scale_value_id=scale_value_id,
@@ -454,19 +529,40 @@ def _mlx_linear_contract_and_helper(
     bits: int, x_dtype: str
 ) -> tuple[str, Any]:
     from inferref.quantization.reference import (
+        mlx_affine_linear_w2a16,
+        mlx_affine_linear_w2a16_bf16,
+        mlx_affine_linear_w3a16,
+        mlx_affine_linear_w3a16_bf16,
         mlx_affine_linear_w4a16,
         mlx_affine_linear_w4a16_bf16,
+        mlx_affine_linear_w5a16,
+        mlx_affine_linear_w5a16_bf16,
+        mlx_affine_linear_w6a16,
+        mlx_affine_linear_w6a16_bf16,
         mlx_affine_linear_w8a16,
         mlx_affine_linear_w8a16_bf16,
     )
 
-    if bits == 4:
-        if x_dtype == "float16":
-            return "linear/mlx-affine-w4a16/v1", mlx_affine_linear_w4a16
-        return "linear/mlx-affine-w4a16-bf16/v1", mlx_affine_linear_w4a16_bf16
-    if x_dtype == "float16":
-        return "linear/mlx-affine-w8a16/v1", mlx_affine_linear_w8a16
-    return "linear/mlx-affine-w8a16-bf16/v1", mlx_affine_linear_w8a16_bf16
+    helpers: dict[tuple[int, str], tuple[str, Any]] = {
+        (2, "float16"): ("linear/mlx-affine-w2a16/v1", mlx_affine_linear_w2a16),
+        (2, "bfloat16"): ("linear/mlx-affine-w2a16-bf16/v1", mlx_affine_linear_w2a16_bf16),
+        (3, "float16"): ("linear/mlx-affine-w3a16/v1", mlx_affine_linear_w3a16),
+        (3, "bfloat16"): ("linear/mlx-affine-w3a16-bf16/v1", mlx_affine_linear_w3a16_bf16),
+        (4, "float16"): ("linear/mlx-affine-w4a16/v1", mlx_affine_linear_w4a16),
+        (4, "bfloat16"): ("linear/mlx-affine-w4a16-bf16/v1", mlx_affine_linear_w4a16_bf16),
+        (5, "float16"): ("linear/mlx-affine-w5a16/v1", mlx_affine_linear_w5a16),
+        (5, "bfloat16"): ("linear/mlx-affine-w5a16-bf16/v1", mlx_affine_linear_w5a16_bf16),
+        (6, "float16"): ("linear/mlx-affine-w6a16/v1", mlx_affine_linear_w6a16),
+        (6, "bfloat16"): ("linear/mlx-affine-w6a16-bf16/v1", mlx_affine_linear_w6a16_bf16),
+        (8, "float16"): ("linear/mlx-affine-w8a16/v1", mlx_affine_linear_w8a16),
+        (8, "bfloat16"): ("linear/mlx-affine-w8a16-bf16/v1", mlx_affine_linear_w8a16_bf16),
+    }
+    try:
+        return helpers[(bits, x_dtype)]
+    except KeyError:
+        raise QuantizationError(
+            f"unsupported MLX affine linear bit width {bits!r} or x_dtype {x_dtype!r}"
+        ) from None
 
 
 def import_mlx_affine_linear_testcase(
@@ -493,7 +589,7 @@ def import_mlx_affine_linear_testcase(
     biases)`` or as a local ``.safetensors`` path (passed as ``weight`` or
     ``safetensors_path``) plus a ``layer_prefix`` selecting
     ``<prefix>.{weight,scales,biases}``. The reference output is computed with
-    the matching ``mlx_affine_linear_w{4,8}a16{,_bf16}`` helper. Saved ``v0.4``
+    the matching ``mlx_affine_linear_w{2,3,4,5,6,8}a16{,_bf16}`` helper. Saved ``v0.4``
     quantization parameters preserve the native float32/float16/bfloat16 wire
     dtype of ``scales`` and ``biases``.
     """
@@ -568,7 +664,7 @@ def import_mlx_affine_linear_testcase(
             "MLX affine testcase x last dimension must equal in_features"
         )
     assert spec.bias_value_id is not None
-    bits_used = 4 if spec.storage_dtype == "uint4" else 8
+    bits_used = MLX_AFFINE_BITS[spec.scheme]
     contract_id, linear_helper = _mlx_linear_contract_and_helper(bits_used, x_dtype)
     x_id, weight_id, y_id = _allocate_value_ids(
         spec.scale_value_id, spec.bias_value_id
