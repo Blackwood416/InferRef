@@ -59,7 +59,7 @@ from inferref.ir.version import (
     QUANTIZED_FORMAT_VERSION,
 )
 from inferref.quantization.importers.mlx import unpack_mlx_uint32_weight
-from inferref.quantization.spec import QuantizationSpec
+from inferref.quantization.spec import MLX_AFFINE_SCHEMES, QuantizationSpec
 from inferref.region.boundary import derive_boundary
 from inferref.tensor import codec
 
@@ -99,7 +99,7 @@ QUANTIZED_LINEAR = "QuantizedLinear"
 NORM = "Norm"
 
 _STEP_ID = re.compile(r"[A-Za-z0-9_.-]+")
-_MLX_BITS = (4, 8)
+_MLX_BITS = (2, 3, 4, 5, 6, 8)
 _MLX_GROUP_SIZES = (32, 64, 128)
 _PARAMETER_DTYPES = ("float32", "float16", "bfloat16")
 
@@ -832,7 +832,7 @@ def _prepare_quantized_leaf(
     if type(bits) is not int or bits not in _MLX_BITS:
         raise HierarchicalTraceError(
             f"quantized leaf {label!r}: unsupported bits {bits!r}; MLX affine "
-            "requires bits in (4, 8)"
+            "requires bits in (2, 3, 4, 5, 6, 8)"
         )
     if type(group_size) is not int or group_size not in _MLX_GROUP_SIZES:
         raise HierarchicalTraceError(
@@ -869,7 +869,7 @@ def _prepare_quantized_leaf(
     if weight_np.ndim >= 1:
         packed_logical_shape = (
             *tuple(int(dim) for dim in weight_np.shape[:-1]),
-            int(weight_np.shape[-1]) * (32 // bits),
+            (int(weight_np.shape[-1]) * 32) // bits,
         )
         if leaf_kind == QUANTIZED_LINEAR and len(packed_logical_shape) != 2:
             raise HierarchicalTraceError(
@@ -923,8 +923,8 @@ def _prepare_quantized_leaf(
             f"expected parameter shape {expected_parameter_shape}"
         )
 
-    scheme = "mlx-affine-uint4/v1" if bits == 4 else "mlx-affine-uint8/v1"
-    storage_dtype = "uint4" if bits == 4 else "uint8"
+    scheme = f"mlx-affine-uint{bits}/v1"
+    storage_dtype = MLX_AFFINE_SCHEMES[scheme]
     scale_id = table.intern_numpy(
         scales_np,
         scales_dtype,
@@ -956,6 +956,12 @@ def _prepare_quantized_leaf(
         scheme=scheme,
         storage_dtype=storage_dtype,
     )
+    low, high = spec.code_range
+    if codes.size and (np.any(codes < low) or np.any(codes > high)):
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: logical codes fall outside the "
+            f"{scheme} range [{low}, {high}]"
+        )
     table.set_quantization(weight_id, spec)
 
     unquantized_bias = _safe_getattr(module, "bias")

@@ -684,23 +684,61 @@ def float32_to_bfloat16_carrier(values: np.ndarray) -> np.ndarray:
 
 
 def pack_mlx_uint32_codes(codes: np.ndarray, bits: int) -> np.ndarray:
-    """Pack logical uint8 codes LSB-first into uint32 words."""
-    if bits not in (4, 8):
-        raise ValueError("bits must be 4 or 8")
+    """Pack logical uint8 codes LSB-first into little-endian uint32 words.
+
+    Power-of-two widths pack independent slots per word; 3/5/6-bit widths pack
+    a contiguous little-endian LSB-first bit stream (3 bytes -> eight 3-bit or
+    four 6-bit codes, 5 bytes -> eight 5-bit codes).
+    """
+    if bits not in (2, 3, 4, 5, 6, 8):
+        raise ValueError("bits must be one of 2, 3, 4, 5, 6, or 8")
     codes = np.asarray(codes, dtype=np.uint8)
-    pack_factor = 32 // bits
-    if codes.ndim < 1 or codes.shape[-1] % pack_factor:
-        raise ValueError("last dimension must be divisible by the pack factor")
+    if codes.ndim < 1 or (codes.shape[-1] * bits) % 32:
+        raise ValueError("last dimension must pack into whole uint32 words")
     if np.any(codes > ((1 << bits) - 1)):
         raise ValueError("codes exceed the bit width")
-    grouped = codes.reshape(
-        *codes.shape[:-1], codes.shape[-1] // pack_factor, pack_factor
-    )
-    words = np.zeros(grouped.shape[:-1], dtype=np.uint32)
-    mask = np.uint32((1 << bits) - 1)
-    for slot in range(pack_factor):
-        words |= (grouped[..., slot].astype(np.uint32) & mask) << np.uint32(bits * slot)
-    return np.ascontiguousarray(words)
+    if bits in (2, 4, 8):
+        pack_factor = 32 // bits
+        grouped = codes.reshape(
+            *codes.shape[:-1], codes.shape[-1] // pack_factor, pack_factor
+        )
+        words = np.zeros(grouped.shape[:-1], dtype=np.uint32)
+        mask = np.uint32((1 << bits) - 1)
+        for slot in range(pack_factor):
+            words |= (grouped[..., slot].astype(np.uint32) & mask) << np.uint32(bits * slot)
+        return np.ascontiguousarray(words)
+    if bits == 3:
+        grouped = codes.reshape(*codes.shape[:-1], -1, 8).astype(np.uint32)
+        values = np.zeros(grouped.shape[:-1], dtype=np.uint32)
+        for slot in range(8):
+            values |= grouped[..., slot] << np.uint32(3 * slot)
+        raw = np.empty((*values.shape, 3), dtype=np.uint8)
+        raw[..., 0] = values & np.uint32(0xFF)
+        raw[..., 1] = (values >> np.uint32(8)) & np.uint32(0xFF)
+        raw[..., 2] = (values >> np.uint32(16)) & np.uint32(0xFF)
+    elif bits == 5:
+        grouped = codes.reshape(*codes.shape[:-1], -1, 8).astype(np.uint64)
+        values = np.zeros(grouped.shape[:-1], dtype=np.uint64)
+        for slot in range(8):
+            values |= grouped[..., slot] << np.uint64(5 * slot)
+        raw = np.empty((*values.shape, 5), dtype=np.uint8)
+        for byte_index in range(5):
+            raw[..., byte_index] = (
+                (values >> np.uint64(8 * byte_index)) & np.uint64(0xFF)
+            ).astype(np.uint8)
+    else:  # bits == 6
+        grouped = codes.reshape(*codes.shape[:-1], -1, 4).astype(np.uint32)
+        values = np.zeros(grouped.shape[:-1], dtype=np.uint32)
+        for slot in range(4):
+            values |= grouped[..., slot] << np.uint32(6 * slot)
+        raw = np.empty((*values.shape, 3), dtype=np.uint8)
+        raw[..., 0] = values & np.uint32(0xFF)
+        raw[..., 1] = (values >> np.uint32(8)) & np.uint32(0xFF)
+        raw[..., 2] = (values >> np.uint32(16)) & np.uint32(0xFF)
+    raw = np.ascontiguousarray(raw).reshape(*values.shape[:-1], -1)
+    if raw.shape[-1] % 4:
+        raise ValueError("packed byte stream must be a whole number of uint32 words")
+    return np.ascontiguousarray(raw.view("<u4"), dtype=np.uint32)
 
 
 def mlx_affine_fixture(
@@ -713,13 +751,15 @@ def mlx_affine_fixture(
     bias_dtype: str = "float32",
 ) -> dict[str, Any]:
     """Deterministic MLX affine weight with exact float16/bfloat16 parameters."""
-    if bits not in (4, 8):
-        raise ValueError("bits must be 4 or 8")
+    if bits not in (2, 3, 4, 5, 6, 8):
+        raise ValueError("bits must be one of 2, 3, 4, 5, 6, or 8")
     if group_size not in (32, 64, 128):
         raise ValueError("group_size must be 32, 64, or 128")
-    pack_factor = 32 // bits
-    if in_features % group_size or in_features % pack_factor:
-        raise ValueError("in_features must be divisible by group_size and pack factor")
+    if in_features % group_size or (in_features * bits) % 32:
+        raise ValueError(
+            "in_features must be divisible by group_size and pack into whole "
+            "uint32 words"
+        )
     num_groups = in_features // group_size
     codes = np.array(
         [
