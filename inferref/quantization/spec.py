@@ -224,6 +224,7 @@ class QuantizationSpec:
             if self.axis >= len(self.logical_shape):
                 raise QuantizationError("axis must be less than the logical rank")
             expected_group_size = MLX_MICROSCALING_GROUP_SIZE[self.scheme]
+            _integer(self.group_size, "group_size", minimum=1)
             if self.group_size != expected_group_size:
                 raise QuantizationError(
                     f"MLX microscaling {self.scheme} requires group_size "

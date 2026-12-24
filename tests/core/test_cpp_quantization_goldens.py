@@ -147,7 +147,7 @@ def _assert_input_bits(
 
 def test_goldens_match_python_reference() -> None:
     cases = _golden_cases()
-    assert len(cases) >= 38
+    assert len(cases) >= 44
     for case in cases:
         case_dir = FIXTURE_ROOT / case["testcase"]
         manifest = json.loads((case_dir / "testcase.json").read_text(encoding="utf-8"))

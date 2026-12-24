@@ -295,6 +295,7 @@ def test_microscaling_descriptor_rejects_invalid_fields(
         {"group_size": None},
         {"group_size": fixed * 2},
         {"group_size": True},
+        {"group_size": float(fixed)},
         {"logical_shape": (2, fixed * 2 + 1)},
         {"logical_shape": (2, 0)},
         {"logical_shape": [2, fixed * 2]},
@@ -361,6 +362,22 @@ def test_dequantize_mlx_microscaling_mxfp4_is_bit_exact() -> None:
     bad_scale = _scale_tensor(spec, np.full(spec.parameter_shape, 0xFF, dtype=np.uint8))
     with pytest.raises(QuantizationError, match="0xFF"):
         dequantize(codes_view, spec, values={10: bad_scale})
+
+
+def test_dequantize_mlx_microscaling_mxfp4_axis_zero_groups() -> None:
+    spec = _spec("mlx-mxfp4/v1", (64, 3), axis=0)
+    codes = (np.arange(64 * 3, dtype=np.uint8) % 16).reshape(64, 3)
+    scale_values = np.asarray(
+        [[127, 128, 126], [126, 127, 128]], dtype=np.uint8
+    )
+    scale = _scale_tensor(spec, scale_values)
+    result = dequantize_mlx_microscaling(
+        _codes_tensor(codes, "uint4"), spec, values={10: scale}
+    )
+    scale_f32 = decode_e8m0_scale(scale_values)
+    expanded = np.repeat(scale_f32, 32, axis=0)
+    expected = np.asarray(EXPECTED_FP4_TABLE, dtype=np.float32)[codes] * expanded
+    np.testing.assert_array_equal(_bits(result), _bits(expected))
 
 
 def test_dequantize_mlx_microscaling_mxfp8_is_bit_exact() -> None:

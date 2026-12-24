@@ -16,6 +16,7 @@ from inferref.quantization.spec import (
     FP8_SCHEMES,
     LUT_SCHEMES,
     MLX_AFFINE_SCHEMES,
+    MLX_MICROSCALING_SCALE_DTYPES,
     MLX_MICROSCALING_SCHEMES,
     QuantizationError,
     QuantizationSpec,
@@ -247,7 +248,10 @@ def _mlx_microscaling_parameters(
     inv: np.float32 | None = None
     if spec.scheme == "mlx-nvfp4/v1":
         scale_bytes = _parameter(
-            values, spec.scale_value_id, "float8_e4m3fn", spec.parameter_shape,
+            values,
+            spec.scale_value_id,
+            MLX_MICROSCALING_SCALE_DTYPES[spec.scheme],
+            spec.parameter_shape,
             "scale",
         )
         if np.any((scale_bytes & 0x7F) == 0x7F):
@@ -272,7 +276,11 @@ def _mlx_microscaling_parameters(
                 "global scale is only supported for mlx-nvfp4/v1"
             )
         scale_bytes = _parameter(
-            values, spec.scale_value_id, "uint8", spec.parameter_shape, "scale"
+            values,
+            spec.scale_value_id,
+            MLX_MICROSCALING_SCALE_DTYPES[spec.scheme],
+            spec.parameter_shape,
+            "scale",
         )
         if np.any(scale_bytes == 0xFF):
             raise QuantizationError("E8M0 scale byte 0xFF (NaN) is not allowed")
