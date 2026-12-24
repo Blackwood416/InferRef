@@ -19,6 +19,7 @@ import numpy as np
 from inferref.quantization.spec import (
     AFFINE_SCHEMES,
     MLX_AFFINE_SCHEMES,
+    MLX_MICROSCALING_SCHEMES,
     QuantizationError,
     QuantizationSpec,
 )
@@ -34,10 +35,13 @@ class ImportedQuantization:
 
     ``codes`` is a logical numpy array with ``spec.logical_shape`` and the
     carrier dtype implied by ``spec.storage_dtype`` (int8 for ``int8``,
-    ``int4`` and ``int2``; uint8 for ``uint4`` and ``uint2``). ``parameters``
-    maps every descriptor dependency ID to an owned array: integer/float32 for
-    non-MLX schemes, while MLX affine scale/bias preserve their native
-    float32/float16/bfloat16 (uint16 carrier) wire dtype.
+    ``int4`` and ``int2``; uint8 for ``uint4``, ``uint2``, ``uint8`` and
+    ``float8_e4m3fn``). ``parameters`` maps every descriptor dependency ID to
+    an owned array: integer/float32 for non-MLX schemes; MLX affine
+    scale/bias preserve their native float32/float16/bfloat16 (uint16 carrier)
+    wire dtype; MLX microscaling scales are owned uint8 raw bytes (E8M0 or FP8
+    E4M3) and an optional nvfp4 ``global_scale`` is an owned float32 shape-()
+    scalar.
     """
 
     spec: QuantizationSpec
@@ -67,14 +71,45 @@ def _finalize(
     low, high = spec.code_range
     if codes.size and (np.any(codes < low) or np.any(codes > high)):
         raise QuantizationError("logical codes outside the storage code range")
+    if spec.scheme == "mlx-mxfp8/v1" and np.any((codes & 0x7F) == 0x7F):
+        raise QuantizationError("FP8 E4M3 weight codes must not encode NaN")
     if not isinstance(parameters, Mapping) or set(parameters) != set(spec.dependencies):
         raise QuantizationError("parameter IDs must match the descriptor dependencies")
     copied: dict[int, np.ndarray] = {}
     is_mlx = spec.scheme in MLX_AFFINE_SCHEMES
+    is_microscaling = spec.scheme in MLX_MICROSCALING_SCHEMES
     for value_id in spec.dependencies:
         array = parameters[value_id]
         if not isinstance(array, np.ndarray):
             raise QuantizationError("parameters must be numpy arrays")
+        if is_microscaling:
+            if value_id == spec.scale_value_id:
+                if array.dtype != np.dtype("uint8") or array.shape != spec.parameter_shape:
+                    raise QuantizationError(
+                        "MLX microscaling scale must have dtype uint8 and shape "
+                        f"{spec.parameter_shape}"
+                    )
+                if spec.scheme == "mlx-nvfp4/v1":
+                    if np.any((array & 0x7F) == 0x7F):
+                        raise QuantizationError(
+                            "FP8 E4M3 scale bytes must not encode NaN"
+                        )
+                elif np.any(array == 0xFF):
+                    raise QuantizationError(
+                        "E8M0 scale byte 0xFF (NaN) is not allowed"
+                    )
+            elif value_id == spec.global_scale_value_id:
+                if array.dtype != np.dtype("float32") or array.shape != ():
+                    raise QuantizationError(
+                        "MLX microscaling global scale must have dtype float32 "
+                        "and shape ()"
+                    )
+                if not np.all(np.isfinite(array)):
+                    raise QuantizationError("global scale must be finite")
+            else:  # pragma: no cover - dependencies only reference known roles
+                raise QuantizationError("unknown parameter dependency")
+            copied[value_id] = np.array(array, copy=True, order="C")
+            continue
         allowed_dtypes: tuple[np.dtype, ...] = (np.dtype("float32"),)
         if value_id == spec.scale_value_id:
             label, shape = "scale", spec.parameter_shape
@@ -204,6 +239,8 @@ _EXPORTS = {
     "import_gptq": "gptq",
     "import_mlx_affine_linear_testcase": "mlx",
     "import_mlx_affine_weight": "mlx",
+    "import_mlx_microscaling_linear_testcase": "mlx",
+    "import_mlx_microscaling_weight": "mlx",
     "import_torchao": "torchao",
     "parse_gguf": "gguf",
     "unpack_mlx_uint32_weight": "mlx",
@@ -228,6 +265,8 @@ __all__ = [
     "import_gptq",
     "import_mlx_affine_linear_testcase",
     "import_mlx_affine_weight",
+    "import_mlx_microscaling_linear_testcase",
+    "import_mlx_microscaling_weight",
     "import_torchao",
     "parse_gguf",
     "unpack_mlx_uint32_weight",

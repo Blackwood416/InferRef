@@ -1,12 +1,15 @@
-"""Offline MLX affine 2/3/4/5/6/8-bit importer and minimal safetensors reader.
+"""Offline MLX affine/microscaling importer and minimal safetensors reader.
 
-Only ``mode="affine"`` MLX checkpoints with ``bits in (2, 3, 4, 5, 6, 8)`` and
-``group_size in (32, 64, 128)`` are accepted. Packed weights are ``uint32``
-LSB-first codes: power-of-two widths pack independent slots per word, while
-3/5/6-bit widths are a contiguous little-endian LSB-first bit stream. Scales
-and biases preserve their native float32, float16 or bfloat16 (uint16 carrier)
-wire dtype. No MLX, Torch or safetensors package is required, and inputs are
-never mutated.
+Affine mode accepts ``bits in (2, 3, 4, 5, 6, 8)`` and ``group_size in (32,
+64, 128)``. Microscaling modes are ``mxfp4`` (4-bit, group 32, E8M0 scales),
+``mxfp8`` (8-bit, group 32, E8M0 scales) and ``nvfp4`` (4-bit, group 16, FP8
+E4M3 scales, optional float32 scalar ``global_scale``). Packed weights are
+``uint32`` LSB-first codes: power-of-two widths pack independent slots per
+word, while 3/5/6-bit affine widths are a contiguous little-endian LSB-first
+bit stream. Affine scales and biases preserve their native float32, float16 or
+bfloat16 (uint16 carrier) wire dtype; microscaling scales are raw ``uint8``
+bytes. No MLX, Torch or safetensors package is required, and inputs are never
+mutated.
 """
 
 from __future__ import annotations
@@ -27,6 +30,9 @@ from inferref.quantization.importers import ImportedQuantization, _finalize
 from inferref.quantization.spec import (
     MLX_AFFINE_BITS,
     MLX_AFFINE_SCHEMES,
+    MLX_MICROSCALING_GROUP_SIZE,
+    MLX_MICROSCALING_SCALE_DTYPES,
+    MLX_MICROSCALING_SCHEMES,
     QuantizationError,
     QuantizationSpec,
 )
@@ -36,6 +42,12 @@ if TYPE_CHECKING:
 
 _MLX_BITS = (2, 3, 4, 5, 6, 8)
 _MLX_GROUP_SIZES = (32, 64, 128)
+_MLX_MICROSCALING_MODE_SCHEMES = {
+    "mxfp4": "mlx-mxfp4/v1",
+    "mxfp8": "mlx-mxfp8/v1",
+    "nvfp4": "mlx-nvfp4/v1",
+}
+_MLX_MICROSCALING_MODE_BITS = {"mxfp4": 4, "mxfp8": 8, "nvfp4": 4}
 _MLX_PARAMETER_DTYPES = (
     np.dtype("float32"),
     np.dtype("float16"),
@@ -216,6 +228,44 @@ def _validate_mlx_parameter(array: np.ndarray, label: str) -> np.ndarray:
     return np.array(array, copy=True, order="C")
 
 
+def _resolve_microscaling_mode(mode: Any) -> tuple[str, str, int, int]:
+    """Validate ``mode`` and return ``(mode, scheme, bits, fixed_group_size)``."""
+    if not isinstance(mode, str) or mode not in _MLX_MICROSCALING_MODE_SCHEMES:
+        raise QuantizationError(
+            f"unsupported MLX microscaling mode {mode!r}; expected 'mxfp4', "
+            "'mxfp8' or 'nvfp4'"
+        )
+    scheme = _MLX_MICROSCALING_MODE_SCHEMES[mode]
+    return (
+        mode,
+        scheme,
+        _MLX_MICROSCALING_MODE_BITS[mode],
+        MLX_MICROSCALING_GROUP_SIZE[scheme],
+    )
+
+
+def _validate_microscaling_global_scale(global_scale: Any) -> np.ndarray:
+    """Require an nvfp4 ``global_scale`` float32 shape-() finite numpy array."""
+    if (
+        not isinstance(global_scale, np.ndarray)
+        or global_scale.dtype != np.dtype("float32")
+        or global_scale.shape != ()
+    ):
+        raise QuantizationError(
+            "MLX nvfp4 global_scale must be a float32 numpy array of shape ()"
+        )
+    if not np.all(np.isfinite(global_scale)):
+        raise QuantizationError("MLX nvfp4 global_scale must be finite")
+    return global_scale
+
+
+def _next_free_value_id(reserved: set[int]) -> int:
+    candidate = 0
+    while candidate in reserved:
+        candidate += 1
+    return candidate
+
+
 def _infer_mlx_affine_layout(
     weight: np.ndarray,
     scales: np.ndarray,
@@ -332,6 +382,112 @@ def import_mlx_affine_weight(
             bias_value_id: biases_checked,
         },
     )
+
+
+def import_mlx_microscaling_weight(
+    weight: np.ndarray,
+    scales: np.ndarray,
+    *,
+    mode: str,
+    scale_value_id: int,
+    global_scale: np.ndarray | None = None,
+    global_scale_value_id: int | None = None,
+    group_size: int | None = None,
+) -> ImportedQuantization:
+    """Project one MLX microscaling weight into an ``ImportedQuantization``.
+
+    ``mode`` is required and must be exactly ``"mxfp4"``, ``"mxfp8"`` or
+    ``"nvfp4"``; bits (4/8/4) and group sizes (32/32/16) are fixed. ``weight``
+    is packed ``uint32`` LSB-first codes with rank >= 2 and ``scales`` is raw
+    ``uint8`` bytes shaped ``weight.shape[:-1] + (in_features // group_size,)``.
+    ``mxfp4``/``mxfp8`` reject ``global_scale`` and E8M0 ``0xFF`` scale bytes;
+    ``mxfp8`` also rejects FP8 E4M3 NaN code bytes. ``nvfp4`` rejects FP8 E4M3
+    NaN scale bytes and accepts an optional finite float32 shape-() scalar
+    ``global_scale`` paired with a distinct ``global_scale_value_id``.
+    """
+    mode, scheme, bits, fixed_group_size = _resolve_microscaling_mode(mode)
+    if group_size is not None and (
+        type(group_size) is not int or group_size != fixed_group_size
+    ):
+        raise QuantizationError(
+            f"MLX microscaling {mode} requires group_size {fixed_group_size}"
+        )
+    if not isinstance(weight, np.ndarray) or weight.dtype != np.dtype("uint32"):
+        raise QuantizationError(
+            "MLX microscaling weight must be a uint32 numpy array"
+        )
+    if weight.ndim < 2:
+        raise QuantizationError("MLX microscaling weight must have rank >= 2")
+    in_features = weight.shape[-1] * 32 // bits
+    if in_features % fixed_group_size:
+        raise QuantizationError(
+            f"MLX microscaling {mode} in_features must be divisible by "
+            f"group_size {fixed_group_size}"
+        )
+    expected_scales_shape = (*weight.shape[:-1], in_features // fixed_group_size)
+    if not isinstance(scales, np.ndarray) or scales.dtype != np.dtype("uint8"):
+        raise QuantizationError(
+            "MLX microscaling scales must be a uint8 numpy array"
+        )
+    if scales.shape != expected_scales_shape:
+        raise QuantizationError(
+            "MLX microscaling scales must have shape "
+            f"{expected_scales_shape}, got {scales.shape}"
+        )
+    if mode == "nvfp4":
+        if np.any((scales & 0x7F) == 0x7F):
+            raise QuantizationError("FP8 E4M3 scale bytes must not encode NaN")
+    elif np.any(scales == 0xFF):
+        raise QuantizationError("E8M0 scale byte 0xFF (NaN) is not allowed")
+
+    codes = unpack_mlx_uint32_weight(weight, bits=bits)
+    if mode == "mxfp8" and np.any((codes & 0x7F) == 0x7F):
+        raise QuantizationError("FP8 E4M3 weight codes must not encode NaN")
+
+    resolved_global_scale: np.ndarray | None = None
+    resolved_global_scale_id: int | None = None
+    if mode != "nvfp4":
+        if global_scale is not None or global_scale_value_id is not None:
+            raise QuantizationError(
+                "global_scale and global_scale_value_id are only supported for "
+                "MLX nvfp4"
+            )
+    elif global_scale is None:
+        if global_scale_value_id is not None:
+            raise QuantizationError(
+                "global_scale_value_id requires a global_scale array"
+            )
+    else:
+        resolved_global_scale = _validate_microscaling_global_scale(global_scale)
+        if global_scale_value_id is None:
+            raise QuantizationError(
+                "MLX nvfp4 global_scale requires a global_scale_value_id"
+            )
+        if type(global_scale_value_id) is not int or global_scale_value_id < 0:
+            raise QuantizationError(
+                "global_scale_value_id must be a non-negative integer"
+            )
+        if global_scale_value_id == scale_value_id:
+            raise QuantizationError(
+                "scale and global_scale must have distinct value IDs"
+            )
+        resolved_global_scale_id = global_scale_value_id
+
+    spec = QuantizationSpec(
+        logical_shape=codes.shape,
+        scale_value_id=scale_value_id,
+        global_scale_value_id=resolved_global_scale_id,
+        granularity="per_group",
+        axis=len(codes.shape) - 1,
+        group_size=fixed_group_size,
+        scheme=scheme,
+        storage_dtype=MLX_MICROSCALING_SCHEMES[scheme],
+    )
+    parameters: dict[int, np.ndarray] = {scale_value_id: scales}
+    if resolved_global_scale is not None:
+        assert resolved_global_scale_id is not None
+        parameters[resolved_global_scale_id] = resolved_global_scale
+    return _finalize(spec, codes, parameters)
 
 
 def _reject_duplicate_safetensors_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -779,6 +935,329 @@ def import_mlx_affine_linear_testcase(
                     f"mlx-affine-importer:{prefix}"
                     if prefix
                     else "mlx-affine-importer"
+                ),
+                "operator_id": 0,
+            },
+            force=force,
+        )
+
+
+def _microscaling_linear_contract_and_helper(
+    mode: str, x_dtype: str
+) -> tuple[str, Any]:
+    from inferref.quantization.reference import (
+        mlx_mxfp4_linear_w4a16,
+        mlx_mxfp4_linear_w4a16_bf16,
+        mlx_mxfp8_linear_w8a16,
+        mlx_mxfp8_linear_w8a16_bf16,
+        mlx_nvfp4_linear_w4a16,
+        mlx_nvfp4_linear_w4a16_bf16,
+    )
+
+    helpers: dict[tuple[str, str], tuple[str, Any]] = {
+        ("mxfp4", "float16"): (
+            "linear/mlx-mxfp4-w4a16/v1",
+            mlx_mxfp4_linear_w4a16,
+        ),
+        ("mxfp4", "bfloat16"): (
+            "linear/mlx-mxfp4-w4a16-bf16/v1",
+            mlx_mxfp4_linear_w4a16_bf16,
+        ),
+        ("mxfp8", "float16"): (
+            "linear/mlx-mxfp8-w8a16/v1",
+            mlx_mxfp8_linear_w8a16,
+        ),
+        ("mxfp8", "bfloat16"): (
+            "linear/mlx-mxfp8-w8a16-bf16/v1",
+            mlx_mxfp8_linear_w8a16_bf16,
+        ),
+        ("nvfp4", "float16"): (
+            "linear/mlx-nvfp4-w4a16/v1",
+            mlx_nvfp4_linear_w4a16,
+        ),
+        ("nvfp4", "bfloat16"): (
+            "linear/mlx-nvfp4-w4a16-bf16/v1",
+            mlx_nvfp4_linear_w4a16_bf16,
+        ),
+    }
+    try:
+        return helpers[(mode, x_dtype)]
+    except KeyError:
+        raise QuantizationError(
+            f"unsupported MLX microscaling linear mode {mode!r} or "
+            f"x_dtype {x_dtype!r}"
+        ) from None
+
+
+def import_mlx_microscaling_linear_testcase(
+    x: np.ndarray,
+    weight: np.ndarray | str | os.PathLike[str] | None = None,
+    scales: np.ndarray | None = None,
+    *,
+    output_dir: str | os.PathLike[str],
+    layer_prefix: str | None = None,
+    safetensors_path: str | os.PathLike[str] | None = None,
+    mode: str,
+    global_scale: np.ndarray | None = None,
+    global_scale_value_id: int | None = None,
+    x_dtype: str = "float16",
+    scale_value_id: int = 1,
+    name: str | None = None,
+    force: bool = False,
+) -> ExtractedTestcase:
+    """Write a standalone v0.4 MLX microscaling Linear testcase.
+
+    Parameters are accepted either as raw numpy arrays ``(x, weight, scales)``
+    or as a local ``.safetensors`` path (passed as ``weight`` or
+    ``safetensors_path``) plus a ``layer_prefix`` selecting
+    ``<prefix>.weight`` and ``<prefix>.scales``. No ``biases`` tensor is read.
+    The reference output is computed with the matching
+    ``mlx_{mxfp4,mxfp8,nvfp4}_linear_w{4,8,4}a16{,_bf16}`` helper. Saved ``v0.4``
+    quantization parameters preserve the native microscaling scale wire dtype
+    (``uint8`` for mxfp4/mxfp8, ``float8_e4m3fn`` for nvfp4) and an optional
+    nvfp4 ``global_scale`` is saved as a float32 shape-() scalar.
+    """
+    if not isinstance(x_dtype, str) or x_dtype not in ("float16", "bfloat16"):
+        raise QuantizationError(
+            "MLX microscaling testcase x_dtype must be 'float16' or 'bfloat16'"
+        )
+    resolved_mode = _resolve_microscaling_mode(mode)
+    mode = resolved_mode[0]
+    bits = resolved_mode[2]
+
+    if safetensors_path is not None:
+        if weight is not None or scales is not None:
+            raise QuantizationError(
+                "provide either a safetensors path or raw weight/scales arrays, "
+                "not both"
+            )
+        source_path: str | os.PathLike[str] | None = safetensors_path
+    elif isinstance(weight, (str, os.PathLike)):
+        if scales is not None:
+            raise QuantizationError(
+                "safetensors path import does not accept separate scales"
+            )
+        source_path = weight
+    else:
+        source_path = None
+        if layer_prefix is not None:
+            raise QuantizationError(
+                "layer_prefix is only valid with a safetensors path import"
+            )
+        if not isinstance(weight, np.ndarray) or scales is None:
+            raise QuantizationError(
+                "MLX microscaling import requires raw weight and scales arrays "
+                "or a safetensors path"
+            )
+
+    if source_path is not None:
+        if not isinstance(layer_prefix, str) or not layer_prefix:
+            raise QuantizationError(
+                "safetensors path import requires a non-empty layer_prefix"
+            )
+        keys = (
+            f"{layer_prefix}.weight",
+            f"{layer_prefix}.scales",
+        )
+        tensors = read_safetensors(source_path, names=keys)
+        weight_array = tensors[keys[0]]
+        scales_array = tensors[keys[1]]
+    else:
+        assert isinstance(weight, np.ndarray)
+        assert scales is not None
+        weight_array, scales_array = weight, scales
+
+    if type(scale_value_id) is not int or scale_value_id < 0:
+        raise QuantizationError("scale_value_id must be a non-negative integer")
+    if global_scale_value_id is not None and (
+        type(global_scale_value_id) is not int or global_scale_value_id < 0
+    ):
+        raise QuantizationError(
+            "global_scale_value_id must be a non-negative integer"
+        )
+    if global_scale is None:
+        if global_scale_value_id is not None:
+            raise QuantizationError(
+                "global_scale_value_id requires a global_scale array"
+            )
+    else:
+        if mode != "nvfp4":
+            raise QuantizationError(
+                "global_scale is only supported for MLX nvfp4"
+            )
+        _validate_microscaling_global_scale(global_scale)
+        if (
+            global_scale_value_id is not None
+            and global_scale_value_id == scale_value_id
+        ):
+            raise QuantizationError(
+                "scale and global_scale must have distinct value IDs"
+            )
+
+    reserved = {scale_value_id}
+    if global_scale_value_id is not None:
+        reserved.add(global_scale_value_id)
+    x_id = _next_free_value_id(reserved)
+    reserved.add(x_id)
+    weight_id = _next_free_value_id(reserved)
+    reserved.add(weight_id)
+    y_id = _next_free_value_id(reserved)
+    reserved.add(y_id)
+    if global_scale is not None and global_scale_value_id is None:
+        global_scale_value_id = _next_free_value_id(reserved)
+
+    imported = import_mlx_microscaling_weight(
+        weight_array,
+        scales_array,
+        mode=mode,
+        scale_value_id=scale_value_id,
+        global_scale=global_scale,
+        global_scale_value_id=global_scale_value_id,
+    )
+    spec = imported.spec
+    if len(spec.logical_shape) != 2:
+        raise QuantizationError(
+            "MLX microscaling linear testcase requires a rank-2 weight "
+            "[out_features, in_features]"
+        )
+    if not isinstance(x, np.ndarray) or x.ndim < 1:
+        raise QuantizationError(
+            "MLX microscaling testcase x must be a rank >= 1 numpy array"
+        )
+    expected_x_dtype = (
+        np.dtype("float16") if x_dtype == "float16" else np.dtype("uint16")
+    )
+    if x.dtype != expected_x_dtype:
+        raise QuantizationError(
+            f"MLX microscaling testcase x must have dtype {x_dtype}"
+        )
+    if x.shape[-1] != spec.logical_shape[1]:
+        raise QuantizationError(
+            "MLX microscaling testcase x last dimension must equal in_features"
+        )
+    contract_id, linear_helper = _microscaling_linear_contract_and_helper(
+        mode, x_dtype
+    )
+    if name is None:
+        resolved_name = (
+            f"mlx-{mode}-w{bits}a16"
+            + ("-bf16" if x_dtype == "bfloat16" else "")
+        )
+    elif isinstance(name, str) and name:
+        resolved_name = name
+    else:
+        raise QuantizationError(
+            "MLX microscaling testcase name must be a non-empty string"
+        )
+    prefix = layer_prefix or ""
+    weight_qname = f"{prefix}.weight" if prefix else "weight"
+    scale_qname = f"{prefix}.scales" if prefix else "scale"
+    global_qname = f"{prefix}.global_scale" if prefix else "global_scale"
+
+    from inferref.ir.graph import Graph
+    from inferref.ir.manifest import Manifest
+    from inferref.ir.operator import OperatorRecord
+    from inferref.ir.package import TracePackage
+    from inferref.ir.tensor_value import CaptureInfo, TensorValueRecord
+    from inferref.ir.values import TensorRef
+    from inferref.tensor import codec
+    from inferref.testcase.extract import extract_operator
+
+    with tempfile.TemporaryDirectory(prefix="inferref-mlx-testcase-") as tmp:
+        root = Path(tmp)
+        (root / "tensors").mkdir()
+        payloads: dict[int, str] = {}
+        roles: dict[int, str] = {}
+        qualified: dict[int, str | None] = {}
+
+        x_rel = f"tensors/v{x_id}.irtensor"
+        codec.write_array(root / x_rel, x, dtype=x_dtype)
+        payloads[x_id] = x_rel
+        roles[x_id] = "input"
+        qualified[x_id] = None
+
+        weight_rel = f"tensors/v{weight_id}.irtensor"
+        codec.write_array(
+            root / weight_rel, imported.codes, dtype=spec.storage_dtype
+        )
+        payloads[weight_id] = weight_rel
+        roles[weight_id] = "parameter"
+        qualified[weight_id] = weight_qname
+        weight_view = codec.read(root / weight_rel)
+
+        parameter_views = {}
+        parameter_roles: list[tuple[int, str, str]] = [
+            (
+                spec.scale_value_id,
+                scale_qname,
+                MLX_MICROSCALING_SCALE_DTYPES[spec.scheme],
+            )
+        ]
+        if spec.global_scale_value_id is not None:
+            parameter_roles.append(
+                (spec.global_scale_value_id, global_qname, "float32")
+            )
+        for value_id, qname, wire_dtype in parameter_roles:
+            rel = f"tensors/v{value_id}.irtensor"
+            parameter = imported.parameters[value_id]
+            codec.write_array(root / rel, parameter, dtype=wire_dtype)
+            payloads[value_id] = rel
+            roles[value_id] = "parameter"
+            qualified[value_id] = qname
+            parameter_views[value_id] = codec.read(root / rel)
+
+        y = linear_helper(x, weight_view, spec, values=parameter_views)
+        y_rel = f"tensors/v{y_id}.irtensor"
+        codec.write_array(root / y_rel, y, dtype=x_dtype)
+        payloads[y_id] = y_rel
+        roles[y_id] = "output"
+        qualified[y_id] = None
+
+        values: list[TensorValueRecord] = []
+        for value_id in sorted(payloads):
+            header = codec.read_header(root / payloads[value_id])
+            values.append(
+                TensorValueRecord(
+                    id=value_id,
+                    dtype=header.dtype,
+                    shape=header.shape,
+                    stride=header.stride,
+                    storage_offset_elements=header.storage_offset,
+                    role=roles[value_id],
+                    qualified_name=qualified[value_id],
+                    capture=CaptureInfo(mode="full", payload=payloads[value_id]),
+                    quantization=spec if value_id == weight_id else None,
+                )
+            )
+        operator = OperatorRecord(
+            id=0,
+            execution_index=0,
+            namespace="inferref",
+            op=f"linear_mlx_{mode}_w{bits}a16",
+            positional_args=(TensorRef(x_id), TensorRef(weight_id)),
+            result=TensorRef(y_id),
+        )
+        graph = Graph(values=values, operators=[operator])
+        graph.recompute_links()
+        package = TracePackage(
+            manifest=Manifest(format_version="1.0"),
+            graph=graph,
+            root=root,
+        )
+        package.save(root)
+        return extract_operator(
+            package,
+            0,
+            Path(output_dir),
+            name=resolved_name,
+            input_names=("x", "weight"),
+            output_names=("y",),
+            contracts=(contract_id,),
+            origin={
+                "trace": (
+                    f"mlx-microscaling-importer:{prefix}"
+                    if prefix
+                    else "mlx-microscaling-importer"
                 ),
                 "operator_id": 0,
             },

@@ -813,6 +813,143 @@ def mlx_affine_fixture(
     }
 
 
+FP4_E2M1_TABLE = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
+
+_FP8_E4M3_FINITE_POOL = np.asarray(
+    [0x00, 0x38, 0xB8, 0x30, 0x40, 0x7E, 0xFE, 0x80, 0x01, 0x08, 0xC0, 0x34, 0x7D, 0xFD],
+    dtype=np.uint8,
+)
+
+
+def decode_e8m0_bytes(raw: np.ndarray) -> np.ndarray:
+    """Decode valid OCP E8M0 scale bytes (rejects 0xFF)."""
+    array = np.asarray(raw, dtype=np.uint8)
+    if np.any(array == 0xFF):
+        raise ValueError("E8M0 scale byte 0xFF (NaN) is not allowed")
+    bits = (array.astype(np.uint32) << np.uint32(23)).astype(np.uint32)
+    bits = np.where(array == 0, np.uint32(0x00400000), bits).astype(np.uint32)
+    return bits.view(np.float32).reshape(array.shape)
+
+
+def decode_fp8_e4m3_bytes(raw: np.ndarray) -> np.ndarray:
+    """Decode valid finite FP8 E4M3 bytes (rejects NaN)."""
+    bits = np.asarray(raw, dtype=np.uint8)
+    if np.any((bits & 0x7F) == 0x7F):
+        raise ValueError("FP8 E4M3 NaN byte is not allowed")
+    magnitude = bits & 0x7F
+    exponent = (magnitude >> 3).astype(np.int32)
+    mantissa = (magnitude & 0x07).astype(np.float32)
+    significand = np.where(exponent == 0, mantissa, mantissa + 8.0)
+    values = np.ldexp(significand, np.maximum(exponent, 1) - 10)
+    return np.copysign(values, np.where(bits & 0x80, -1.0, 1.0)).astype(np.float32)
+
+
+def mlx_microscaling_fixture(
+    *,
+    mode: str = "mxfp4",
+    out_features: int = 4,
+    in_features: int = 64,
+    global_scale: float | None = None,
+) -> dict[str, Any]:
+    """Deterministic MLX microscaling fixture with expected float32 dequant.
+
+    Weights are packed LSB-first uint32 words; scales are raw uint8 bytes
+    (OCP E8M0 for mxfp4/mxfp8, FP8 E4M3 for nvfp4). The fixture includes
+    E8M0 ``e=0``/``e=254`` edges and finite FP8 E4M3 scale edges while keeping
+    every dequantized value finite.
+    """
+    if mode not in ("mxfp4", "mxfp8", "nvfp4"):
+        raise ValueError("mode must be 'mxfp4', 'mxfp8', or 'nvfp4'")
+    bits = 4 if mode in ("mxfp4", "nvfp4") else 8
+    group_size = 16 if mode == "nvfp4" else 32
+    if in_features % group_size or (in_features * bits) % 32:
+        raise ValueError(
+            "in_features must be divisible by group_size and pack into whole "
+            "uint32 words"
+        )
+    num_groups = in_features // group_size
+    if out_features < 1 or num_groups < 1:
+        raise ValueError("out_features and in_features must be positive")
+    if mode == "mxfp8":
+        codes = np.empty((out_features, in_features), dtype=np.uint8)
+        for o in range(out_features):
+            for i in range(in_features):
+                codes[o, i] = _FP8_E4M3_FINITE_POOL[
+                    (o * 7 + i * 3) % len(_FP8_E4M3_FINITE_POOL)
+                ]
+    else:
+        codes = np.array(
+            [
+                [(o * 5 + i * 3 + 1) % 16 for i in range(in_features)]
+                for o in range(out_features)
+            ],
+            dtype=np.uint8,
+        )
+    if mode in ("mxfp4", "mxfp8"):
+        e8m0_pool = np.asarray([127, 126, 128, 125, 129], dtype=np.uint8)
+        scales = np.empty((out_features, num_groups), dtype=np.uint8)
+        for o in range(out_features):
+            for g in range(num_groups):
+                scales[o, g] = e8m0_pool[(o * 3 + g * 2) % len(e8m0_pool)]
+        # Include both E8M0 edges: e=0 (2**-127) and e=254 (2**127).
+        scales[0, 0] = 0
+        if out_features >= 2:
+            scales[1, 0] = 254
+            # Keep the largest finite E8M0 scale away from code overflow.
+            codes[1, 0:group_size] = 0
+        scales_f32 = decode_e8m0_bytes(scales)
+    else:
+        fp8_pool = np.asarray(
+            [0x38, 0x30, 0x40, 0x7E, 0x00, 0x80, 0x01, 0xB8], dtype=np.uint8
+        )
+        scales = np.empty((out_features, num_groups), dtype=np.uint8)
+        for o in range(out_features):
+            for g in range(num_groups):
+                scales[o, g] = fp8_pool[(o * 3 + g * 2) % len(fp8_pool)]
+        # Guarantee FP8 E4M3 edge finite bytes (448.0 and 0.0).
+        scales[0, 0] = 0x7E
+        if out_features >= 2:
+            scales[1, 0] = 0x00
+        scales_f32 = decode_fp8_e4m3_bytes(scales)
+
+    group_indices = np.arange(in_features) // group_size
+    expanded = scales_f32[:, group_indices]
+    if mode == "mxfp8":
+        decoded_codes = decode_fp8_e4m3_bytes(codes)
+    else:
+        decoded_codes = np.asarray(FP4_E2M1_TABLE, dtype=np.float32)[codes]
+
+    global_scale_array: np.ndarray | None = None
+    if global_scale is not None:
+        global_scale_array = np.asarray(global_scale, dtype=np.float32)
+        if global_scale_array.shape != ():
+            raise ValueError("global_scale must be a scalar")
+    with np.errstate(over="raise", invalid="raise", under="ignore"):
+        if mode == "nvfp4" and global_scale_array is not None:
+            inv = np.float32(
+                np.float32(global_scale_array) / np.float32(448.0 * 6.0)
+            )
+            scaled = np.asarray(expanded * inv, dtype=np.float32)
+            dequant = np.asarray(decoded_codes * scaled, dtype=np.float32)
+        else:
+            dequant = np.asarray(decoded_codes * expanded, dtype=np.float32)
+    return {
+        "mode": mode,
+        "scheme": f"mlx-{mode}/v1",
+        "bits": bits,
+        "group_size": group_size,
+        "weight": pack_mlx_uint32_codes(codes, bits),
+        "scales": scales,
+        "global_scale": global_scale_array,
+        "codes": codes,
+        "scales_f32": scales_f32,
+        "dequant": dequant,
+    }
+
+
 def build_safetensors(
     tensors: dict[str, tuple[str, np.ndarray]],
     *,
@@ -829,9 +966,7 @@ def build_safetensors(
         if np_dtype is None:
             raise ValueError(f"unsupported safetensors dtype {dtype_name!r}")
         source = np.asarray(array)
-        contiguous = np.ascontiguousarray(source, dtype=np_dtype)
-        if contiguous.shape != source.shape:
-            raise ValueError("safetensors array shape changed during conversion")
+        contiguous = np.ascontiguousarray(source, dtype=np_dtype).reshape(source.shape)
         blob = contiguous.tobytes()
         header[name] = {
             "dtype": dtype_name,
