@@ -98,20 +98,47 @@ step embeds the complete adapter run record, `state_status` (`ok`,
 operations.
 Quantized leaves attach MLX affine descriptors for all six bit widths
 `{2,3,4,5,6,8}` (storage `uint2` packed for 2-bit, `uint4` packed for 4-bit,
-`uint8` for 3/5/6/8-bit) and fail closed on invalid bit width, group size,
-mode or missing attributes; scheme-aware code ranges reject 3/5/6-bit codes
-above `2**bits - 1`. The offline importer (`import_mlx_affine_weight`/
-`import_mlx_affine_linear_testcase`) raises `QuantizationError` for ambiguous
-omitted `bits`/`group_size` when candidate pairs share the same
-`bits * group_size` product (for example 4-bit/32 vs 2-bit/64 or 3-bit/64 vs
-6-bit/32); pass explicit `bits`/`group_size`.
-Configuration errors (non-2D prompt tokens, multi-input or non-2D MoE
-quantized leaves) raise `HierarchicalTraceError` before an envelope is
-produced. Since 0.14.2 `trace_mlx_lm_step` does not import `mlx_lm` (it works
-on Windows `mlx-cpu` with a compatible model), and tied
+`uint8` for 3/5/6/8-bit) and, for `QuantizedLinear` and
+`QuantizedSwitchLinear`, MLX microscaling descriptors for `mxfp4`
+(`mlx-mxfp4/v1`), `mxfp8` (`mlx-mxfp8/v1`) and `nvfp4` (`mlx-nvfp4/v1`).
+`QuantizedSwitchLinear` leaves capture 3D `[experts, out_features, in_features]`
+affine and microscaling weights with `axis=2`, preserve every dynamic input
+(`x`, expert `indices`, ...) with the weight last, and capture an optional
+nvfp4 `global_scale` attribute as a scalar `float32` parameter.
+`QuantizedEmbedding` remains affine-only. Leaves fail closed on invalid bit
+width, group size, mode, missing attributes, non-`None` microscaling biases,
+wrong rank, E8M0 `0xFF`, FP8 E4M3 NaN bytes, non-finite/non-scalar
+`global_scale`, or `global_scale` on mxfp4/mxfp8; scheme-aware code ranges
+reject 3/5/6-bit codes above `2**bits - 1`. The offline importers
+(`import_mlx_affine_weight`/`import_mlx_affine_linear_testcase` and
+`import_mlx_microscaling_weight`/`import_mlx_microscaling_linear_testcase`)
+raise `QuantizationError` for ambiguous omitted `bits`/`group_size` when
+candidate pairs share the same `bits * group_size` product (for example
+4-bit/32 vs 2-bit/64 or 3-bit/64 vs 6-bit/32); pass explicit
+`bits`/`group_size` for affine layouts. Microscaling imports require `mode`
+(`mxfp4`/`mxfp8`/`nvfp4`), reject invalid scale/code bytes, and preserve native
+scale wire dtypes (`uint8` or `float8_e4m3fn`) in saved v0.4 testcases; real
+MLX `float8_e4m3fn` scales are stored as `U8` raw bytes in safetensors and
+selected `F8_E4M3` scale entries fail closed per frozen D5.
+Configuration errors (non-2D prompt tokens, unrecognized multi-input or
+wrong-rank quantized leaves) raise `HierarchicalTraceError` before an envelope
+is produced. Since 0.14.2 `trace_mlx_lm_step` does not import `mlx_lm` (it
+works on Windows `mlx-cpu` with a compatible model), and tied
 `embed_tokens.as_linear` calls are captured as a distinct `LMHead`/
-`QuantizedLinear` leaf. See the MLX affine contract §12 for reference-mode and
-tolerance guidance.
+`QuantizedLinear` leaf. Known MLX 0.33.0 limits: no upstream
+`nn.QuantizedSwitchLinear` (only the explicit `QuantizedSwitchLinear` class
+name is recognized via duck typing; duck-typed modules without that class name
+remain `QuantizedLinear` and 3D weights fail closed); `mlx-lm` `QuantizedSwitchLinear(global_scale=True)` uses per-expert
+`global_scale` shape `(E,)` and fails closed because `mlx-nvfp4/v1` requires
+scalar `()` (while `nn.quantize(..., mode="nvfp4")` on `mlx-lm` MoE sets
+`global_scale=None` and is captured); unquantized `mlx_lm` `SwitchLinear` has
+no `bits`/`group_size`/`mode` and is not recognized as a switch-linear leaf;
+`nn.QuantizedLinear.__call__` does not forward a module `global_scale`
+attribute to `quantized_matmul` (the trace still captures it); CPU
+`mx.gather_qmm` rejects `global_scale`; and E8M0 byte 254 (`2**127`) can
+overflow float32 for nonzero codes (reference/C++ fail closed while MLX yields
+`inf`; E8M0 `0xFF` is rejected as NaN everywhere). See the MLX affine contract
+§12 for reference-mode and tolerance guidance.
 
 ## MCP tool surface (15 tools)
 

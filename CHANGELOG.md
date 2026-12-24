@@ -3,6 +3,115 @@
 User-facing changes belong here. Historical implementation evidence remains in
 [development status](docs/dev/status/README.md).
 
+## 0.15.0 — 2026-12-24
+
+Release adding the MLX microscaling floating-point family and first-class MoE
+`QuantizedSwitchLinear` support across the Python core, C++ header-only
+runtime, offline importer, built-in contracts and optional MLX frontend. Wire
+formats, schema versions and existing contract versions are unchanged from
+0.14.3.
+
+### Added
+
+- **MLX microscaling schemes**: `mlx-mxfp4/v1` (FP4 E2M1 codes with OCP E8M0
+group-32 scales, `uint4` storage, `uint8` scale dtype), `mlx-mxfp8/v1` (FP8
+E4M3 weights with E8M0 group-32 scales, `float8_e4m3fn` storage, `uint8` scale
+dtype) and `mlx-nvfp4/v1` (FP4 E2M1 codes with FP8 E4M3 group-16 scales,
+`uint4` storage, `float8_e4m3fn` scale dtype, optional scalar `float32`
+`global_scale_value_id`). All require `per_group` granularity, exact
+divisibility, no bias/zero-point/codebook/block shape, and fail closed on
+E8M0 `0xFF`, FP8 E4M3 NaN, non-finite `global_scale`, invalid group size or
+unknown scheme. `global_scale_value_id` is emitted only when set on
+`mlx-nvfp4/v1`; existing descriptors stay byte-identical.
+- **Reference math and helpers**: `FP4_E2M1_TABLE`, `decode_e8m0_scale`
+(`0xFF` reject, `e == 0` exact `2**-127`), `dequantize_mlx_microscaling`
+(bit-exact with MLX 0.33.0, including `inv = float32(global_scale / (448 * 6))`
+and `fp4 * (scale * inv)` for nvfp4), six
+`mlx_{mxfp4,mxfp8,nvfp4}_linear_w{4,8,4}a16{,_bf16}` helpers, matching
+`linear_mlx_*_reference` aliases and lazy exports from
+`inferref.quantization`.
+- **6 linear microscaling contracts**: `linear/mlx-mxfp4-w4a16/v1`,
+`linear/mlx-mxfp4-w4a16-bf16/v1`, `linear/mlx-mxfp8-w8a16/v1`,
+`linear/mlx-mxfp8-w8a16-bf16/v1`, `linear/mlx-nvfp4-w4a16/v1` and
+`linear/mlx-nvfp4-w4a16-bf16/v1`, plus capability tokens
+`quantization/mlx-microscaling/v1`, `quantization/mlx-mxfp4/v1/per_group`,
+`quantization/mlx-mxfp8/v1/per_group` and
+`quantization/mlx-nvfp4/v1/per_group`.
+- **18 MoE `QuantizedSwitchLinear` contracts**: 12 affine
+`moe/mlx-switch-linear-affine-w{2,3,4,5,6,8}a16{,-bf16}/v1` and 6
+microscaling `moe/mlx-switch-linear-{mxfp4-w4a16,mxfp8-w8a16,nvfp4-w4a16}{,-bf16}/v1`
+contracts with feature `moe/mlx-switch-linear/v1`, plus
+`switch_linear_mlx_reference` (sparse active-expert dequantization, broadcast
+integer indices, optional per-expert float32 bias, single float16/bfloat16
+output rounding). Built-in contracts increase from 33 to 57.
+- **Offline microscaling importer**: `import_mlx_microscaling_weight` and
+`import_mlx_microscaling_linear_testcase` accept raw NumPy arrays or
+safetensors `<prefix>.weight` + `<prefix>.scales` (no `biases` required), write
+`v0.4` testcases with native scale wire dtypes and optional nvfp4
+`global_scale`, use stable origin `mlx-microscaling-importer[:prefix]` and
+allocate distinct value IDs; lazy exports from `inferref.quantization` and
+`inferref.quantization.importers`.
+- **MLX frontend**: `compile_mlx_step_trace` captures `mxfp4`/`mxfp8`/`nvfp4`
+`QuantizedLinear` and affine+microscaling `QuantizedSwitchLinear` leaves
+(explicit `QuantizedSwitchLinear` class name; other duck-typed quantized
+leaves must be rank-2 `QuantizedLinear`, so 3D duck-typed leaves fail closed;
+3D `[experts, out_features, in_features]` weights with `axis=2`; every dynamic input preserved with weight
+last; optional nvfp4 `global_scale`; no biases for microscaling; fail-closed
+guards). `QuantizedEmbedding` remains affine-only.
+- **C++ parity**: `quantization.hpp` adds `IsMlxMicroscalingScheme`/
+`IsMlxMicroscaling()`, `has_global_scale`/`global_scale_value_id`, exact E8M0
+decoding, `FP4_E2M1_TABLE`, nvfp4 `global_scale` arithmetic and parameter
+validation; `testcase.hpp` validates microscaling parameters. Selftest adds
+positive/negative cases and 6 new deterministic golden cases (110 total).
+
+### Changed
+
+- Bumped `INFERREF_VERSION` and `pyproject.toml` to `0.15.0`.
+- Updated `README.md`, `docs/index.md`, `docs/DISTRIBUTION.md`,
+  `docs/AGENT_WORKFLOW.md`, `skills/inferref/`, the 0.15 spec status/links,
+  the 0.15 execution plan completion record, and added
+  `docs/releases/0.15.0.md`.
+- Kept existing affine/MoE contracts, descriptors and formats unchanged;
+  unknown schemes and invalid microscaling inputs fail closed.
+
+### Tests
+
+- Added coverage for microscaling descriptor validation and serialization,
+  E2M1/E8M0/FP8 math and edge cases, nvfp4 `global_scale`, all 6 linear
+  contracts and aliases, C++ goldens/selftest and `testcase.hpp` validation,
+  offline importer raw/safetensors/v0.4 paths, `switch_linear_mlx_reference`
+  sparse active-expert behavior, all 18 MoE contracts, fake-MLX and real-MLX
+  (`@pytest.mark.mlx`) `QuantizedLinear`/`QuantizedSwitchLinear` capture and
+  parity.
+
+### Known limitations
+
+- MLX 0.33.0 `nn.QuantizedLinear.__call__` does not forward a module
+  `global_scale` attribute to `quantized_matmul`; InferRef captures it and
+  emits the spec/parameter, while forward parity is verified against direct
+  `mx.quantized_matmul(..., global_scale=...)` / `mx.dequantize`.
+- MLX 0.33.0 CPU `mx.gather_qmm` rejects `global_scale` (GPU-only), so nvfp4
+  global_scale MoE parity uses a dequantize + gather/matmul forward path.
+- MLX 0.33.0 has no `nn.QuantizedSwitchLinear`; the frontend recognizes only
+  the explicit `QuantizedSwitchLinear` class name (checked by name via duck
+  typing; duck-typed modules without that class name remain `QuantizedLinear`
+  and 3D weights fail closed).
+- E8M0 byte 254 (`2**127`) can overflow float32 for nonzero codes; the
+  reference/C++ runtime fail closed while MLX yields `inf` (E8M0 `0xFF` is
+  rejected as NaN everywhere).
+- Built-in MoE contracts have inputs `("x", "indices", "weight")` and no bias
+  input; `switch_linear_mlx_reference` accepts an optional unquantized float32
+  bias. Real MLX `float8_e4m3fn` scales are stored as `U8` raw bytes in
+  safetensors; selected `F8_E4M3` scale entries fail closed per frozen D5.
+- `mlx-lm` `QuantizedSwitchLinear(global_scale=True)` uses per-expert
+  `global_scale` shape `(E,)`, which fails closed because `mlx-nvfp4/v1`
+  requires scalar `()`; `nn.quantize(..., mode="nvfp4")` on `mlx-lm` MoE sets
+  `global_scale=None` and is captured. Unquantized `mlx_lm` `SwitchLinear` has
+  no `bits`/`group_size`/`mode` and is not recognized as a switch-linear leaf
+  (pre-existing behavior). Real-MLX M4 tests live in
+  `tests/mlx/test_mlx_microscaling_integration.py` rather than extending
+  `tests/mlx/test_frontend_mlx_integration.py`.
+
 ## 0.14.3 — 2026-12-19
 
 Release completing the MLX affine family across the Python core, C++ header,

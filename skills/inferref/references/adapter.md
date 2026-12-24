@@ -101,7 +101,7 @@ literal braces as `{{` and `}}`.
   - `quantization/lut-q2/v1` (and granularity form `quantization/lut-q2/v1/per_block`)
   - `quantization/scaled-fp8/v1`
   - `quantization/w8a8-int32-accum/v1`
-  - MLX affine (0.14.3 full bit widths): `quantization/mlx-affine/v1`
+  - MLX affine (0.14.3+ full bit widths): `quantization/mlx-affine/v1`
     (umbrella) and `quantization/mlx-affine-uint{2,3,4,5,6,8}/v1/per_group`.
     Schemes use storage `uint2` packed for 2-bit, `uint4` packed for 4-bit,
     and `uint8` for 3/5/6/8-bit; code ranges are scheme-aware and fail closed
@@ -115,6 +115,25 @@ literal braces as `{{` and `}}`.
     importer / kernel math, bit-exact) from the MLX Native Execution Reference
     (live frontend trace); calibrate fused FP16/BF16-dequant + FP32-DPAS
     kernels empirically (MLX affine contract §12).
+  - MLX microscaling (0.15.0): `quantization/mlx-microscaling/v1` (umbrella) and
+    `quantization/mlx-mxfp4/v1/per_group`,
+    `quantization/mlx-mxfp8/v1/per_group`,
+    `quantization/mlx-nvfp4/v1/per_group`. Schemes are `mlx-mxfp4/v1`
+    (`uint4`, group 32, E8M0 `uint8` scales), `mlx-mxfp8/v1`
+    (`float8_e4m3fn`, group 32, E8M0 `uint8` scales) and `mlx-nvfp4/v1`
+    (`uint4`, group 16, `float8_e4m3fn` scales, optional scalar `float32`
+    `global_scale_value_id`). The six linear contracts
+    `linear/mlx-{mxfp4-w4a16,mxfp8-w8a16,nvfp4-w4a16}{,-bf16}/v1` derive the
+    matching per-scheme token plus the contract ID; imported v0.4 testcases
+    carry scale wire dtypes `uint8` or `float8_e4m3fn` and optional scalar
+    `float32` `global_scale`, with no bias parameter, so declare those dtypes.
+  - MoE switch-linear (0.15.0): `moe/mlx-switch-linear/v1` combined with
+    `quantization/mlx-affine/v1` or `quantization/mlx-microscaling/v1` for the 18 contracts
+    `moe/mlx-switch-linear-affine-w{2,3,4,5,6,8}a16{,-bf16}/v1` and
+    `moe/mlx-switch-linear-{mxfp4-w4a16,mxfp8-w8a16,nvfp4-w4a16}{,-bf16}/v1`.
+    They take `x`, integer `indices` (`int32`/`uint32`/`int64`) and a 3D
+    `[experts, out_features, in_features]` quantized weight with `axis=2` and
+    no bias input.
 - `contracts` - optional list of versioned contract IDs the engine supports.
 - `contract_capabilities` - per-contract refinements. Each refinement's
   `dtypes`, `max_rank`, and `features` must be a subset of the global
