@@ -27,7 +27,8 @@ CONTRACT_FORMAT_VERSION = "0.1"
 
 #: Feature vocabulary (section 7.1), shared with adapter capabilities.
 FEATURE_VOCABULARY = frozenset(
-    {"multiple_outputs", "strided_inputs", "alias_effects", "mutation_effects"} | QUANTIZATION_FEATURES
+    {"multiple_outputs", "strided_inputs", "alias_effects", "mutation_effects",
+     "moe/mlx-switch-linear/v1"} | QUANTIZATION_FEATURES
 )
 
 #: Effect vocabulary (section 7.2) mapped onto the feature vocabulary.

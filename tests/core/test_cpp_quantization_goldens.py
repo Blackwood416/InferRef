@@ -46,6 +46,26 @@ MLX_AFFINE_STORAGE = {
 }
 MLX_GROUP_SIZES = (32, 64, 128)
 MLX_PARAMETER_DTYPES = ("float32", "float16", "bfloat16")
+MLX_MICROSCALING_SCHEMES = (
+    "mlx-mxfp4/v1",
+    "mlx-mxfp8/v1",
+    "mlx-nvfp4/v1",
+)
+MLX_MICROSCALING_STORAGE = {
+    "mlx-mxfp4/v1": "uint4",
+    "mlx-mxfp8/v1": "float8_e4m3fn",
+    "mlx-nvfp4/v1": "uint4",
+}
+MLX_MICROSCALING_SCALE_DTYPE = {
+    "mlx-mxfp4/v1": "uint8",
+    "mlx-mxfp8/v1": "uint8",
+    "mlx-nvfp4/v1": "float8_e4m3fn",
+}
+MLX_MICROSCALING_GROUP = {
+    "mlx-mxfp4/v1": 32,
+    "mlx-mxfp8/v1": 32,
+    "mlx-nvfp4/v1": 16,
+}
 
 
 def _generate(destination: Path) -> Path:
@@ -272,6 +292,93 @@ def test_mlx_affine_golden_coverage() -> None:
     }
     for scheme in MLX_AFFINE_SCHEMES:
         assert cross[scheme] == expected_cross, scheme
+
+
+def test_mlx_microscaling_golden_coverage() -> None:
+    cases = _golden_cases()
+    by_scheme: dict[str, list[tuple[dict, dict, dict]]] = {
+        scheme: [] for scheme in MLX_MICROSCALING_SCHEMES
+    }
+    for case in cases:
+        if case["scheme"] not in MLX_MICROSCALING_SCHEMES:
+            continue
+        manifest = _case_manifest(case)
+        descriptor = _input_descriptor(manifest)
+        assert descriptor["scheme"] == case["scheme"]
+        assert descriptor["storage_dtype"] == MLX_MICROSCALING_STORAGE[case["scheme"]]
+        assert descriptor["granularity"] == "per_group"
+        assert descriptor["zero_point_value_id"] is None
+        assert "bias_value_id" not in descriptor
+        assert descriptor["group_size"] == MLX_MICROSCALING_GROUP[case["scheme"]]
+        assert descriptor["axis"] == 1
+        assert "codebook_value_id" not in descriptor
+        assert "block_shape" not in descriptor
+        parameters = {
+            item["value_id"]: item
+            for item in manifest["quantization_parameters"]
+        }
+        scale = parameters[descriptor["scale_value_id"]]
+        assert scale["dtype"] == MLX_MICROSCALING_SCALE_DTYPE[case["scheme"]]
+        expected_scale_shape = list(descriptor["logical_shape"])
+        expected_scale_shape[1] //= descriptor["group_size"]
+        assert scale["shape"] == expected_scale_shape
+        global_id = descriptor.get("global_scale_value_id")
+        if case["scheme"] == "mlx-nvfp4/v1":
+            if global_id is not None:
+                global_parameter = parameters[global_id]
+                assert global_parameter["dtype"] == "float32"
+                assert global_parameter["shape"] == []
+        else:
+            assert global_id is None
+        by_scheme[case["scheme"]].append((case, descriptor, scale))
+
+    assert all(by_scheme.values())
+    for scheme in ("mlx-mxfp4/v1", "mlx-mxfp8/v1"):
+        scale_bytes: set[int] = set()
+        for case, _descriptor, scale in by_scheme[scheme]:
+            view = codec.read(
+                FIXTURE_ROOT
+                / case["testcase"]
+                / f"quantization_parameters/v{scale['value_id']}.irtensor"
+            )
+            scale_bytes.update(
+                int(value) for value in np.asarray(view.data).reshape(-1)
+            )
+        assert {0, 1, 127, 254} <= scale_bytes, scheme
+
+    mxfp4_case = by_scheme["mlx-mxfp4/v1"][0][0]
+    mxfp4_codes = codec.read(
+        FIXTURE_ROOT / mxfp4_case["testcase"] / "inputs/weight.irtensor"
+    ).data
+    assert {int(value) for value in np.asarray(mxfp4_codes).reshape(-1)} == set(
+        range(16)
+    )
+
+    mxfp8_case = by_scheme["mlx-mxfp8/v1"][0][0]
+    mxfp8_codes = codec.read(
+        FIXTURE_ROOT / mxfp8_case["testcase"] / "inputs/weight.irtensor"
+    ).data
+    assert {0x00, 0x80, 0x01, 0x7E, 0xFE, 0x7D, 0xFD} <= {
+        int(value) for value in np.asarray(mxfp8_codes).reshape(-1)
+    }
+
+    nvfp4_globals: list[float] = []
+    has_no_global = False
+    for case, descriptor, _scale in by_scheme["mlx-nvfp4/v1"]:
+        global_id = descriptor.get("global_scale_value_id")
+        if global_id is None:
+            has_no_global = True
+            continue
+        global_view = codec.read(
+            FIXTURE_ROOT
+            / case["testcase"]
+            / f"quantization_parameters/v{global_id}.irtensor"
+        )
+        nvfp4_globals.append(float(np.asarray(global_view.data).reshape(())))
+    assert has_no_global
+    assert any(value > 0.0 for value in nvfp4_globals)
+    assert any(value < 0.0 for value in nvfp4_globals)
+    assert any(value == 0.0 for value in nvfp4_globals)
 
 
 def test_scaled_fp8_block_shape_wire_validation() -> None:

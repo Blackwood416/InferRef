@@ -25,7 +25,12 @@ import numpy as np
 from inferref.ir.dtypes import FLOAT8_DTYPES
 from inferref.quantization import QuantizationSpec, dequantize
 from inferref.quantization.nf4 import NF4_CODEBOOK
-from inferref.quantization.spec import MLX_AFFINE_BITS, MLX_AFFINE_SCHEMES
+from inferref.quantization.spec import (
+    MLX_AFFINE_BITS,
+    MLX_AFFINE_SCHEMES,
+    MLX_MICROSCALING_GROUP_SIZE,
+    MLX_MICROSCALING_SCHEMES,
+)
 from inferref.tensor import codec
 from inferref.tensor.dtype_numpy import (
     float8_bytes_to_float32,
@@ -45,6 +50,7 @@ _SCALE_ID = 10
 _ZERO_ID = 11
 _CODEBOOK_ID = 12
 _BIAS_ID = 13
+_GLOBAL_SCALE_ID = 14
 
 _AFFINE_STORAGE = {
     "affine-int8/v1": "int8",
@@ -55,6 +61,7 @@ _AFFINE_STORAGE = {
 _SCHEME_STORAGE = {
     **_AFFINE_STORAGE,
     **MLX_AFFINE_SCHEMES,
+    **MLX_MICROSCALING_SCHEMES,
     "nf4/v1": "uint4",
     "lut-q2/v1": "uint2",
     "lut-q4/v1": "uint4",
@@ -123,6 +130,7 @@ class QuantizationCase:
     saturation: str | None = None
     block_shape: tuple[int, int] | None = None
     bias: np.ndarray | None = None
+    global_scale: np.ndarray | None = None
     scale_dtype: str = "float32"
     bias_dtype: str = "float32"
 
@@ -499,6 +507,7 @@ def _quantization_cases() -> list[QuantizationCase]:
             _cycle([0.5, 1.0], (2, 1)),
         ),
         *_mlx_affine_cases(),
+        *_mlx_microscaling_cases(),
     ]
 
 
@@ -573,6 +582,83 @@ def _mlx_affine_cases() -> list[QuantizationCase]:
     return cases
 
 
+def _fp4_codes(shape: tuple[int, ...]) -> np.ndarray:
+    """All 16 FP4 codes in order, including signed zero at code 8."""
+    count = int(np.prod(shape))
+    return (np.arange(count, dtype=np.int64) % 16).astype(np.uint8).reshape(shape)
+
+
+def _mlx_microscaling_cases() -> list[QuantizationCase]:
+    """MLX microscaling coverage: all schemes, E8M0 edges, FP4 codes, global scale."""
+
+    e8m0_scales = np.asarray([[0], [1], [127], [254]], dtype=np.uint8)
+    mxfp4_codes = np.vstack(
+        [
+            _fp4_codes((3, 32)),
+            (np.arange(32, dtype=np.int64) % 2).astype(np.uint8).reshape(1, 32),
+        ]
+    )
+    finite_fp8 = _FP8_FINITE_CODES[np.arange(32) % len(_FP8_FINITE_CODES)]
+    small_fp8 = np.asarray([[0x00, 0x80, 0x30, 0xB0] * 8], dtype=np.uint8)
+    mxfp8_codes = np.vstack([np.tile(finite_fp8, (3, 1)), small_fp8])
+    nvfp4_codes = _fp4_codes((2, 32))
+    nvfp4_scales = np.asarray([[0x38, 0x40], [0xB8, 0x3C]], dtype=np.uint8)
+
+    def nvfp4_case(
+        name: str, global_scale: np.ndarray | None
+    ) -> QuantizationCase:
+        return QuantizationCase(
+            name,
+            "mlx-nvfp4/v1",
+            "per_group",
+            (2, 32),
+            nvfp4_codes,
+            nvfp4_scales,
+            axis=1,
+            group_size=MLX_MICROSCALING_GROUP_SIZE["mlx-nvfp4/v1"],
+            global_scale=global_scale,
+            scale_dtype="float8_e4m3fn",
+        )
+
+    return [
+        QuantizationCase(
+            "mlx-mxfp4-g32-e8m0",
+            "mlx-mxfp4/v1",
+            "per_group",
+            (4, 32),
+            mxfp4_codes,
+            e8m0_scales,
+            axis=1,
+            group_size=MLX_MICROSCALING_GROUP_SIZE["mlx-mxfp4/v1"],
+            scale_dtype="uint8",
+        ),
+        QuantizationCase(
+            "mlx-mxfp8-g32-e8m0",
+            "mlx-mxfp8/v1",
+            "per_group",
+            (4, 32),
+            mxfp8_codes,
+            e8m0_scales,
+            axis=1,
+            group_size=MLX_MICROSCALING_GROUP_SIZE["mlx-mxfp8/v1"],
+            scale_dtype="uint8",
+        ),
+        nvfp4_case("mlx-nvfp4-g16", None),
+        nvfp4_case(
+            "mlx-nvfp4-g16-global-positive",
+            np.asarray(3.0, dtype=np.float32),
+        ),
+        nvfp4_case(
+            "mlx-nvfp4-g16-global-negative",
+            np.asarray(-2.5, dtype=np.float32),
+        ),
+        nvfp4_case(
+            "mlx-nvfp4-g16-global-zero",
+            np.asarray(0.0, dtype=np.float32),
+        ),
+    ]
+
+
 def _codebook_identity(case: QuantizationCase) -> str | None:
     if case.scheme == "nf4/v1":
         return "bitsandbytes-nf4/v1"
@@ -592,6 +678,7 @@ def _spec_for(
     codebook_id: int | None,
     codebook_identity: str | None,
     bias_id: int | None = None,
+    global_scale_id: int | None = None,
 ) -> QuantizationSpec:
     codebook_scheme = case.scheme in ("nf4/v1", "lut-q2/v1", "lut-q4/v1")
     default_rounding = "none" if codebook_scheme else "nearest_even"
@@ -601,6 +688,7 @@ def _spec_for(
         scale_value_id=scale_id,
         zero_point_value_id=zero_id,
         bias_value_id=bias_id,
+        global_scale_value_id=global_scale_id,
         granularity=case.granularity,
         axis=case.axis,
         group_size=case.group_size,
@@ -628,6 +716,8 @@ def _write_parameter(
     if dtype == "bfloat16":
         source = np.asarray(value, dtype=np.float32)
         array = float32_to_bfloat16_bytes(source).reshape(source.shape)
+    elif dtype in FLOAT8_DTYPES:
+        array = np.asarray(value, dtype=np.uint8)
     else:
         array = np.asarray(value, dtype=dtype)
     codec.write_array(path, array, dtype=dtype)
@@ -649,6 +739,9 @@ def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
     primary_zero_id = _ZERO_ID if case.zero is not None else None
     primary_codebook_id = _CODEBOOK_ID if codebook_scheme else None
     primary_bias_id = _BIAS_ID if case.bias is not None else None
+    primary_global_scale_id = (
+        _GLOBAL_SCALE_ID if case.global_scale is not None else None
+    )
     spec = _spec_for(
         case,
         storage,
@@ -657,6 +750,7 @@ def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
         codebook_id=primary_codebook_id,
         codebook_identity=identity,
         bias_id=primary_bias_id,
+        global_scale_id=primary_global_scale_id,
     )
     descriptor = spec.to_dict()
     directory = root / "cases" / case.name
@@ -684,6 +778,15 @@ def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
             _BIAS_ID,
             case.bias,
             case.bias_dtype,
+            parameter_records,
+            parameter_values,
+        )
+    if case.global_scale is not None:
+        _write_parameter(
+            directory,
+            _GLOBAL_SCALE_ID,
+            case.global_scale,
+            "float32",
             parameter_records,
             parameter_values,
         )

@@ -421,6 +421,31 @@ private:
                     dependency == spec.codebook_value_id
                         ? std::vector<std::int64_t>({spec.CodebookLength()})
                         : spec.ParameterShape();
+                if (spec.IsMlxMicroscaling())
+                {
+                    const bool global =
+                        spec.has_global_scale &&
+                        dependency == spec.global_scale_value_id;
+                    const std::string expected_name = global
+                        ? "float32"
+                        : (spec.scheme == "mlx-nvfp4/v1"
+                               ? "float8_e4m3fn"
+                               : "uint8");
+                    const std::vector<std::int64_t> expected_param_shape =
+                        global ? std::vector<std::int64_t>()
+                               : spec.ParameterShape();
+                    if (record.dtype != expected_name ||
+                        record.shape != expected_param_shape)
+                    {
+                        throw QuantizationError(
+                            "parameter " + std::to_string(dependency) +
+                            " must have dtype " + expected_name +
+                            " and shape " +
+                            detail::ShapeText(expected_param_shape) +
+                            " for " + spec.scheme);
+                    }
+                    continue;
+                }
                 if (spec.IsMlxAffine())
                 {
                     // MLX affine scale and bias are unquantized floating

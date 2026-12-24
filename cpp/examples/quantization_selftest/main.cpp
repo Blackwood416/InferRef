@@ -6,9 +6,10 @@
 //     collection (value_id key), and every fail-closed validation rule.
 //   - DequantizeInputToFloat32 for affine-int8/int4/uint4 (per_tensor,
 //     per_axis, per_group), nf4/v1/lut (per_block/per_group), scaled FP8
-//     e4m3fn/e5m2 (per_tensor/per_axis/per_group/per_block), and MLX affine
-//     uint2/3/4/5/6/8 per_group with float32/float16/bfloat16 scale/bias, compared
-//     as float32 bits.
+//     e4m3fn/e5m2 (per_tensor/per_axis/per_group/per_block), MLX affine
+//     uint2/3/4/5/6/8 per_group with float32/float16/bfloat16 scale/bias, and
+//     MLX microscaling mxfp4/mxfp8/nvfp4 with E8M0/FP8 scales and optional
+//     nvfp4 global scale, compared as float32 bits.
 //   - Every fail-closed rule with a negative manifest.
 //
 // With one argument it also loads a Python-generated golden directory
@@ -306,6 +307,7 @@ struct DescriptorFields
     std::string rounding;
     std::string saturation;
     std::string block_shape;
+    std::string global_scale_value_id;
     std::string extra_fields;
 };
 
@@ -343,6 +345,9 @@ std::string Descriptor(const DescriptorFields &fields)
     }
     if (!fields.block_shape.empty())
         text += ", \"block_shape\": " + fields.block_shape;
+    if (!fields.global_scale_value_id.empty())
+        text += ", \"global_scale_value_id\": " +
+                fields.global_scale_value_id;
     if (!fields.extra_fields.empty())
         text += ", " + fields.extra_fields;
     return text + "}";
@@ -2233,6 +2238,717 @@ void TestMlxAffineFailClosed(const std::string &base)
                             "mlx-affine-uint6/v1", 64);
 }
 
+void TestMlxMicroscaling(const std::string &base)
+{
+    std::printf("MLX microscaling mxfp4/mxfp8/nvfp4 per_group\n");
+    Check(inferref::IsMlxMicroscalingScheme("mlx-mxfp4/v1"),
+          "IsMlxMicroscalingScheme(mxfp4)");
+    Check(inferref::IsMlxMicroscalingScheme("mlx-mxfp8/v1"),
+          "IsMlxMicroscalingScheme(mxfp8)");
+    Check(inferref::IsMlxMicroscalingScheme("mlx-nvfp4/v1"),
+          "IsMlxMicroscalingScheme(nvfp4)");
+    Check(!inferref::IsMlxMicroscalingScheme("mlx-affine-uint4/v1"),
+          "IsMlxMicroscalingScheme rejects MLX affine");
+
+    const std::uint32_t fp4_bits[16] = {
+        0x00000000u, 0x3f000000u, 0x3f800000u, 0x3fc00000u,
+        0x40000000u, 0x40400000u, 0x40800000u, 0x40c00000u,
+        0x80000000u, 0xbf000000u, 0xbf800000u, 0xbfc00000u,
+        0xc0000000u, 0xc0400000u, 0xc0800000u, 0xc0c00000u,
+    };
+    bool fp4_table_ok = true;
+    for (int i = 0; i < 16; ++i)
+    {
+        if (FloatBits(inferref::FP4_E2M1_TABLE[i]) != fp4_bits[i])
+            fp4_table_ok = false;
+    }
+    Check(fp4_table_ok,
+          "FP4_E2M1_TABLE bits are exact including -0.0 at code 8");
+    Check(FloatBits(inferref::DecodeE8M0(0)) == 0x00400000u,
+          "DecodeE8M0(0) is exact 2**-127");
+    Check(FloatBits(inferref::DecodeE8M0(1)) == 0x00800000u,
+          "DecodeE8M0(1) is 2**-126");
+    Check(FloatBits(inferref::DecodeE8M0(127)) == 0x3f800000u,
+          "DecodeE8M0(127) is 1.0");
+    Check(FloatBits(inferref::DecodeE8M0(128)) == 0x40000000u,
+          "DecodeE8M0(128) is 2.0");
+    Check(FloatBits(inferref::DecodeE8M0(254)) == 0x7f000000u,
+          "DecodeE8M0(254) is 2**127");
+    {
+        bool rejected = false;
+        try
+        {
+            (void)inferref::DecodeE8M0(0xFF);
+        }
+        catch (const inferref::QuantizationError &)
+        {
+            rejected = true;
+        }
+        Check(rejected, "DecodeE8M0(0xFF) is rejected");
+    }
+
+    const std::vector<int> e8m0_scales = {0, 1, 127, 254};
+    {
+        const std::string dir = BeginCase(base, "positive-mxfp4");
+        std::vector<int> codes;
+        for (int i = 0; i < 128; ++i)
+        {
+            const int row = i / 32;
+            const int col = i % 32;
+            codes.push_back(row < 3 ? col % 16 : col % 2);
+        }
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakePacked4(inferref::DataType::kUInt4, {4, 32}, codes));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeUInt8({4, 1}, e8m0_scales));
+
+        DescriptorFields fields;
+        fields.scheme = "mlx-mxfp4/v1";
+        fields.storage_dtype = "uint4";
+        fields.logical_shape = {4, 32};
+        fields.zero_point_value_id = "null";
+        fields.granularity = "per_group";
+        fields.axis = "1";
+        fields.group_size = "32";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "uint4",
+                      {4, 32}, descriptor),
+            ValueRecord(100, "uint4", {4, 32}, descriptor) + ", " +
+                ValueRecord(10, "uint8", {4, 1}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor",
+                           "uint8", {4, 1})));
+
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        const inferref::QuantizationSpec &spec =
+            testcase.InputQuantization("weight");
+        Check(spec.IsMlxMicroscaling() && !spec.IsMlxAffine(),
+              "mxfp4 descriptor IsMlxMicroscaling()");
+        Check(!spec.has_global_scale, "mxfp4 has no global_scale");
+        Check(spec.ParameterShape() == std::vector<std::int64_t>({4, 1}),
+              "mxfp4 parameter shape is [4, 1]");
+        Check(spec.ParameterValueIds() == std::vector<std::int64_t>({10}),
+              "mxfp4 ParameterValueIds returns scale only");
+        Check(spec.CodeRange() ==
+                  std::pair<std::int64_t, std::int64_t>({0, 15}),
+              "mxfp4 code range is [0, 15]");
+        std::vector<std::uint32_t> expected;
+        for (int i = 0; i < 128; ++i)
+        {
+            const int row = i / 32;
+            const int col = i % 32;
+            const int code = row < 3 ? col % 16 : col % 2;
+            const float scale = inferref::DecodeE8M0(
+                static_cast<std::uint8_t>(e8m0_scales[row]));
+            expected.push_back(
+                FloatBits(inferref::FP4_E2M1_TABLE[code] * scale));
+        }
+        const std::vector<float> actual =
+            testcase.DequantizeInputToFloat32("weight");
+        Check(BitsEqual(actual, expected),
+              "mxfp4 fp32 bits match fp4 * E8M0 scale");
+        Check(actual.size() == 128 && FloatBits(actual[2]) == 0x00400000u,
+              "mxfp4 E8M0 e=0 with code 1.0 is exact 2**-127");
+        Check(actual.size() == 128 && FloatBits(actual[8]) == 0x80000000u,
+              "mxfp4 code 8 preserves -0.0");
+        Check(actual.size() == 128 &&
+                  FloatBits(actual[2 * 32 + 8]) == 0x80000000u,
+              "mxfp4 row with scale 1.0 preserves -0.0");
+    }
+    {
+        const std::string dir = BeginCase(base, "positive-mxfp8");
+        const std::vector<int> finite_codes = {
+            0x00, 0x38, 0xB8, 0x30, 0x40, 0x7E, 0xFE,
+            0x80, 0x01, 0x08, 0xC0, 0x34, 0x7D, 0xFD,
+        };
+        const std::vector<int> small_codes = {0x00, 0x80, 0x30, 0xB0};
+        std::vector<int> codes;
+        for (int i = 0; i < 128; ++i)
+        {
+            const int row = i / 32;
+            const int col = i % 32;
+            codes.push_back(
+                row < 3
+                    ? finite_codes[static_cast<std::size_t>(
+                          col % static_cast<int>(finite_codes.size()))]
+                    : small_codes[col % 4]);
+        }
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeFloat8E4M3({4, 32}, codes));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeUInt8({4, 1}, e8m0_scales));
+
+        DescriptorFields fields;
+        fields.scheme = "mlx-mxfp8/v1";
+        fields.storage_dtype = "float8_e4m3fn";
+        fields.logical_shape = {4, 32};
+        fields.zero_point_value_id = "null";
+        fields.granularity = "per_group";
+        fields.axis = "1";
+        fields.group_size = "32";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor",
+                      "float8_e4m3fn", {4, 32}, descriptor),
+            ValueRecord(100, "float8_e4m3fn", {4, 32}, descriptor) + ", " +
+                ValueRecord(10, "uint8", {4, 1}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor",
+                           "uint8", {4, 1})));
+
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        const inferref::QuantizationSpec &spec =
+            testcase.InputQuantization("weight");
+        Check(spec.IsMlxMicroscaling(), "mxfp8 descriptor IsMlxMicroscaling()");
+        Check(spec.CodeRange() ==
+                  std::pair<std::int64_t, std::int64_t>({0, 255}),
+              "mxfp8 code range is [0, 255]");
+        std::vector<std::uint32_t> expected;
+        for (int i = 0; i < 128; ++i)
+        {
+            const int row = i / 32;
+            const int col = i % 32;
+            const int code = row < 3
+                ? finite_codes[static_cast<std::size_t>(
+                      col % static_cast<int>(finite_codes.size()))]
+                : small_codes[col % 4];
+            const float decoded = inferref::DecodeFloat8(
+                static_cast<std::uint8_t>(code),
+                inferref::DataType::kFloat8E4M3FN);
+            const float scale = inferref::DecodeE8M0(
+                static_cast<std::uint8_t>(e8m0_scales[row]));
+            expected.push_back(FloatBits(decoded * scale));
+        }
+        const std::vector<float> actual =
+            testcase.DequantizeInputToFloat32("weight");
+        Check(BitsEqual(actual, expected),
+              "mxfp8 fp32 bits match fp8 * E8M0 scale");
+        Check(actual.size() == 128 && FloatBits(actual[1]) == 0x00400000u,
+              "mxfp8 e=0 with fp8 1.0 is exact 2**-127");
+        Check(actual.size() == 128 && FloatBits(actual[2 * 32 + 1]) == 0x3f800000u,
+              "mxfp8 e=127 with fp8 1.0 is exact 1.0");
+        Check(actual.size() == 128 &&
+                  FloatBits(actual[3 * 32 + 2]) == 0x7e800000u,
+              "mxfp8 e=254 with fp8 0.5 is exact 2**126");
+    }
+    const std::vector<int> nvfp4_scale_bits = {0x38, 0x40, 0xB8, 0x3C};
+    auto write_nvfp4_positive = [&](const std::string &case_name,
+                                    bool with_global, float global_value) {
+        const std::string dir = BeginCase(base, case_name);
+        std::vector<int> codes;
+        for (int i = 0; i < 64; ++i)
+            codes.push_back((i % 32) % 16);
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakePacked4(inferref::DataType::kUInt4, {2, 32}, codes));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat8E4M3({2, 2}, nvfp4_scale_bits));
+        DescriptorFields fields;
+        fields.scheme = "mlx-nvfp4/v1";
+        fields.storage_dtype = "uint4";
+        fields.logical_shape = {2, 32};
+        fields.zero_point_value_id = "null";
+        fields.granularity = "per_group";
+        fields.axis = "1";
+        fields.group_size = "16";
+        if (with_global)
+            fields.global_scale_value_id = "13";
+        const std::string descriptor = Descriptor(fields);
+        std::string values =
+            ValueRecord(100, "uint4", {2, 32}, descriptor) + ", " +
+            ValueRecord(10, "float8_e4m3fn", {2, 2});
+        std::string parameters = ParameterEntry(
+            10, "quantization_parameters/v10.irtensor",
+            "float8_e4m3fn", {2, 2});
+        if (with_global)
+        {
+            WriteTensor(dir + "/quantization_parameters/v13.irtensor",
+                        MakeFloat32(std::vector<std::int64_t>{},
+                                    {global_value}));
+            values += ", " + ValueRecord(13, "float32", {});
+            parameters += ", " +
+                ParameterEntry(13, "quantization_parameters/v13.irtensor",
+                               "float32", {});
+        }
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "uint4",
+                      {2, 32}, descriptor),
+            values, parameters));
+        return dir;
+    };
+    {
+        const std::string dir =
+            write_nvfp4_positive("positive-nvfp4", false, 0.0f);
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        const inferref::QuantizationSpec &spec =
+            testcase.InputQuantization("weight");
+        Check(spec.IsMlxMicroscaling(), "nvfp4 descriptor IsMlxMicroscaling()");
+        Check(!spec.has_global_scale, "nvfp4 without global_scale");
+        Check(spec.ParameterValueIds() == std::vector<std::int64_t>({10}),
+              "nvfp4 ParameterValueIds returns scale only");
+        std::vector<std::uint32_t> expected;
+        for (int i = 0; i < 64; ++i)
+        {
+            const int row = i / 32;
+            const int col = i % 32;
+            const int group = col / 16;
+            const int code = col % 16;
+            const float scale = inferref::DecodeFloat8(
+                static_cast<std::uint8_t>(nvfp4_scale_bits[row * 2 + group]),
+                inferref::DataType::kFloat8E4M3FN);
+            expected.push_back(
+                FloatBits(inferref::FP4_E2M1_TABLE[code] * scale));
+        }
+        Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"),
+                        expected),
+              "nvfp4 without global_scale bits match fp4 * fp8 scale");
+    }
+    auto check_nvfp4_global = [&](const std::string &case_name,
+                                  float global_value) {
+        const std::string dir =
+            write_nvfp4_positive(case_name, true, global_value);
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        const inferref::QuantizationSpec &spec =
+            testcase.InputQuantization("weight");
+        Check(spec.has_global_scale && spec.global_scale_value_id == 13,
+              case_name + " has global_scale_value_id 13");
+        Check(spec.ParameterValueIds() ==
+                  std::vector<std::int64_t>({10, 13}),
+              case_name + " ParameterValueIds returns scale then global_scale");
+        Check(testcase.QuantizationParameterIds() ==
+                  std::vector<std::int64_t>({10, 13}),
+              case_name + " parameter IDs are [10, 13]");
+        const float inv = global_value / (448.0f * 6.0f);
+        std::vector<std::uint32_t> expected;
+        for (int i = 0; i < 64; ++i)
+        {
+            const int row = i / 32;
+            const int col = i % 32;
+            const int group = col / 16;
+            const int code = col % 16;
+            const float scale = inferref::DecodeFloat8(
+                static_cast<std::uint8_t>(nvfp4_scale_bits[row * 2 + group]),
+                inferref::DataType::kFloat8E4M3FN);
+            const float scaled = scale * inv;
+            expected.push_back(
+                FloatBits(inferref::FP4_E2M1_TABLE[code] * scaled));
+        }
+        Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"),
+                        expected),
+              case_name + " bits match fp4 * (scale * inv)");
+    };
+    check_nvfp4_global("positive-nvfp4-global", 3.0f);
+    check_nvfp4_global("positive-nvfp4-global-negative", -2.5f);
+    check_nvfp4_global("positive-nvfp4-global-zero", 0.0f);
+}
+
+void TestMlxMicroscalingFailClosed(const std::string &base)
+{
+    std::printf("MLX microscaling descriptor and payload fail-closed validation\n");
+
+    auto reject_descriptor = [&](const std::string &name,
+                                 const DescriptorFields &fields,
+                                 const std::string &expected) {
+        const std::string dir = BeginCase(base, name);
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor",
+                      fields.storage_dtype, fields.logical_shape, descriptor),
+            ValueRecord(100, fields.storage_dtype, fields.logical_shape,
+                        descriptor),
+            ""));
+        ExpectLoadRejected(dir, name + " is rejected", expected);
+    };
+
+    DescriptorFields mxfp4;
+    mxfp4.scheme = "mlx-mxfp4/v1";
+    mxfp4.storage_dtype = "uint4";
+    mxfp4.logical_shape = {2, 32};
+    mxfp4.zero_point_value_id = "null";
+    mxfp4.granularity = "per_group";
+    mxfp4.axis = "1";
+    mxfp4.group_size = "32";
+    DescriptorFields mxfp8 = mxfp4;
+    mxfp8.scheme = "mlx-mxfp8/v1";
+    mxfp8.storage_dtype = "float8_e4m3fn";
+    DescriptorFields nvfp4 = mxfp4;
+    nvfp4.scheme = "mlx-nvfp4/v1";
+    nvfp4.logical_shape = {2, 16};
+    nvfp4.group_size = "16";
+
+    {
+        DescriptorFields fields = mxfp4;
+        fields.storage_dtype = "uint8";
+        reject_descriptor("mxfp4-wrong-storage", fields,
+                          "unsupported storage_dtype");
+    }
+    {
+        DescriptorFields fields = mxfp8;
+        fields.storage_dtype = "uint4";
+        reject_descriptor("mxfp8-wrong-storage", fields,
+                          "unsupported storage_dtype");
+    }
+    {
+        DescriptorFields fields = nvfp4;
+        fields.storage_dtype = "float8_e4m3fn";
+        reject_descriptor("nvfp4-wrong-storage", fields,
+                          "unsupported storage_dtype");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.group_size = "16";
+        reject_descriptor("mxfp4-wrong-group-size", fields,
+                          "requires group_size 32");
+    }
+    {
+        DescriptorFields fields = nvfp4;
+        fields.group_size = "32";
+        reject_descriptor("nvfp4-wrong-group-size", fields,
+                          "requires group_size 16");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.group_size = "null";
+        reject_descriptor("mxfp4-null-group-size", fields,
+                          "group_size must be an integer >= 1");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.rounding = "none";
+        reject_descriptor("mxfp4-wrong-rounding", fields,
+                          "unsupported compute_dtype, rounding, or saturation policy");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.saturation = "none";
+        reject_descriptor("mxfp4-wrong-saturation", fields,
+                          "unsupported compute_dtype, rounding, or saturation policy");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.compute_dtype = "float16";
+        reject_descriptor("mxfp4-wrong-compute-dtype", fields,
+                          "unsupported compute_dtype, rounding, or saturation policy");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.axis = "null";
+        reject_descriptor("mxfp4-axis-null", fields,
+                          "axis must be an integer >= 0");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.axis = "2";
+        reject_descriptor("mxfp4-axis-range", fields,
+                          "axis must be less than the logical rank");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.axis = "-1";
+        reject_descriptor("mxfp4-axis-negative", fields,
+                          "axis must be an integer >= 0");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.logical_shape = {2, 33};
+        reject_descriptor("mxfp4-not-divisible", fields,
+                          "divisible by group_size");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.logical_shape = {0, 32};
+        fields.axis = "0";
+        reject_descriptor("mxfp4-zero-axis-dimension", fields,
+                          "must be >= 1");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.granularity = "per_tensor";
+        fields.axis = "null";
+        fields.group_size = "null";
+        reject_descriptor("mxfp4-per-tensor", fields,
+                          "per_group granularity");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.zero_point_value_id = "11";
+        reject_descriptor("mxfp4-zero-point", fields, "null zero point");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.bias_value_id = "13";
+        reject_descriptor("mxfp4-bias", fields,
+                          "has unknown field 'bias_value_id'");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.extra_fields =
+            "\"codebook_value_id\": 12, \"codebook\": \"custom/v1\"";
+        reject_descriptor("mxfp4-codebook", fields,
+                          "has unknown field 'codebook");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.block_shape = "[1, 32]";
+        reject_descriptor("mxfp4-block-shape", fields,
+                          "has unknown field 'block_shape'");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.global_scale_value_id = "13";
+        reject_descriptor("mxfp4-global-scale", fields,
+                          "has unknown field 'global_scale_value_id'");
+    }
+    {
+        DescriptorFields fields = mxfp8;
+        fields.global_scale_value_id = "13";
+        reject_descriptor("mxfp8-global-scale", fields,
+                          "has unknown field 'global_scale_value_id'");
+    }
+    {
+        DescriptorFields fields = nvfp4;
+        fields.global_scale_value_id = "null";
+        reject_descriptor("nvfp4-null-global-scale", fields,
+                          "global_scale_value_id must be a non-negative integer");
+    }
+    {
+        DescriptorFields fields = nvfp4;
+        fields.global_scale_value_id = "-1";
+        reject_descriptor("nvfp4-negative-global-scale", fields,
+                          "global_scale_value_id must be an integer >= 0");
+    }
+    {
+        DescriptorFields fields = nvfp4;
+        fields.global_scale_value_id = "10";
+        reject_descriptor("nvfp4-global-scale-collision", fields,
+                          "distinct value IDs");
+    }
+    {
+        DescriptorFields fields = mxfp4;
+        fields.scheme = "mlx-mxfp4/v2";
+        reject_descriptor("mxfp4-unknown-version", fields,
+                          "unsupported quantization scheme");
+    }
+
+    auto write_payload_case = [&](const std::string &name,
+                                  const DescriptorFields &fields,
+                                  const inferref::IRTensor &weight,
+                                  const inferref::IRTensor &scale,
+                                  const std::string &scale_dtype,
+                                  const inferref::IRTensor *global = nullptr,
+                                  const std::string &global_dtype =
+                                      std::string("float32")) {
+        const std::string dir = BeginCase(base, name);
+        const std::string descriptor = Descriptor(fields);
+        WriteTensor(dir + "/inputs/weight.irtensor", weight);
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor", scale);
+        std::string values =
+            ValueRecord(100, fields.storage_dtype, fields.logical_shape,
+                        descriptor) +
+            ", " + ValueRecord(10, scale_dtype, scale.shape);
+        std::string parameters = ParameterEntry(
+            10, "quantization_parameters/v10.irtensor", scale_dtype,
+            scale.shape);
+        if (global != nullptr)
+        {
+            WriteTensor(dir + "/quantization_parameters/v13.irtensor",
+                        *global);
+            values += ", " + ValueRecord(13, global_dtype, global->shape);
+            parameters += ", " +
+                ParameterEntry(13, "quantization_parameters/v13.irtensor",
+                               global_dtype, global->shape);
+        }
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor",
+                      fields.storage_dtype, fields.logical_shape, descriptor),
+            values, parameters));
+        return dir;
+    };
+
+    const std::vector<int> zero_codes(64, 0);
+    {
+        const std::string dir = write_payload_case(
+            "mxfp4-e8m0-ff", mxfp4,
+            MakePacked4(inferref::DataType::kUInt4, {2, 32}, zero_codes),
+            MakeUInt8({2, 1}, {0xFF, 127}), "uint8");
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "mxfp4 E8M0 0xFF is rejected", "E8M0");
+    }
+    {
+        DescriptorFields fields = mxfp8;
+        const std::string dir = write_payload_case(
+            "mxfp8-e8m0-ff", fields,
+            MakeFloat8E4M3({2, 32}, zero_codes),
+            MakeUInt8({2, 1}, {0xFF, 127}), "uint8");
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "mxfp8 E8M0 0xFF is rejected", "E8M0");
+    }
+    const std::vector<int> nvfp4_zero_codes(32, 0);
+    {
+        const std::string dir = write_payload_case(
+            "nvfp4-fp8-scale-nan-7f", nvfp4,
+            MakePacked4(inferref::DataType::kUInt4, {2, 16},
+                        nvfp4_zero_codes),
+            MakeFloat8E4M3({2, 1}, {0x7F, 0x38}), "float8_e4m3fn");
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "nvfp4 FP8 scale 0x7F is rejected",
+                                 "FP8 E4M3 scale");
+    }
+    {
+        const std::string dir = write_payload_case(
+            "nvfp4-fp8-scale-nan-ff", nvfp4,
+            MakePacked4(inferref::DataType::kUInt4, {2, 16},
+                        nvfp4_zero_codes),
+            MakeFloat8E4M3({2, 1}, {0xFF, 0x38}), "float8_e4m3fn");
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "nvfp4 FP8 scale 0xFF is rejected",
+                                 "FP8 E4M3 scale");
+    }
+    {
+        DescriptorFields fields = nvfp4;
+        fields.global_scale_value_id = "13";
+        const inferref::IRTensor global = MakeFloat32(
+            std::vector<std::int64_t>{},
+            {std::numeric_limits<float>::quiet_NaN()});
+        const std::string dir = write_payload_case(
+            "nvfp4-global-nan", fields,
+            MakePacked4(inferref::DataType::kUInt4, {2, 16},
+                        nvfp4_zero_codes),
+            MakeFloat8E4M3({2, 1}, {0x38, 0x38}), "float8_e4m3fn",
+            &global);
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "nvfp4 non-finite global_scale is rejected",
+                                 "global scale");
+    }
+    {
+        DescriptorFields fields = nvfp4;
+        fields.global_scale_value_id = "13";
+        const inferref::IRTensor global = MakeFloat32(
+            std::vector<std::int64_t>{},
+            {std::numeric_limits<float>::infinity()});
+        const std::string dir = write_payload_case(
+            "nvfp4-global-inf", fields,
+            MakePacked4(inferref::DataType::kUInt4, {2, 16},
+                        nvfp4_zero_codes),
+            MakeFloat8E4M3({2, 1}, {0x38, 0x38}), "float8_e4m3fn",
+            &global);
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "nvfp4 infinite global_scale is rejected",
+                                 "global scale");
+    }
+    {
+        DescriptorFields fields = nvfp4;
+        fields.global_scale_value_id = "13";
+        const inferref::IRTensor global =
+            MakeFloat16Bits(std::vector<std::int64_t>{}, {0x3C00u});
+        const std::string dir = write_payload_case(
+            "nvfp4-global-wrong-dtype", fields,
+            MakePacked4(inferref::DataType::kUInt4, {2, 16},
+                        nvfp4_zero_codes),
+            MakeFloat8E4M3({2, 1}, {0x38, 0x38}), "float8_e4m3fn",
+            &global, "float16");
+        ExpectLoadRejected(dir, "nvfp4 float16 global_scale is rejected",
+                           "must have dtype float32 and shape []");
+    }
+    {
+        DescriptorFields fields = nvfp4;
+        fields.global_scale_value_id = "13";
+        const inferref::IRTensor global = MakeFloat32({1}, {3.0f});
+        const std::string dir = write_payload_case(
+            "nvfp4-global-wrong-shape", fields,
+            MakePacked4(inferref::DataType::kUInt4, {2, 16},
+                        nvfp4_zero_codes),
+            MakeFloat8E4M3({2, 1}, {0x38, 0x38}), "float8_e4m3fn",
+            &global);
+        ExpectLoadRejected(dir, "nvfp4 non-scalar global_scale is rejected",
+                           "must have dtype float32 and shape []");
+    }
+    {
+        DescriptorFields fields = nvfp4;
+        fields.global_scale_value_id = "13";
+        const std::string dir = BeginCase(base, "nvfp4-missing-global-parameter");
+        const std::string descriptor = Descriptor(fields);
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakePacked4(inferref::DataType::kUInt4, {2, 16},
+                                nvfp4_zero_codes));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat8E4M3({2, 1}, {0x38, 0x38}));
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "uint4",
+                      {2, 16}, descriptor),
+            ValueRecord(100, "uint4", {2, 16}, descriptor) + ", " +
+                ValueRecord(10, "float8_e4m3fn", {2, 1}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor",
+                           "float8_e4m3fn", {2, 1})));
+        ExpectLoadRejected(dir,
+                           "nvfp4 missing global_scale parameter is rejected",
+                           "references missing parameter value ID 13");
+    }
+    {
+        DescriptorFields fields = mxfp8;
+        std::vector<int> codes(64, 0x00);
+        codes[0] = 0x7F;
+        const std::string dir = write_payload_case(
+            "mxfp8-code-nan", fields, MakeFloat8E4M3({2, 32}, codes),
+            MakeUInt8({2, 1}, {127, 127}), "uint8");
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "mxfp8 FP8 NaN code is rejected",
+                                 "FP8 E4M3 codes");
+    }
+    {
+        DescriptorFields fields = mxfp8;
+        std::vector<int> codes(64, 0x7E);
+        const std::string dir = write_payload_case(
+            "mxfp8-overflow", fields, MakeFloat8E4M3({2, 32}, codes),
+            MakeUInt8({2, 1}, {254, 127}), "uint8");
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "mxfp8 float32 overflow is rejected",
+                                 "overflow in float32");
+    }
+    {
+        std::vector<int> codes(64, 4);
+        const std::string dir = write_payload_case(
+            "mxfp4-overflow", mxfp4,
+            MakePacked4(inferref::DataType::kUInt4, {2, 32}, codes),
+            MakeUInt8({2, 1}, {254, 127}), "uint8");
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 "mxfp4 float32 overflow is rejected",
+                                 "overflow in float32");
+    }
+    {
+        const std::string dir = write_payload_case(
+            "mxfp4-wrong-scale-dtype", mxfp4,
+            MakePacked4(inferref::DataType::kUInt4, {2, 32}, zero_codes),
+            MakeFloat32({2, 1}, {1.0f, 1.0f}), "float32");
+        ExpectLoadRejected(dir, "mxfp4 float32 scale is rejected",
+                           "must have dtype uint8");
+    }
+    {
+        const std::string dir = write_payload_case(
+            "mxfp4-wrong-scale-shape", mxfp4,
+            MakePacked4(inferref::DataType::kUInt4, {2, 32}, zero_codes),
+            MakeUInt8({2}, {1, 2}), "uint8");
+        ExpectLoadRejected(dir, "mxfp4 wrong scale shape is rejected",
+                           "shape [2, 1]");
+    }
+    {
+        const std::string dir = write_payload_case(
+            "nvfp4-wrong-scale-dtype", nvfp4,
+            MakePacked4(inferref::DataType::kUInt4, {2, 16},
+                        nvfp4_zero_codes),
+            MakeUInt8({2, 1}, {0x38, 0x38}), "uint8");
+        ExpectLoadRejected(dir, "nvfp4 uint8 scale is rejected",
+                           "must have dtype float8_e4m3fn");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fail-closed validation rules.
 // ---------------------------------------------------------------------------
@@ -2860,6 +3576,26 @@ void TestGoldenDirectory(const std::string &directory)
                           {spec.scale_value_id, spec.bias_value_id}),
                   name + ": ParameterValueIds returns scale then bias");
         }
+        if (spec.IsMlxMicroscaling())
+        {
+            Check(!spec.has_bias && !spec.has_zero_point && !spec.has_codebook,
+                  name + ": microscaling descriptor has no bias, zero point, or codebook");
+            if (spec.scheme == "mlx-nvfp4/v1" && spec.has_global_scale)
+            {
+                Check(spec.ParameterValueIds() ==
+                          std::vector<std::int64_t>(
+                              {spec.scale_value_id,
+                               spec.global_scale_value_id}),
+                      name +
+                          ": ParameterValueIds returns scale then global_scale");
+            }
+            else
+            {
+                Check(spec.ParameterValueIds() ==
+                          std::vector<std::int64_t>({spec.scale_value_id}),
+                      name + ": ParameterValueIds returns scale only");
+            }
+        }
 
         std::vector<std::uint32_t> expected;
         expected.reserve(entry.At("bits").array.size());
@@ -2917,6 +3653,8 @@ int main(int argc, char **argv)
         TestWave1FailClosedRules(base);
         TestMlxAffine(base);
         TestMlxAffineFailClosed(base);
+        TestMlxMicroscaling(base);
+        TestMlxMicroscalingFailClosed(base);
         TestFailClosedRules(base);
         if (argc > 1)
             TestGoldenDirectory(argv[1]);

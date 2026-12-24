@@ -66,7 +66,7 @@ def test_evaluation_mcp_tool_parity() -> None:
 
 def test_builtin_contract_parity() -> None:
     contract_ids = [contract.id for contract in builtin_contracts()]
-    assert len(contract_ids) >= 33
+    assert len(contract_ids) >= 39
     assert {
         "linear/mlx-affine-w2a16/v1",
         "linear/mlx-affine-w2a16-bf16/v1",
@@ -80,6 +80,12 @@ def test_builtin_contract_parity() -> None:
         "linear/mlx-affine-w6a16-bf16/v1",
         "linear/mlx-affine-w8a16/v1",
         "linear/mlx-affine-w8a16-bf16/v1",
+        "linear/mlx-mxfp4-w4a16/v1",
+        "linear/mlx-mxfp4-w4a16-bf16/v1",
+        "linear/mlx-mxfp8-w8a16/v1",
+        "linear/mlx-mxfp8-w8a16-bf16/v1",
+        "linear/mlx-nvfp4-w4a16/v1",
+        "linear/mlx-nvfp4-w4a16-bf16/v1",
     } <= set(contract_ids)
     corpus_parts = [
         _read("docs/AGENT_WORKFLOW.md"),

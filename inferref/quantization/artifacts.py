@@ -14,6 +14,8 @@ from inferref.quantization.spec import (
     FP8_SCHEMES,
     LUT_SCHEMES,
     MLX_AFFINE_SCHEMES,
+    MLX_MICROSCALING_SCALE_DTYPES,
+    MLX_MICROSCALING_SCHEMES,
     QuantizationError,
     QuantizationSpec,
 )
@@ -38,7 +40,10 @@ QUANTIZATION_FEATURES = frozenset(
 } | {
     f"quantization/{scheme}/per_group" for scheme in MLX_AFFINE_SCHEMES
 } | {
+    f"quantization/{scheme}/per_group" for scheme in MLX_MICROSCALING_SCHEMES
+} | {
     "quantization/mlx-affine/v1",
+    "quantization/mlx-microscaling/v1",
     "quantization/nf4/v1/per_block",
     "quantization/scaled-fp8/v1",
     # Contract-level capability (freeze §1): an engine that declares it can run
@@ -74,8 +79,23 @@ def validate_registry(records: list[dict[str, Any]], roots: Iterable[int] | None
         if record.get("dtype") != spec.storage_dtype or record.get("shape") != list(spec.logical_shape):
             raise QuantizationError(f"value {value_id}: storage dtype/shape differs from quantization descriptor")
         mlx_affine = spec.scheme in MLX_AFFINE_SCHEMES
+        mlx_microscaling = spec.scheme in MLX_MICROSCALING_SCHEMES
         for parameter_id in spec.dependencies:
             parameter = registry[parameter_id]
+            if mlx_microscaling:
+                if parameter_id == spec.scale_value_id:
+                    dtype = MLX_MICROSCALING_SCALE_DTYPES[spec.scheme]
+                    shape = spec.parameter_shape
+                elif parameter_id == spec.global_scale_value_id:
+                    dtype = "float32"
+                    shape = ()
+                else:
+                    raise QuantizationError(
+                        f"parameter {parameter_id}: unexpected microscaling dependency"
+                    )
+                if parameter.get("dtype") != dtype or parameter.get("shape") != list(shape):
+                    raise QuantizationError(f"parameter {parameter_id}: expected {dtype} {shape}")
+                continue
             if mlx_affine:
                 if parameter.get("dtype") not in ("float32", "float16", "bfloat16"):
                     raise QuantizationError(
