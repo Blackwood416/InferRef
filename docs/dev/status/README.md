@@ -27,6 +27,7 @@ planning.
 
 | Date | Report | State |
 | --- | --- | --- |
+| 2026-12-19 | [PyPI 0.14.3 release](2026-12-19-pypi-0.14.3-release.md) | v0.14.3 published; MLX affine full bit-width support (2/3/4/5/6/8-bit schemes, 12 contracts, helpers/aliases, C++ parity/goldens, importer bitstream/chunking/ambiguity fail-closed, frontend all widths + real MLX parity); 17/17 branch and 25/25 tag CI; full suite 2594 passed |
 | 2026-12-19 | [PyPI 0.14.2 release](2026-12-19-pypi-0.14.2-release.md) | v0.14.2 published; MLX real-checkpoint hardening (safetensors standard dtypes, native param dtypes, `trace_mlx_lm_step` without mlx_lm, tied `as_linear`, aliases, MoE fail-closed, chunked unpack, reference-mode docs); 17/17 branch and 25/25 tag CI; full suite 2303 passed |
 | 2026-12-19 | [PyPI 0.14.1 release](2026-12-19-pypi-0.14.1-release.md) | v0.14.1 published; MLX frontend/packaging hardening (`mlx-lm` markers, effective `granularity`, re-entrant dispatch guard, eager bfloat16 view eval); 17/17 branch and 25/25 tag CI; full suite 2275 passed |
 | 2026-12-19 | [PyPI 0.14.0 release](2026-12-19-pypi-0.14.0-release.md) | v0.14.0 published; MLX affine ABI/contracts/C++ parity, offline MLX importer, optional MLX frontend + doctor, evaluation MCP 12-tool parity; 17/17 branch and 25/25 tag CI; full suite 2271 passed; Python 3.10/3.11/3.13+MLX PyPI installs pass |
