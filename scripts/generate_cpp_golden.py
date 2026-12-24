@@ -25,6 +25,7 @@ import numpy as np
 from inferref.ir.dtypes import FLOAT8_DTYPES
 from inferref.quantization import QuantizationSpec, dequantize
 from inferref.quantization.nf4 import NF4_CODEBOOK
+from inferref.quantization.spec import MLX_AFFINE_BITS, MLX_AFFINE_SCHEMES
 from inferref.tensor import codec
 from inferref.tensor.dtype_numpy import (
     float8_bytes_to_float32,
@@ -53,8 +54,7 @@ _AFFINE_STORAGE = {
 
 _SCHEME_STORAGE = {
     **_AFFINE_STORAGE,
-    "mlx-affine-uint4/v1": "uint4",
-    "mlx-affine-uint8/v1": "uint8",
+    **MLX_AFFINE_SCHEMES,
     "nf4/v1": "uint4",
     "lut-q2/v1": "uint2",
     "lut-q4/v1": "uint4",
@@ -502,21 +502,35 @@ def _quantization_cases() -> list[QuantizationCase]:
     ]
 
 
+def _mlx_affine_codes(scheme: str, shape: tuple[int, ...]) -> np.ndarray:
+    """In-range MLX codes; uint4/uint8 keep their existing frozen patterns."""
+    if scheme == "mlx-affine-uint4/v1":
+        return _uint4_codes(shape)
+    if scheme == "mlx-affine-uint8/v1":
+        return _uint8_codes(shape)
+    if scheme == "mlx-affine-uint2/v1":
+        return _uint2_codes(shape)
+    bits = MLX_AFFINE_BITS[scheme]
+    count = int(np.prod(shape))
+    values = (np.arange(count, dtype=np.int64) * 3 + 1) % (1 << bits)
+    return values.astype(np.uint8).reshape(shape)
+
+
 def _mlx_affine_case(
     scheme: str,
-    storage: str,
     group_size: int,
     scale_dtype: str,
     bias_dtype: str,
 ) -> QuantizationCase:
     shape = (2, group_size * 2)
-    codes = _uint4_codes(shape) if storage == "uint4" else _uint8_codes(shape)
+    codes = _mlx_affine_codes(scheme, shape)
     parameter_shape = (shape[0], shape[1] // group_size)
     scale = _cycle([0.5, -0.25, 1.5, 0.125], parameter_shape)
     bias = _cycle([-1.0, 0.75, 0.25, -0.5], parameter_shape)
     dtype_tag = {"float32": "fp32", "float16": "fp16", "bfloat16": "bf16"}
+    scheme_tag = scheme.removeprefix("mlx-affine-").removesuffix("/v1")
     name = (
-        f"mlx-affine-{storage}-g{group_size}-"
+        f"mlx-affine-{scheme_tag}-g{group_size}-"
         f"s{dtype_tag[scale_dtype]}-b{dtype_tag[bias_dtype]}"
     )
     return QuantizationCase(
@@ -535,21 +549,27 @@ def _mlx_affine_case(
 
 
 def _mlx_affine_cases() -> list[QuantizationCase]:
-    """MLX affine coverage: both schemes, all group sizes and parameter dtypes."""
+    """MLX affine coverage: all six schemes, group sizes, and parameter dtypes."""
 
     cases: list[QuantizationCase] = []
     dtypes = ("float32", "float16", "bfloat16")
-    for scheme, storage in (
-        ("mlx-affine-uint4/v1", "uint4"),
-        ("mlx-affine-uint8/v1", "uint8"),
+    # Existing uint4/uint8 cases stay first and unchanged; 0.14.3 appends the
+    # remaining bit widths.
+    for scheme in (
+        "mlx-affine-uint4/v1",
+        "mlx-affine-uint8/v1",
+        "mlx-affine-uint2/v1",
+        "mlx-affine-uint3/v1",
+        "mlx-affine-uint5/v1",
+        "mlx-affine-uint6/v1",
     ):
         for scale_dtype in dtypes:
             for bias_dtype in dtypes:
                 cases.append(
-                    _mlx_affine_case(scheme, storage, 64, scale_dtype, bias_dtype)
+                    _mlx_affine_case(scheme, 64, scale_dtype, bias_dtype)
                 )
-        cases.append(_mlx_affine_case(scheme, storage, 32, "float16", "bfloat16"))
-        cases.append(_mlx_affine_case(scheme, storage, 128, "bfloat16", "float16"))
+        cases.append(_mlx_affine_case(scheme, 32, "float16", "bfloat16"))
+        cases.append(_mlx_affine_case(scheme, 128, "bfloat16", "float16"))
     return cases
 
 

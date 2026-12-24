@@ -68,8 +68,16 @@ def test_builtin_contract_parity() -> None:
     contract_ids = [contract.id for contract in builtin_contracts()]
     assert len(contract_ids) >= 25
     assert {
+        "linear/mlx-affine-w2a16/v1",
+        "linear/mlx-affine-w2a16-bf16/v1",
+        "linear/mlx-affine-w3a16/v1",
+        "linear/mlx-affine-w3a16-bf16/v1",
         "linear/mlx-affine-w4a16/v1",
         "linear/mlx-affine-w4a16-bf16/v1",
+        "linear/mlx-affine-w5a16/v1",
+        "linear/mlx-affine-w5a16-bf16/v1",
+        "linear/mlx-affine-w6a16/v1",
+        "linear/mlx-affine-w6a16-bf16/v1",
         "linear/mlx-affine-w8a16/v1",
         "linear/mlx-affine-w8a16-bf16/v1",
     } <= set(contract_ids)

@@ -15,6 +15,7 @@ import numpy as np
 from inferref.quantization.spec import (
     FP8_SCHEMES,
     LUT_SCHEMES,
+    MLX_AFFINE_BITS,
     MLX_AFFINE_SCHEMES,
     QuantizationError,
     QuantizationSpec,
@@ -192,6 +193,10 @@ def dequantize_mlx_affine(
     scale, bias = _mlx_parameters(spec, values)
     raw = _tensor(codes, spec.storage_dtype, spec.logical_shape, "codes")
     low, high = spec.code_range
+    if spec.scheme in MLX_AFFINE_SCHEMES:
+        # Non-power-of-two widths use uint8 storage; reject codes above
+        # 2**bits - 1 before widening to float32.
+        high = min(high, (1 << MLX_AFFINE_BITS[spec.scheme]) - 1)
     if np.any(raw < low) or np.any(raw > high):
         raise QuantizationError("codes outside storage range")
     try:
@@ -575,6 +580,40 @@ def _require_mlx_affine_scheme(spec, expected_scheme: str, label: str) -> None:
         )
 
 
+def mlx_affine_linear_w2a16(inputs, weights, spec, *, values):
+    """MLX affine uint2 W2A16: float16 I/O, float32 dequant/matmul, one cast."""
+    _require_mlx_affine_scheme(spec, "mlx-affine-uint2/v1", "MLX affine W2A16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="float16", label="MLX affine W2A16"
+    )
+
+
+def mlx_affine_linear_w2a16_bf16(inputs, weights, spec, *, values):
+    """MLX affine uint2 W2A16 bf16 I/O with one nearest-even output cast."""
+    _require_mlx_affine_scheme(spec, "mlx-affine-uint2/v1", "MLX affine W2A16 bf16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="bfloat16",
+        label="MLX affine W2A16 bf16",
+    )
+
+
+def mlx_affine_linear_w3a16(inputs, weights, spec, *, values):
+    """MLX affine uint3 W3A16: float16 I/O, float32 dequant/matmul, one cast."""
+    _require_mlx_affine_scheme(spec, "mlx-affine-uint3/v1", "MLX affine W3A16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="float16", label="MLX affine W3A16"
+    )
+
+
+def mlx_affine_linear_w3a16_bf16(inputs, weights, spec, *, values):
+    """MLX affine uint3 W3A16 bf16 I/O with one nearest-even output cast."""
+    _require_mlx_affine_scheme(spec, "mlx-affine-uint3/v1", "MLX affine W3A16 bf16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="bfloat16",
+        label="MLX affine W3A16 bf16",
+    )
+
+
 def mlx_affine_linear_w4a16(inputs, weights, spec, *, values):
     """MLX affine uint4 W4A16: float16 I/O, float32 dequant/matmul, one cast."""
     _require_mlx_affine_scheme(spec, "mlx-affine-uint4/v1", "MLX affine W4A16")
@@ -589,6 +628,40 @@ def mlx_affine_linear_w4a16_bf16(inputs, weights, spec, *, values):
     return _linear_reduced_precision(
         inputs, weights, spec, values=values, dtype="bfloat16",
         label="MLX affine W4A16 bf16",
+    )
+
+
+def mlx_affine_linear_w5a16(inputs, weights, spec, *, values):
+    """MLX affine uint5 W5A16: float16 I/O, float32 dequant/matmul, one cast."""
+    _require_mlx_affine_scheme(spec, "mlx-affine-uint5/v1", "MLX affine W5A16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="float16", label="MLX affine W5A16"
+    )
+
+
+def mlx_affine_linear_w5a16_bf16(inputs, weights, spec, *, values):
+    """MLX affine uint5 W5A16 bf16 I/O with one nearest-even output cast."""
+    _require_mlx_affine_scheme(spec, "mlx-affine-uint5/v1", "MLX affine W5A16 bf16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="bfloat16",
+        label="MLX affine W5A16 bf16",
+    )
+
+
+def mlx_affine_linear_w6a16(inputs, weights, spec, *, values):
+    """MLX affine uint6 W6A16: float16 I/O, float32 dequant/matmul, one cast."""
+    _require_mlx_affine_scheme(spec, "mlx-affine-uint6/v1", "MLX affine W6A16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="float16", label="MLX affine W6A16"
+    )
+
+
+def mlx_affine_linear_w6a16_bf16(inputs, weights, spec, *, values):
+    """MLX affine uint6 W6A16 bf16 I/O with one nearest-even output cast."""
+    _require_mlx_affine_scheme(spec, "mlx-affine-uint6/v1", "MLX affine W6A16 bf16")
+    return _linear_reduced_precision(
+        inputs, weights, spec, values=values, dtype="bfloat16",
+        label="MLX affine W6A16 bf16",
     )
 
 
@@ -610,8 +683,16 @@ def mlx_affine_linear_w8a16_bf16(inputs, weights, spec, *, values):
 
 
 #: Consistent ``linear_<scheme>_reference`` aliases for the MLX helpers.
+linear_mlx_affine_w2a16_reference = mlx_affine_linear_w2a16
+linear_mlx_affine_w2a16_bf16_reference = mlx_affine_linear_w2a16_bf16
+linear_mlx_affine_w3a16_reference = mlx_affine_linear_w3a16
+linear_mlx_affine_w3a16_bf16_reference = mlx_affine_linear_w3a16_bf16
 linear_mlx_affine_w4a16_reference = mlx_affine_linear_w4a16
 linear_mlx_affine_w4a16_bf16_reference = mlx_affine_linear_w4a16_bf16
+linear_mlx_affine_w5a16_reference = mlx_affine_linear_w5a16
+linear_mlx_affine_w5a16_bf16_reference = mlx_affine_linear_w5a16_bf16
+linear_mlx_affine_w6a16_reference = mlx_affine_linear_w6a16
+linear_mlx_affine_w6a16_bf16_reference = mlx_affine_linear_w6a16_bf16
 linear_mlx_affine_w8a16_reference = mlx_affine_linear_w8a16
 linear_mlx_affine_w8a16_bf16_reference = mlx_affine_linear_w8a16_bf16
 

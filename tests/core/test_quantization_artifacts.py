@@ -628,7 +628,11 @@ def test_quantization_features_register_mlx_affine_tokens_and_parameters() -> No
 
     for token in (
         "quantization/mlx-affine/v1",
+        "quantization/mlx-affine-uint2/v1/per_group",
+        "quantization/mlx-affine-uint3/v1/per_group",
         "quantization/mlx-affine-uint4/v1/per_group",
+        "quantization/mlx-affine-uint5/v1/per_group",
+        "quantization/mlx-affine-uint6/v1/per_group",
         "quantization/mlx-affine-uint8/v1/per_group",
     ):
         assert token in QUANTIZATION_FEATURES

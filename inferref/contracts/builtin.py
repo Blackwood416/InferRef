@@ -524,6 +524,70 @@ def _mlx_affine_relation(
     return []
 
 
+def _mlx_w2a16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="float16",
+        scheme="mlx-affine-uint2/v1",
+        storage="uint2",
+        label="MLX affine W2A16",
+    )
+
+
+def _mlx_w2a16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="float16", label="MLX affine W2A16"
+    )
+
+
+def _mlx_w2a16_bf16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="bfloat16",
+        scheme="mlx-affine-uint2/v1",
+        storage="uint2",
+        label="MLX affine W2A16 bf16",
+    )
+
+
+def _mlx_w2a16_bf16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="bfloat16", label="MLX affine W2A16 bf16"
+    )
+
+
+def _mlx_w3a16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="float16",
+        scheme="mlx-affine-uint3/v1",
+        storage="uint8",
+        label="MLX affine W3A16",
+    )
+
+
+def _mlx_w3a16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="float16", label="MLX affine W3A16"
+    )
+
+
+def _mlx_w3a16_bf16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="bfloat16",
+        scheme="mlx-affine-uint3/v1",
+        storage="uint8",
+        label="MLX affine W3A16 bf16",
+    )
+
+
+def _mlx_w3a16_bf16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="bfloat16", label="MLX affine W3A16 bf16"
+    )
+
+
 def _mlx_w4a16_inputs(inputs) -> Sequence[str]:
     return _mlx_affine_inputs(
         inputs,
@@ -553,6 +617,70 @@ def _mlx_w4a16_bf16_inputs(inputs) -> Sequence[str]:
 def _mlx_w4a16_bf16_relation(inputs, outputs) -> Sequence[str]:
     return _mlx_affine_relation(
         inputs, outputs, dtype="bfloat16", label="MLX affine W4A16 bf16"
+    )
+
+
+def _mlx_w5a16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="float16",
+        scheme="mlx-affine-uint5/v1",
+        storage="uint8",
+        label="MLX affine W5A16",
+    )
+
+
+def _mlx_w5a16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="float16", label="MLX affine W5A16"
+    )
+
+
+def _mlx_w5a16_bf16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="bfloat16",
+        scheme="mlx-affine-uint5/v1",
+        storage="uint8",
+        label="MLX affine W5A16 bf16",
+    )
+
+
+def _mlx_w5a16_bf16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="bfloat16", label="MLX affine W5A16 bf16"
+    )
+
+
+def _mlx_w6a16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="float16",
+        scheme="mlx-affine-uint6/v1",
+        storage="uint8",
+        label="MLX affine W6A16",
+    )
+
+
+def _mlx_w6a16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="float16", label="MLX affine W6A16"
+    )
+
+
+def _mlx_w6a16_bf16_inputs(inputs) -> Sequence[str]:
+    return _mlx_affine_inputs(
+        inputs,
+        dtype="bfloat16",
+        scheme="mlx-affine-uint6/v1",
+        storage="uint8",
+        label="MLX affine W6A16 bf16",
+    )
+
+
+def _mlx_w6a16_bf16_relation(inputs, outputs) -> Sequence[str]:
+    return _mlx_affine_relation(
+        inputs, outputs, dtype="bfloat16", label="MLX affine W6A16 bf16"
     )
 
 
@@ -1785,6 +1913,30 @@ def _build_builtin_contracts() -> tuple[ExecutableContract, ...]:
                     description="Bfloat16 x, LUT-Q2 codebook/block scales, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
                 ),
                 ExecutableContract(
+                    id="linear/mlx-affine-w2a16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_w2a16_inputs, validate_relation=_mlx_w2a16_relation,
+                    features=("quantization/mlx-affine/v1",),
+                    description="Float16 x, MLX affine uint2 per-group scale/bias, float32 dequant/matmul, float16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-affine-w2a16-bf16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_w2a16_bf16_inputs, validate_relation=_mlx_w2a16_bf16_relation,
+                    features=("quantization/mlx-affine/v1",),
+                    description="Bfloat16 x, MLX affine uint2 per-group scale/bias, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-affine-w3a16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_w3a16_inputs, validate_relation=_mlx_w3a16_relation,
+                    features=("quantization/mlx-affine/v1",),
+                    description="Float16 x, MLX affine uint3 per-group scale/bias, float32 dequant/matmul, float16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-affine-w3a16-bf16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_w3a16_bf16_inputs, validate_relation=_mlx_w3a16_bf16_relation,
+                    features=("quantization/mlx-affine/v1",),
+                    description="Bfloat16 x, MLX affine uint3 per-group scale/bias, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
+                ),
+                ExecutableContract(
                     id="linear/mlx-affine-w4a16/v1", inputs=("x", "weight"), outputs=("y",),
                     validate_inputs=_mlx_w4a16_inputs, validate_relation=_mlx_w4a16_relation,
                     features=("quantization/mlx-affine/v1",),
@@ -1795,6 +1947,30 @@ def _build_builtin_contracts() -> tuple[ExecutableContract, ...]:
                     validate_inputs=_mlx_w4a16_bf16_inputs, validate_relation=_mlx_w4a16_bf16_relation,
                     features=("quantization/mlx-affine/v1",),
                     description="Bfloat16 x, MLX affine uint4 per-group scale/bias, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-affine-w5a16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_w5a16_inputs, validate_relation=_mlx_w5a16_relation,
+                    features=("quantization/mlx-affine/v1",),
+                    description="Float16 x, MLX affine uint5 per-group scale/bias, float32 dequant/matmul, float16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-affine-w5a16-bf16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_w5a16_bf16_inputs, validate_relation=_mlx_w5a16_bf16_relation,
+                    features=("quantization/mlx-affine/v1",),
+                    description="Bfloat16 x, MLX affine uint5 per-group scale/bias, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-affine-w6a16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_w6a16_inputs, validate_relation=_mlx_w6a16_relation,
+                    features=("quantization/mlx-affine/v1",),
+                    description="Float16 x, MLX affine uint6 per-group scale/bias, float32 dequant/matmul, float16 y; no bias",
+                ),
+                ExecutableContract(
+                    id="linear/mlx-affine-w6a16-bf16/v1", inputs=("x", "weight"), outputs=("y",),
+                    validate_inputs=_mlx_w6a16_bf16_inputs, validate_relation=_mlx_w6a16_bf16_relation,
+                    features=("quantization/mlx-affine/v1",),
+                    description="Bfloat16 x, MLX affine uint6 per-group scale/bias, float32 dequant/matmul, one nearest-even bfloat16 y; no bias",
                 ),
                 ExecutableContract(
                     id="linear/mlx-affine-w8a16/v1", inputs=("x", "weight"), outputs=("y",),

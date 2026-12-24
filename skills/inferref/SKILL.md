@@ -158,13 +158,17 @@ For standalone workflows or multi-step chains:
 ## 0.14.2 contract quick reference
 
 - Quantized KV: `kv-cache/quantized-append/v1`, `attention/sdpa-gqa-quant-kv/v1`.
-- Quantization/linear: `linear/affine-int8/v1`, `linear/affine-int8-bias/v1`, `linear/affine-w4a16/v1`, `linear/affine-w4a16-bf16/v1`, `linear/nf4-w4a16/v1`, `linear/nf4-w4a16-bf16/v1`, `linear/lut-q2-w2a16/v1`, `linear/lut-q2-w2a16-bf16/v1`, `linear/mlx-affine-w4a16/v1`, `linear/mlx-affine-w4a16-bf16/v1`, `linear/mlx-affine-w8a16/v1`, `linear/mlx-affine-w8a16-bf16/v1`, `linear/w8a8-int32-accum/v1`, `linear/scaled-fp8/v1`, `linear/w8a8-int32-accum-bias/v1`.
-- MLX affine schemes and tokens: `mlx-affine-uint4/v1`, `mlx-affine-uint8/v1`
+- Quantization/linear: `linear/affine-int8/v1`, `linear/affine-int8-bias/v1`, `linear/affine-w4a16/v1`, `linear/affine-w4a16-bf16/v1`, `linear/nf4-w4a16/v1`, `linear/nf4-w4a16-bf16/v1`, `linear/lut-q2-w2a16/v1`, `linear/lut-q2-w2a16-bf16/v1`, `linear/mlx-affine-w2a16/v1`, `linear/mlx-affine-w2a16-bf16/v1`, `linear/mlx-affine-w3a16/v1`, `linear/mlx-affine-w3a16-bf16/v1`, `linear/mlx-affine-w4a16/v1`, `linear/mlx-affine-w4a16-bf16/v1`, `linear/mlx-affine-w5a16/v1`, `linear/mlx-affine-w5a16-bf16/v1`, `linear/mlx-affine-w6a16/v1`, `linear/mlx-affine-w6a16-bf16/v1`, `linear/mlx-affine-w8a16/v1`, `linear/mlx-affine-w8a16-bf16/v1`, `linear/w8a8-int32-accum/v1`, `linear/scaled-fp8/v1`, `linear/w8a8-int32-accum-bias/v1`.
+- MLX affine schemes and tokens: `mlx-affine-uint2/v1`, `mlx-affine-uint3/v1`, `mlx-affine-uint4/v1`, `mlx-affine-uint5/v1`, `mlx-affine-uint6/v1`, `mlx-affine-uint8/v1`
   (`w = q * scale + bias`, `uint4`/`uint8` storage, `per_group` only,
   `group_size` 32/64/128, exact divisibility, float `bias_value_id`,
   `scale`/`bias` dtypes float32/float16/bfloat16, zero_point/codebook/
   block_shape absent); capability tokens `quantization/mlx-affine/v1`,
+  `quantization/mlx-affine-uint2/v1/per_group`,
+  `quantization/mlx-affine-uint3/v1/per_group`,
   `quantization/mlx-affine-uint4/v1/per_group`,
+  `quantization/mlx-affine-uint5/v1/per_group`,
+  `quantization/mlx-affine-uint6/v1/per_group`,
   `quantization/mlx-affine-uint8/v1/per_group`. Reference helpers:
   `dequantize_mlx_affine`, `mlx_affine_linear_w4a16`,
   `mlx_affine_linear_w4a16_bf16`, `mlx_affine_linear_w8a16`,

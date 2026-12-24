@@ -1566,7 +1566,84 @@ void TestWave1FailClosedRules(const std::string &base)
 
 void TestMlxAffine(const std::string &base)
 {
-    std::printf("mlx-affine uint4/uint8 per_group with float16/bfloat16/fp32 parameters\n");
+    std::printf("mlx-affine uint2/3/4/5/6/8 per_group with float16/bfloat16/fp32 parameters\n");
+    Check(inferref::MlxAffineMaxCode("mlx-affine-uint2/v1") == 3,
+          "MlxAffineMaxCode(uint2) is 3");
+    Check(inferref::MlxAffineMaxCode("mlx-affine-uint3/v1") == 7,
+          "MlxAffineMaxCode(uint3) is 7");
+    Check(inferref::MlxAffineMaxCode("mlx-affine-uint4/v1") == 15,
+          "MlxAffineMaxCode(uint4) is 15");
+    Check(inferref::MlxAffineMaxCode("mlx-affine-uint5/v1") == 31,
+          "MlxAffineMaxCode(uint5) is 31");
+    Check(inferref::MlxAffineMaxCode("mlx-affine-uint6/v1") == 63,
+          "MlxAffineMaxCode(uint6) is 63");
+    Check(inferref::MlxAffineMaxCode("mlx-affine-uint8/v1") == 255,
+          "MlxAffineMaxCode(uint8) is 255");
+    {
+        bool rejected = false;
+        try
+        {
+            (void)inferref::MlxAffineMaxCode("affine-int8/v1");
+        }
+        catch (const inferref::QuantizationError &)
+        {
+            rejected = true;
+        }
+        Check(rejected, "MlxAffineMaxCode rejects a non-MLX scheme");
+    }
+    {
+        const std::string dir = BeginCase(base, "positive-mlx-uint2");
+        std::vector<int> codes;
+        for (int i = 0; i < 64; ++i)
+            codes.push_back((i * 3 + 1) % 4);
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakePacked2(inferref::DataType::kUInt2, {2, 32}, codes));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat32({2, 1}, {0.5f, -0.25f}));
+        WriteTensor(dir + "/quantization_parameters/v13.irtensor",
+                    MakeFloat32({2, 1}, {-1.0f, 0.75f}));
+
+        DescriptorFields fields;
+        fields.scheme = "mlx-affine-uint2/v1";
+        fields.storage_dtype = "uint2";
+        fields.logical_shape = {2, 32};
+        fields.zero_point_value_id = "null";
+        fields.bias_value_id = "13";
+        fields.granularity = "per_group";
+        fields.axis = "1";
+        fields.group_size = "32";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "uint2",
+                      {2, 32}, descriptor),
+            ValueRecord(100, "uint2", {2, 32}, descriptor) + ", " +
+                ValueRecord(10, "float32", {2, 1}) + ", " +
+                ValueRecord(13, "float32", {2, 1}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor",
+                           "float32", {2, 1}) +
+                ", " +
+                ParameterEntry(13, "quantization_parameters/v13.irtensor",
+                               "float32", {2, 1})));
+
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        const inferref::QuantizationSpec &spec =
+            testcase.InputQuantization("weight");
+        Check(spec.IsMlxAffine() && spec.storage_dtype == "uint2",
+              "uint2 descriptor IsMlxAffine() with uint2 storage");
+        Check(spec.CodeRange() ==
+                  std::pair<std::int64_t, std::int64_t>({0, 3}),
+              "MLX uint2 code range is [0, 3]");
+        std::vector<std::uint32_t> expected;
+        for (int i = 0; i < 64; ++i)
+        {
+            const float scale = i < 32 ? 0.5f : -0.25f;
+            const float bias = i < 32 ? -1.0f : 0.75f;
+            expected.push_back(FloatBits(
+                scale * static_cast<float>((i * 3 + 1) % 4) + bias));
+        }
+        Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"), expected),
+              "uint2 packed fp32 scale/bias bits match q*scale+bias");
+    }
     {
         const std::string dir = BeginCase(base, "positive-mlx-uint4");
         std::vector<int> codes;
@@ -1722,6 +1799,66 @@ void TestMlxAffine(const std::string &base)
         Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"), expected),
               "uint8 fp32 scale / bf16 bias bits match q*scale+bias");
     }
+    auto check_uint8_storage_scheme = [&](const std::string &case_name,
+                                          const std::string &scheme,
+                                          int bits) {
+        const std::string dir = BeginCase(base, case_name);
+        const int max_code = (1 << bits) - 1;
+        std::vector<int> codes;
+        for (int i = 0; i < 128; ++i)
+            codes.push_back((i * 3 + 1) % (max_code + 1));
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeUInt8({2, 64}, codes));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat16Bits({2, 1}, {0x3800u, 0xB400u}));
+        WriteTensor(dir + "/quantization_parameters/v13.irtensor",
+                    MakeBFloat16Bits({2, 1}, {0x3F40u, 0x3E00u}));
+
+        DescriptorFields fields;
+        fields.scheme = scheme;
+        fields.storage_dtype = "uint8";
+        fields.logical_shape = {2, 64};
+        fields.zero_point_value_id = "null";
+        fields.bias_value_id = "13";
+        fields.granularity = "per_group";
+        fields.axis = "1";
+        fields.group_size = "64";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "uint8",
+                      {2, 64}, descriptor),
+            ValueRecord(100, "uint8", {2, 64}, descriptor) + ", " +
+                ValueRecord(10, "float16", {2, 1}) + ", " +
+                ValueRecord(13, "bfloat16", {2, 1}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor",
+                           "float16", {2, 1}) +
+                ", " +
+                ParameterEntry(13, "quantization_parameters/v13.irtensor",
+                               "bfloat16", {2, 1})));
+
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        const inferref::QuantizationSpec &spec =
+            testcase.InputQuantization("weight");
+        Check(spec.IsMlxAffine() && spec.storage_dtype == "uint8",
+              case_name + " descriptor IsMlxAffine() with uint8 storage");
+        Check(spec.CodeRange() ==
+                  std::pair<std::int64_t, std::int64_t>({0, max_code}),
+              case_name + " scheme-aware code range");
+        std::vector<std::uint32_t> expected;
+        for (int i = 0; i < 128; ++i)
+        {
+            const float scale = i < 64 ? 0.5f : -0.25f;
+            const float bias = i < 64 ? 0.75f : 0.125f;
+            expected.push_back(FloatBits(
+                scale * static_cast<float>((i * 3 + 1) % (max_code + 1)) +
+                bias));
+        }
+        Check(BitsEqual(testcase.DequantizeInputToFloat32("weight"), expected),
+              case_name + " bits match q*scale+bias");
+    };
+    check_uint8_storage_scheme("positive-mlx-uint3", "mlx-affine-uint3/v1", 3);
+    check_uint8_storage_scheme("positive-mlx-uint5", "mlx-affine-uint5/v1", 5);
+    check_uint8_storage_scheme("positive-mlx-uint6", "mlx-affine-uint6/v1", 6);
 }
 
 void TestMlxAffineFailClosed(const std::string &base)
@@ -1843,6 +1980,20 @@ void TestMlxAffineFailClosed(const std::string &base)
         DescriptorFields fields = mlx;
         fields.storage_dtype = "uint8";
         reject_descriptor("mlx-wrong-storage", fields,
+                          "unsupported storage_dtype");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.scheme = "mlx-affine-uint3/v1";
+        fields.storage_dtype = "uint4";
+        reject_descriptor("mlx-uint3-wrong-storage", fields,
+                          "unsupported storage_dtype");
+    }
+    {
+        DescriptorFields fields = mlx;
+        fields.scheme = "mlx-affine-uint2/v1";
+        fields.storage_dtype = "uint8";
+        reject_descriptor("mlx-uint2-wrong-storage", fields,
                           "unsupported storage_dtype");
     }
     {
@@ -2022,6 +2173,50 @@ void TestMlxAffineFailClosed(const std::string &base)
         ExpectLoadRejected(dir, "MLX parameter shape mismatch is rejected",
                            "shape [1, 1]");
     }
+    auto check_out_of_range_code = [&](const std::string &case_name,
+                                       const std::string &scheme,
+                                       int bad_code) {
+        const std::string dir = BeginCase(base, case_name);
+        std::vector<int> codes(64, 0);
+        codes[0] = bad_code;
+        WriteTensor(dir + "/inputs/weight.irtensor",
+                    MakeUInt8({1, 64}, codes));
+        WriteTensor(dir + "/quantization_parameters/v10.irtensor",
+                    MakeFloat32({1, 1}, {0.5f}));
+        WriteTensor(dir + "/quantization_parameters/v13.irtensor",
+                    MakeFloat32({1, 1}, {0.0f}));
+        DescriptorFields fields;
+        fields.scheme = scheme;
+        fields.storage_dtype = "uint8";
+        fields.logical_shape = {1, 64};
+        fields.zero_point_value_id = "null";
+        fields.bias_value_id = "13";
+        fields.granularity = "per_group";
+        fields.axis = "1";
+        fields.group_size = "64";
+        const std::string descriptor = Descriptor(fields);
+        WriteManifest(dir, Manifest(
+            InputRole("weight", 100, "inputs/weight.irtensor", "uint8",
+                      {1, 64}, descriptor),
+            ValueRecord(100, "uint8", {1, 64}, descriptor) + ", " +
+                ValueRecord(10, "float32", {1, 1}) + ", " +
+                ValueRecord(13, "float32", {1, 1}),
+            ParameterEntry(10, "quantization_parameters/v10.irtensor",
+                           "float32", {1, 1}) +
+                ", " +
+                ParameterEntry(13, "quantization_parameters/v13.irtensor",
+                               "float32", {1, 1})));
+        const inferref::Testcase testcase = inferref::Testcase::Load(dir);
+        ExpectDequantizeRejected(testcase, "weight",
+                                 case_name + " rejects a code above max_code",
+                                 "outside storage range");
+    };
+    check_out_of_range_code("mlx-uint3-code-out-of-range",
+                            "mlx-affine-uint3/v1", 8);
+    check_out_of_range_code("mlx-uint5-code-out-of-range",
+                            "mlx-affine-uint5/v1", 32);
+    check_out_of_range_code("mlx-uint6-code-out-of-range",
+                            "mlx-affine-uint6/v1", 64);
 }
 
 // ---------------------------------------------------------------------------

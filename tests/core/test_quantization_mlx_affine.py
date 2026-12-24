@@ -24,8 +24,16 @@ from inferref.quantization import (
     dequantize,
     dequantize_affine,
     dequantize_mlx_affine,
+    mlx_affine_linear_w2a16,
+    mlx_affine_linear_w2a16_bf16,
+    mlx_affine_linear_w3a16,
+    mlx_affine_linear_w3a16_bf16,
     mlx_affine_linear_w4a16,
     mlx_affine_linear_w4a16_bf16,
+    mlx_affine_linear_w5a16,
+    mlx_affine_linear_w5a16_bf16,
+    mlx_affine_linear_w6a16,
+    mlx_affine_linear_w6a16_bf16,
     mlx_affine_linear_w8a16,
     mlx_affine_linear_w8a16_bf16,
     quantize_affine,
@@ -36,7 +44,7 @@ from inferref.quantization.artifacts import (
     validate_registry,
 )
 from inferref.quantization.reference import validate_parameters
-from inferref.quantization.spec import MLX_AFFINE_SCHEMES
+from inferref.quantization.spec import MLX_AFFINE_BITS, MLX_AFFINE_SCHEMES
 from inferref.tensor import codec
 from inferref.tensor.dtype_numpy import (
     bfloat16_bytes_to_float32,
@@ -49,8 +57,8 @@ PARAMETER_DTYPES = ("float32", "float16", "bfloat16")
 
 def _codes_tensor(codes: np.ndarray, dtype: str):
     array = np.asarray(codes, dtype=np.uint8)
-    if dtype == "uint4":
-        payload = codec.pack_nibbles(array, "uint4")
+    if dtype in ("uint2", "uint4"):
+        payload = codec.pack_subbyte(array, dtype)
     else:
         payload = array.tobytes()
     return codec.decode(
@@ -127,7 +135,14 @@ def _codes(scheme: str, shape: tuple[int, ...]) -> np.ndarray:
     count = int(np.prod(shape))
     if scheme == "mlx-affine-uint4/v1":
         return ((np.arange(count) * 5 + 2) % 16).astype(np.uint8).reshape(shape)
-    return ((np.arange(count) * 29 + 7) % 256).astype(np.uint8).reshape(shape)
+    if scheme == "mlx-affine-uint8/v1":
+        return ((np.arange(count) * 29 + 7) % 256).astype(np.uint8).reshape(shape)
+    max_code = (1 << MLX_AFFINE_BITS[scheme]) - 1
+    return (
+        ((np.arange(count) * 3 + 1) % (max_code + 1))
+        .astype(np.uint8)
+        .reshape(shape)
+    )
 
 
 def test_mlx_descriptor_roundtrip_dependencies_and_parameter_shape() -> None:
@@ -137,7 +152,7 @@ def test_mlx_descriptor_roundtrip_dependencies_and_parameter_shape() -> None:
             assert spec.storage_dtype == storage
             assert spec.parameter_shape == (3, 2)
             assert spec.dependencies == (10, 13)
-            assert spec.code_range == ((0, 15) if storage == "uint4" else (0, 255))
+            assert spec.code_range == (0, (1 << MLX_AFFINE_BITS[scheme]) - 1)
             document = spec.to_dict()
             assert document["bias_value_id"] == 13
             assert document["zero_point_value_id"] is None
@@ -212,7 +227,9 @@ def test_non_mlx_descriptor_bytes_unchanged_and_rejects_bias_value_id() -> None:
     "overrides",
     [
         {"storage_dtype": "uint8"},
-        {"scheme": "mlx-affine-uint2/v1", "storage_dtype": "uint2"},
+        {"scheme": "mlx-affine-uint7/v1", "storage_dtype": "uint8"},
+        {"scheme": "mlx-affine-uint3/v1", "storage_dtype": "uint4"},
+        {"scheme": "mlx-affine-uint2/v1", "storage_dtype": "uint8"},
         {"compute_dtype": "float16"},
         {"rounding": "none"},
         {"saturation": "none"},
@@ -376,10 +393,46 @@ def test_dequantize_mlx_affine_rejects_bad_parameters_and_codes(
 
 
 @pytest.mark.parametrize(
+    ("scheme", "storage", "bad_code"),
+    [
+        ("mlx-affine-uint3/v1", "uint8", 8),
+        ("mlx-affine-uint5/v1", "uint8", 32),
+        ("mlx-affine-uint6/v1", "uint8", 64),
+    ],
+)
+def test_dequantize_mlx_affine_rejects_codes_above_scheme_max(
+    scheme: str, storage: str, bad_code: int
+) -> None:
+    spec = _spec(scheme)
+    codes = np.zeros(spec.logical_shape, dtype=np.uint8)
+    codes[0, 0] = bad_code
+    codes_view = _codes_tensor(codes, storage)
+    scale, bias = _mlx_values(spec, "float32", "float32")
+    values = {10: scale, 13: bias}
+    with pytest.raises(QuantizationError, match="outside storage range"):
+        dequantize_mlx_affine(codes_view, spec, values=values)
+    with pytest.raises(QuantizationError, match="outside storage range"):
+        dequantize(codes_view, spec, values=values)
+    accepted = np.full(spec.logical_shape, bad_code - 1, dtype=np.uint8)
+    result = dequantize_mlx_affine(
+        _codes_tensor(accepted, storage), spec, values=values
+    )
+    assert result.dtype == np.float32
+
+
+@pytest.mark.parametrize(
     ("scheme", "storage", "helper", "bf16_helper", "dtype"),
     [
+        ("mlx-affine-uint2/v1", "uint2", mlx_affine_linear_w2a16,
+         mlx_affine_linear_w2a16_bf16, "float16"),
+        ("mlx-affine-uint3/v1", "uint8", mlx_affine_linear_w3a16,
+         mlx_affine_linear_w3a16_bf16, "float16"),
         ("mlx-affine-uint4/v1", "uint4", mlx_affine_linear_w4a16,
          mlx_affine_linear_w4a16_bf16, "float16"),
+        ("mlx-affine-uint5/v1", "uint8", mlx_affine_linear_w5a16,
+         mlx_affine_linear_w5a16_bf16, "float16"),
+        ("mlx-affine-uint6/v1", "uint8", mlx_affine_linear_w6a16,
+         mlx_affine_linear_w6a16_bf16, "float16"),
         ("mlx-affine-uint8/v1", "uint8", mlx_affine_linear_w8a16,
          mlx_affine_linear_w8a16_bf16, "float16"),
     ],
@@ -480,8 +533,16 @@ def _tensor_record(shape: list[int], dtype: str) -> dict:
 @pytest.mark.parametrize(
     ("contract_id", "dtype", "scheme", "storage"),
     [
+        ("linear/mlx-affine-w2a16/v1", "float16", "mlx-affine-uint2/v1", "uint2"),
+        ("linear/mlx-affine-w2a16-bf16/v1", "bfloat16", "mlx-affine-uint2/v1", "uint2"),
+        ("linear/mlx-affine-w3a16/v1", "float16", "mlx-affine-uint3/v1", "uint8"),
+        ("linear/mlx-affine-w3a16-bf16/v1", "bfloat16", "mlx-affine-uint3/v1", "uint8"),
         ("linear/mlx-affine-w4a16/v1", "float16", "mlx-affine-uint4/v1", "uint4"),
         ("linear/mlx-affine-w4a16-bf16/v1", "bfloat16", "mlx-affine-uint4/v1", "uint4"),
+        ("linear/mlx-affine-w5a16/v1", "float16", "mlx-affine-uint5/v1", "uint8"),
+        ("linear/mlx-affine-w5a16-bf16/v1", "bfloat16", "mlx-affine-uint5/v1", "uint8"),
+        ("linear/mlx-affine-w6a16/v1", "float16", "mlx-affine-uint6/v1", "uint8"),
+        ("linear/mlx-affine-w6a16-bf16/v1", "bfloat16", "mlx-affine-uint6/v1", "uint8"),
         ("linear/mlx-affine-w8a16/v1", "float16", "mlx-affine-uint8/v1", "uint8"),
         ("linear/mlx-affine-w8a16-bf16/v1", "bfloat16", "mlx-affine-uint8/v1", "uint8"),
     ],
@@ -524,7 +585,7 @@ def test_mlx_contracts_validate_inputs_outputs_and_requirements(
         ({"weight": _weight_record(QuantizationSpec(
             logical_shape=(2, 64), scale_value_id=10, scheme="affine-uint4/v1",
             storage_dtype="uint4"))}, f"weight must use {scheme}"),
-        ({"weight": {**_weight_record(spec), "dtype": "uint8" if storage == "uint4" else "uint4"}},
+        ({"weight": {**_weight_record(spec), "dtype": "uint4" if storage != "uint4" else "uint8"}},
          f"weight must use {scheme}"),
         ({"weight": {**_weight_record(spec), "shape": [4, 32]}},
          "weight shape must equal its quantization logical_shape"),
@@ -583,7 +644,11 @@ def test_mlx_weight_is_rejected_by_legacy_affine_w4a16_contract() -> None:
 def test_mlx_feature_tokens_and_registry_validation() -> None:
     tokens = (
         "quantization/mlx-affine/v1",
+        "quantization/mlx-affine-uint2/v1/per_group",
+        "quantization/mlx-affine-uint3/v1/per_group",
         "quantization/mlx-affine-uint4/v1/per_group",
+        "quantization/mlx-affine-uint5/v1/per_group",
+        "quantization/mlx-affine-uint6/v1/per_group",
         "quantization/mlx-affine-uint8/v1/per_group",
     )
     for token in tokens:
@@ -619,10 +684,30 @@ def test_mlx_reference_aliases_match_original_helpers() -> None:
     from inferref.quantization import reference
 
     pairs = (
+        ("linear_mlx_affine_w2a16_reference", "mlx_affine_linear_w2a16"),
+        (
+            "linear_mlx_affine_w2a16_bf16_reference",
+            "mlx_affine_linear_w2a16_bf16",
+        ),
+        ("linear_mlx_affine_w3a16_reference", "mlx_affine_linear_w3a16"),
+        (
+            "linear_mlx_affine_w3a16_bf16_reference",
+            "mlx_affine_linear_w3a16_bf16",
+        ),
         ("linear_mlx_affine_w4a16_reference", "mlx_affine_linear_w4a16"),
         (
             "linear_mlx_affine_w4a16_bf16_reference",
             "mlx_affine_linear_w4a16_bf16",
+        ),
+        ("linear_mlx_affine_w5a16_reference", "mlx_affine_linear_w5a16"),
+        (
+            "linear_mlx_affine_w5a16_bf16_reference",
+            "mlx_affine_linear_w5a16_bf16",
+        ),
+        ("linear_mlx_affine_w6a16_reference", "mlx_affine_linear_w6a16"),
+        (
+            "linear_mlx_affine_w6a16_bf16_reference",
+            "mlx_affine_linear_w6a16_bf16",
         ),
         ("linear_mlx_affine_w8a16_reference", "mlx_affine_linear_w8a16"),
         (
@@ -645,8 +730,16 @@ assert 'numpy' not in sys.modules
 assert 'torch' not in sys.modules
 names = (
     'dequantize_mlx_affine',
+    'mlx_affine_linear_w2a16',
+    'mlx_affine_linear_w2a16_bf16',
+    'mlx_affine_linear_w3a16',
+    'mlx_affine_linear_w3a16_bf16',
     'mlx_affine_linear_w4a16',
     'mlx_affine_linear_w4a16_bf16',
+    'mlx_affine_linear_w5a16',
+    'mlx_affine_linear_w5a16_bf16',
+    'mlx_affine_linear_w6a16',
+    'mlx_affine_linear_w6a16_bf16',
     'mlx_affine_linear_w8a16',
     'mlx_affine_linear_w8a16_bf16',
 )
