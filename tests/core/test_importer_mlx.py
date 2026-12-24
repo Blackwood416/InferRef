@@ -343,9 +343,14 @@ def test_unpack_mlx_uint32_weight_chunked_matches_naive(
         chunk_sizes.clear()
         unpacked = unpack_mlx_uint32_weight(packed, bits=bits)
         if bits not in (2, 4, 8):
-            # chunk_rows is 2, so the 37-row and 35-row shapes end with a
-            # one-row partial chunk instead of a full chunk.
-            assert chunk_sizes[-1] == 1
+            # chunk_rows is 2, so multi-row shapes use full 2-row chunks and
+            # end with a one-row partial chunk.
+            if len(shape) == 1:
+                assert chunk_sizes == [1]
+            else:
+                assert chunk_sizes[0] == 2
+                assert chunk_sizes[-1] == 1
+                assert len(chunk_sizes) == ((37 + 1) // 2 if len(shape) == 2 else (35 + 1) // 2)
         expected = _naive_unpack(packed, bits=bits)
         assert unpacked.shape == expected.shape
         assert unpacked.dtype == np.dtype("uint8")

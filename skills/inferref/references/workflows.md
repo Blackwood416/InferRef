@@ -148,9 +148,9 @@ Supported bit widths are `{2, 3, 4, 5, 6, 8}`; non-power-of-two widths unpack
 a contiguous little-endian LSB-first bit stream in bounded chunks. Pass
 explicit `bits`/`group_size` from `config.json` when the packed weight and
 scales shapes are ambiguous: ambiguity occurs when two candidate pairs share
-the same `bits * group_size` product (for example 4-bit/32 vs 2-bit/64,
-4-bit/64 vs 8-bit/32, or 3-bit/64 vs 6-bit/32), and ambiguous inference fails
-closed with `QuantizationError`.
+the same `bits * group_size` product (0.14.3 adds pairs such as 4-bit/32 vs
+2-bit/64 and 3-bit/64 vs 6-bit/32; 4-bit/64 vs 8-bit/32 already existed in
+0.14.0), and ambiguous inference fails closed with `QuantizationError`.
 
 ```python
 from inferref.quantization.importers.mlx import (

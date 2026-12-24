@@ -16,11 +16,11 @@
    | Scheme | Bits | `storage_dtype` | Wire Code | Code Range Check (Fail-Closed) |
    |---|---|---|---|---|
    | `mlx-affine-uint2/v1` | `2` | `uint2` | `21` (packed, already frozen) | `0 <= q <= 3` (enforced by `uint2` codec) |
-   | `mlx-affine-uint3/v1` | `3` | `uint8` | `10` | `0 <= q <= 7` (reject any `q > 7`) |
+   | `mlx-affine-uint3/v1` | `3` | `uint8` | `6` | `0 <= q <= 7` (reject any `q > 7`) |
    | `mlx-affine-uint4/v1` | `4` | `uint4` | `19` (existing) | `0 <= q <= 15` |
-   | `mlx-affine-uint5/v1` | `5` | `uint8` | `10` | `0 <= q <= 31` (reject any `q > 31`) |
-   | `mlx-affine-uint6/v1` | `6` | `uint8` | `10` | `0 <= q <= 63` (reject any `q > 63`) |
-   | `mlx-affine-uint8/v1` | `8` | `uint8` | `10` (existing) | `0 <= q <= 255` |
+   | `mlx-affine-uint5/v1` | `5` | `uint8` | `6` | `0 <= q <= 31` (reject any `q > 31`) |
+   | `mlx-affine-uint6/v1` | `6` | `uint8` | `6` | `0 <= q <= 63` (reject any `q > 63`) |
+   | `mlx-affine-uint8/v1` | `8` | `uint8` | `6` (existing) | `0 <= q <= 255` |
 3. **Fail-Closed Validation**:
    - Both Python (`reference.py`, `spec.py`) and C++ (`quantization.hpp`) MUST reject any `uint8` code exceeding `2^bits - 1` for `mlx-affine-uint{3,5,6}/v1` (e.g., value `8` in `mlx-affine-uint3/v1` raises `QuantizationError` / throws in C++).
    - Continue enforcing `group_size in {32, 64, 128}`, `logical_shape[axis] % group_size == 0`, `bias_value_id` present and distinct from `scale_value_id`, and `zero_point_value_id is None`.
@@ -69,7 +69,10 @@
   - `linear/mlx-affine-w3a16/v1`, `linear/mlx-affine-w3a16-bf16/v1`
   - `linear/mlx-affine-w5a16/v1`, `linear/mlx-affine-w5a16-bf16/v1`
   - `linear/mlx-affine-w6a16/v1`, `linear/mlx-affine-w6a16-bf16/v1`
-- Ensure `capabilities_for_spec(spec)` in `inferref/quantization/artifacts.py` emits both `"quantization/mlx-affine/v1"` and the granular scheme token `"quantization/mlx-affine-uint{2,3,4,5,6,8}/v1/per_group"`.
+- Ensure `feature(spec)` in `inferref/quantization/artifacts.py` plus
+  `QUANTIZATION_FEATURES` and contract `features` expose both
+  `"quantization/mlx-affine/v1"` and the granular scheme token
+  `"quantization/mlx-affine-uint{2,3,4,5,6,8}/v1/per_group"`.
 
 ### 2.4 C++ Header-Only Parity (`cpp/include/inferref/quantization.hpp`)
 - Extend `QuantizationSpec::IsMlxAffine()` and `ParseQuantizationSpec()` to accept `mlx-affine-uint{2,3,4,5,6,8}/v1` with the storage dtype table from Section 1.

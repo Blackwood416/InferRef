@@ -130,8 +130,9 @@ For standalone workflows or multi-step chains:
   little-endian LSB-first bit stream in bounded chunks. Layout inference spans
   `{2,3,4,5,6,8} × {32,64,128}`; because 0.14.3 adds 2/3/5/6-bit candidates,
   callers omitting both `bits` and `group_size` may now be ambiguous when two
-  candidate pairs share the same `bits * group_size` product (for example
-  4-bit/32 vs 2-bit/64, 4-bit/64 vs 8-bit/32, or 3-bit/64 vs 6-bit/32). Pass
+  candidate pairs share the same `bits * group_size` product (0.14.3 adds new
+  pairs such as 4-bit/32 vs 2-bit/64 and 3-bit/64 vs 6-bit/32; 4-bit/64 vs
+  8-bit/32 already existed in 0.14.0). Pass
   explicit `bits`/`group_size` from `config.json`; ambiguity fails closed with
   `QuantizationError`. Imported results and v0.4 testcases preserve native
   `float32`/`float16`/`bfloat16` scale/bias wire dtypes. The module includes a

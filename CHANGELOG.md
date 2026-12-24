@@ -48,11 +48,11 @@ versions are unchanged from 0.14.2.
 
 - **Importer inference ambiguity**: because layout inference now spans six bit
   widths, callers omitting both `bits` and `group_size` may now be ambiguous
-  where two candidate pairs share the same `bits * group_size` product (for
-  example 4-bit/g32 vs 2-bit/g64, 4-bit/g64 vs 8-bit/g32, or 3-bit/g64 vs
-  6-bit/g32). Ambiguous shapes fail closed with `QuantizationError`; pass
-  explicit `bits`/`group_size` from `config.json`. In-repo callers pass
-  explicit `bits`/`group_size`.
+  where two candidate pairs share the same `bits * group_size` product. 0.14.3
+  adds new pairs such as 4-bit/g32 vs 2-bit/g64 and 3-bit/g64 vs 6-bit/g32
+  (4-bit/g64 vs 8-bit/g32 already existed in 0.14.0). Ambiguous shapes fail
+  closed with `QuantizationError`; pass explicit `bits`/`group_size` from
+  `config.json`. In-repo callers pass explicit `bits`/`group_size`.
 - **Single code-range source of truth**: `dequantize_mlx_affine` relies on the
   scheme-aware `QuantizationSpec.code_range` and no longer re-clamps the upper
   bound separately.

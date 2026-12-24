@@ -17,7 +17,7 @@
    `QUANTIZED_TESTCASE_VERSION`, `PACKED_TENSOR_FORMAT_VERSION`,
    `ENGINE_ADAPTER_VERSION`, `EVALUATION_VERSION` or `ATTESTATION_VERSION`.
 3. Reuse existing wire dtypes: `uint2` (21, packed, already frozen), `uint4`
-   (19, packed 2/byte) and `uint8` (10); no new `.irtensor` codes (0.14.3 adds
+   (19, packed 2/byte) and `uint8` (6); no new `.irtensor` codes (0.14.3 adds
    no `uint3`/`uint5`/`uint6` wire dtypes).
 4. Existing `0.13.x` traces, testcases, adapters, alignment sessions,
    evaluation reports and C++ consumers stay readable and byte-compatible
@@ -36,11 +36,11 @@ File: `inferref/quantization/spec.py`
   | Scheme | Bits | `storage_dtype` | Wire code |
   | --- | --- | --- | --- |
   | `mlx-affine-uint2/v1` | 2 | `uint2` | 21 (packed, frozen) |
-  | `mlx-affine-uint3/v1` | 3 | `uint8` | 10 |
+  | `mlx-affine-uint3/v1` | 3 | `uint8` | 6 |
   | `mlx-affine-uint4/v1` | 4 | `uint4` | 19 (packed) |
-  | `mlx-affine-uint5/v1` | 5 | `uint8` | 10 |
-  | `mlx-affine-uint6/v1` | 6 | `uint8` | 10 |
-  | `mlx-affine-uint8/v1` | 8 | `uint8` | 10 |
+  | `mlx-affine-uint5/v1` | 5 | `uint8` | 6 |
+  | `mlx-affine-uint6/v1` | 6 | `uint8` | 6 |
+  | `mlx-affine-uint8/v1` | 8 | `uint8` | 6 |
 
   Add `MLX_AFFINE_BITS = {"mlx-affine-uint2/v1": 2, "mlx-affine-uint3/v1": 3,
   "mlx-affine-uint4/v1": 4, "mlx-affine-uint5/v1": 5,

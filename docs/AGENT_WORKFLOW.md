@@ -81,8 +81,9 @@ non-power-of-two 3/5/6-bit weights from an LSB-first little-endian bit stream
 in bounded chunks, and preserves native `float32`/`float16`/`bfloat16`
 scale/bias wire dtypes. Because inference now spans six bit widths, omitting
 both `bits` and `group_size` can be ambiguous when two candidate pairs share
-the same `bits * group_size` product (for example 4-bit/32 vs 2-bit/64, or
-3-bit/64 vs 6-bit/32); ambiguous layouts fail closed with `QuantizationError`,
+the same `bits * group_size` product (0.14.3 adds pairs such as 4-bit/32 vs
+2-bit/64 and 3-bit/64 vs 6-bit/32; 4-bit/64 vs 8-bit/32 already existed in
+0.14.0); ambiguous layouts fail closed with `QuantizationError`,
 so pass explicit `bits`/`group_size` from `config.json`. `read_safetensors`
 validates offsets for all standard safetensors dtypes while only requiring
 supported dtypes on selected tensors.

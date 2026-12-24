@@ -66,7 +66,7 @@ def test_evaluation_mcp_tool_parity() -> None:
 
 def test_builtin_contract_parity() -> None:
     contract_ids = [contract.id for contract in builtin_contracts()]
-    assert len(contract_ids) >= 25
+    assert len(contract_ids) >= 33
     assert {
         "linear/mlx-affine-w2a16/v1",
         "linear/mlx-affine-w2a16-bf16/v1",
