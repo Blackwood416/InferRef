@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
+from dataclasses import replace
 
 import numpy as np
 
@@ -16,12 +17,13 @@ from inferref.quantization.spec import (
     FP8_SCHEMES,
     LUT_SCHEMES,
     MLX_AFFINE_SCHEMES,
+    MLX_MICROSCALING_GROUP_SIZE,
     MLX_MICROSCALING_SCALE_DTYPES,
     MLX_MICROSCALING_SCHEMES,
     QuantizationError,
     QuantizationSpec,
 )
-from inferref.tensor.codec import TensorView, encode
+from inferref.tensor.codec import TensorView, contiguous_stride, encode
 from inferref.tensor.dtype_numpy import (
     bfloat16_bytes_to_float32,
     float8_bytes_to_float32,
@@ -924,6 +926,242 @@ def _linear_reduced_precision(inputs, weights, spec, *, values, dtype, label="W4
             return result.astype(np.float16)
         except FloatingPointError:
             raise QuantizationError(f"{label} output overflow in float16") from None
+
+
+def _switch_linear_parameter_views(
+    spec: QuantizationSpec, values: Mapping[int, TensorView],
+) -> dict[int, TensorView]:
+    """Validate full 3D switch-linear parameter views without expanding them."""
+    if not isinstance(values, Mapping):
+        raise QuantizationError(
+            "switch-linear values must be a mapping of parameter TensorViews"
+        )
+    if spec.scheme in MLX_AFFINE_SCHEMES:
+        scale_id = spec.scale_value_id
+        assert spec.bias_value_id is not None
+        bias_id = spec.bias_value_id
+        _mlx_parameter(values, scale_id, spec.parameter_shape, "scale")
+        _mlx_parameter(values, bias_id, spec.parameter_shape, "bias")
+        return {scale_id: values[scale_id], bias_id: values[bias_id]}
+    scale_id = spec.scale_value_id
+    scale_bytes = _parameter(
+        values,
+        scale_id,
+        MLX_MICROSCALING_SCALE_DTYPES[spec.scheme],
+        spec.parameter_shape,
+        "scale",
+    )
+    if spec.scheme == "mlx-nvfp4/v1":
+        if np.any((scale_bytes & 0x7F) == 0x7F):
+            raise QuantizationError("FP8 E4M3 scale bytes must not encode NaN")
+        scale = float8_bytes_to_float32(scale_bytes, "float8_e4m3fn")
+        if not np.all(np.isfinite(scale)):
+            raise QuantizationError("FP8 E4M3 scale values must be finite")
+    else:
+        if np.any(scale_bytes == 0xFF):
+            raise QuantizationError("E8M0 scale byte 0xFF (NaN) is not allowed")
+        decode_e8m0_scale(scale_bytes)
+    views = {scale_id: values[scale_id]}
+    if spec.global_scale_value_id is not None:
+        global_id = spec.global_scale_value_id
+        global_scale = _parameter(
+            values, global_id, "float32", (), "global scale"
+        )
+        if not np.isfinite(global_scale):
+            raise QuantizationError(
+                "global scale must be a finite float32 scalar"
+            )
+        views[global_id] = values[global_id]
+    return views
+
+
+def _switch_linear_expert_view(
+    view: TensorView, expert: int, shape: tuple[int, ...]
+) -> TensorView:
+    return TensorView(
+        dtype=view.dtype,
+        shape=shape,
+        stride=contiguous_stride(shape),
+        storage_offset=0,
+        data=np.ascontiguousarray(view.data[expert]),
+    )
+
+
+def _switch_linear_round(result: np.ndarray, output_dtype: str) -> np.ndarray:
+    if output_dtype == "bfloat16":
+        encoded = float32_to_bfloat16_bytes(result)
+        if not np.all(np.isfinite(bfloat16_bytes_to_float32(encoded))):
+            raise QuantizationError("switch-linear output overflow in bfloat16")
+        return encoded
+    try:
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            return result.astype(np.float16)
+    except FloatingPointError:
+        raise QuantizationError("switch-linear output overflow in float16") from None
+
+
+def switch_linear_mlx_reference(
+    inputs: np.ndarray,
+    indices: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+    bias: np.ndarray | None = None,
+    output_dtype: str = "float16",
+) -> np.ndarray:
+    """MLX MoE switch-linear reference that dequantizes only active experts.
+
+    ``inputs`` has shape ``(..., in_features)`` and ``indices`` broadcasts to
+    ``inputs.shape[:-1]``. ``weights`` is a 3D quantized ``TensorView`` of
+    logical shape ``(experts, out_features, in_features)`` using an MLX affine
+    or MLX microscaling ``per_group`` descriptor with ``axis == 2``. Each
+    unique expert index present in the broadcast indices is dequantized once
+    in float32; inactive experts are never dequantized. Matmul and optional
+    per-expert float32 bias accumulation happen in float32 and the result is
+    rounded to ``output_dtype`` exactly once (bfloat16 uses a uint16 carrier).
+    """
+    if output_dtype not in ("float16", "bfloat16"):
+        raise QuantizationError(
+            "switch-linear output_dtype must be float16 or bfloat16"
+        )
+    if not isinstance(spec, QuantizationSpec):
+        raise QuantizationError(
+            "switch-linear requires a validated QuantizationSpec"
+        )
+    if (
+        spec.scheme not in MLX_AFFINE_SCHEMES
+        and spec.scheme not in MLX_MICROSCALING_SCHEMES
+    ):
+        raise QuantizationError(
+            "switch-linear requires an MLX affine or MLX microscaling scheme"
+        )
+    if len(spec.logical_shape) != 3:
+        raise QuantizationError(
+            "switch-linear weights must have rank-3 logical_shape "
+            "[experts, out_features, in_features]"
+        )
+    if spec.granularity != "per_group" or spec.axis != 2:
+        raise QuantizationError(
+            "switch-linear weights must use per_group granularity with axis 2"
+        )
+    if spec.scheme in MLX_AFFINE_SCHEMES:
+        if spec.group_size not in (32, 64, 128):
+            raise QuantizationError(
+                "switch-linear MLX affine group_size must be 32, 64, or 128"
+            )
+    elif spec.group_size != MLX_MICROSCALING_GROUP_SIZE[spec.scheme]:
+        raise QuantizationError(
+            f"switch-linear {spec.scheme} requires group_size "
+            f"{MLX_MICROSCALING_GROUP_SIZE[spec.scheme]}"
+        )
+    assert spec.group_size is not None
+    if not isinstance(weights, TensorView):
+        raise QuantizationError("switch-linear weights must be a TensorView")
+    if weights.shape != spec.logical_shape or weights.dtype != spec.storage_dtype:
+        raise QuantizationError(
+            "switch-linear weights must match the descriptor logical_shape "
+            "and storage_dtype"
+        )
+    _tensor(weights, spec.storage_dtype, spec.logical_shape, "weights")
+
+    experts, out_features, in_features = spec.logical_shape
+    if not isinstance(inputs, np.ndarray) or inputs.dtype != numpy_dtype_for(output_dtype):
+        raise QuantizationError(
+            f"switch-linear inputs must be a numpy {output_dtype} array"
+        )
+    if inputs.ndim < 2:
+        raise QuantizationError("switch-linear inputs must have rank >= 2")
+    if inputs.shape[-1] != in_features:
+        raise QuantizationError(
+            "switch-linear inputs last dimension must equal weight in_features"
+        )
+    if output_dtype == "bfloat16":
+        inputs32 = bfloat16_bytes_to_float32(inputs)
+    else:
+        inputs32 = inputs.astype(np.float32)
+    if not np.all(np.isfinite(inputs32)):
+        raise QuantizationError("switch-linear inputs must be finite")
+
+    if not isinstance(indices, np.ndarray) or indices.dtype not in (
+        np.dtype("int32"),
+        np.dtype("uint32"),
+        np.dtype("int64"),
+    ):
+        raise QuantizationError(
+            "switch-linear indices must be a numpy int32, uint32, or int64 array"
+        )
+    try:
+        broadcast_leading = tuple(
+            int(dim)
+            for dim in np.broadcast_shapes(inputs.shape[:-1], indices.shape)
+        )
+    except ValueError:
+        raise QuantizationError(
+            "switch-linear indices shape must be broadcast-compatible with "
+            "inputs leading dimensions"
+        ) from None
+    if indices.dtype != np.dtype("uint32") and indices.size and np.any(indices < 0):
+        raise QuantizationError("switch-linear indices must be non-negative")
+    index_values = indices.astype(np.int64)
+    if indices.size and np.any(index_values >= experts):
+        raise QuantizationError(
+            f"switch-linear indices must be less than num_experts {experts}"
+        )
+
+    if bias is not None:
+        bias = _float32(bias, (experts, out_features), "bias")
+
+    parameter_views = _switch_linear_parameter_views(spec, values)
+    output_shape = (*broadcast_leading, out_features)
+    output_dtype_np = numpy_dtype_for(output_dtype)
+    total = 1
+    for dim in broadcast_leading:
+        total *= dim
+    if total == 0:
+        return np.zeros(output_shape, dtype=output_dtype_np)
+
+    x_broadcast = np.broadcast_to(
+        inputs32, (*broadcast_leading, in_features)
+    )
+    x_flat = np.ascontiguousarray(x_broadcast).reshape(-1, in_features)
+    index_flat = np.broadcast_to(index_values, broadcast_leading).reshape(-1)
+    output_flat = np.zeros((total, out_features), dtype=output_dtype_np)
+    slice_spec = replace(
+        spec, logical_shape=(out_features, in_features), axis=1
+    )
+    parameter_shape = (out_features, in_features // spec.group_size)
+    for expert in np.unique(index_flat):
+        expert_index = int(expert)
+        positions = np.nonzero(index_flat == expert)[0]
+        expert_codes = _switch_linear_expert_view(
+            weights, expert_index, (out_features, in_features)
+        )
+        expert_values: dict[int, TensorView] = {}
+        for value_id, view in parameter_views.items():
+            if value_id == spec.global_scale_value_id:
+                expert_values[value_id] = view
+            else:
+                expert_values[value_id] = _switch_linear_expert_view(
+                    view, expert_index, parameter_shape
+                )
+        decoded = dequantize(expert_codes, slice_spec, values=expert_values)
+        x_e = x_flat[positions]
+        try:
+            with np.errstate(over="raise", invalid="raise", under="ignore"):
+                result = x_e @ decoded.T
+                if bias is not None:
+                    result = result + bias[expert_index]
+        except FloatingPointError:
+            raise QuantizationError(
+                "switch-linear overflow in float32"
+            ) from None
+        if not np.all(np.isfinite(result)):
+            raise QuantizationError(
+                "switch-linear produced nonfinite float32 output"
+            )
+        output_flat[positions] = _switch_linear_round(result, output_dtype)
+    return output_flat.reshape(output_shape)
 
 
 def quantization_fingerprint(

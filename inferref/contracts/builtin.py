@@ -814,6 +814,252 @@ def _mlx_nvfp4_w4a16_bf16_relation(inputs, outputs) -> Sequence[str]:
     )
 
 
+# -- 0.15 M3 MoE QuantizedSwitchLinear contracts ---------------------------
+
+_MOE_SWITCH_LINEAR_FEATURE = "moe/mlx-switch-linear/v1"
+_MOE_SWITCH_LINEAR_INDEX_DTYPES = ("int32", "uint32", "int64")
+
+
+def _broadcast_shapes_python(
+    left: Sequence[int], right: Sequence[int]
+) -> list[int] | None:
+    """NumPy broadcasting result of two shapes, or None when incompatible."""
+    result: list[int] = []
+    for offset in range(1, max(len(left), len(right)) + 1):
+        left_dim = left[-offset] if offset <= len(left) else 1
+        right_dim = right[-offset] if offset <= len(right) else 1
+        if left_dim == right_dim:
+            result.append(left_dim)
+        elif left_dim == 1:
+            result.append(right_dim)
+        elif right_dim == 1:
+            result.append(left_dim)
+        else:
+            return None
+    result.reverse()
+    return result
+
+
+def _moe_switch_linear_inputs(
+    inputs: Mapping[str, dict[str, Any]],
+    *,
+    dtype: str,
+    scheme: str,
+    storage: str,
+    label: str,
+) -> Sequence[str]:
+    from inferref.quantization.spec import QuantizationError, QuantizationSpec
+
+    issues: list[str] = []
+    x = inputs.get("x")
+    x_shape = _shape(x) if isinstance(x, dict) else None
+    if (
+        not isinstance(x, dict)
+        or x.get("dtype") != dtype
+        or "quantization" in x
+        or x_shape is None
+        or len(x_shape) < 2
+    ):
+        issues.append(f"{label} x must be ordinary {dtype} with rank >= 2")
+        if x_shape is not None and len(x_shape) < 2:
+            x_shape = None
+    indices = inputs.get("indices")
+    indices_shape = _shape(indices) if isinstance(indices, dict) else None
+    if not isinstance(indices, dict):
+        issues.append("indices must be a tensor")
+    else:
+        if "quantization" in indices:
+            issues.append(
+                "indices must be an ordinary integer tensor without quantization"
+            )
+        if indices.get("dtype") not in _MOE_SWITCH_LINEAR_INDEX_DTYPES:
+            issues.append("indices dtype must be int32, uint32, or int64")
+    if indices_shape is None:
+        issues.append("indices must be a tensor with a valid shape")
+    elif x_shape is not None and _broadcast_shapes_python(
+        x_shape[:-1], indices_shape
+    ) is None:
+        issues.append(
+            "indices shape must be broadcast-compatible with x leading dimensions"
+        )
+    weight = inputs.get("weight")
+    if not isinstance(weight, dict):
+        issues.append("weight must be a tensor")
+        return issues
+    try:
+        spec = QuantizationSpec.from_dict(weight.get("quantization"))
+    except QuantizationError as exc:
+        issues.append(str(exc))
+        return issues
+    if (
+        spec.scheme != scheme
+        or spec.storage_dtype != storage
+        or len(spec.logical_shape) != 3
+        or spec.granularity != "per_group"
+        or spec.axis != 2
+        or weight.get("dtype") != storage
+    ):
+        issues.append(
+            f"{label} weight must use {scheme} with {storage} storage, "
+            "per_group axis 2 and 3D logical_shape [experts, out_features, "
+            "in_features]"
+        )
+        return issues
+    if _shape(weight) != list(spec.logical_shape):
+        issues.append("weight shape must equal its quantization logical_shape")
+    if x_shape is not None and x_shape[-1] != spec.logical_shape[2]:
+        issues.append("x last dimension must equal weight in_features")
+    return issues
+
+
+def _moe_switch_linear_relation(
+    inputs: Mapping[str, dict[str, Any]],
+    outputs: Mapping[str, dict[str, Any]],
+    *,
+    dtype: str,
+    label: str,
+) -> Sequence[str]:
+    from inferref.quantization.spec import QuantizationError, QuantizationSpec
+
+    y = outputs.get("y")
+    if not isinstance(y, dict) or y.get("dtype") != dtype or "quantization" in y:
+        return [f"{label} y must be ordinary {dtype}"]
+    y_shape = _shape(y)
+    if y_shape is None:
+        return [f"{label} y must be a tensor with a valid shape"]
+    x = inputs.get("x")
+    indices = inputs.get("indices")
+    weight = inputs.get("weight")
+    x_shape = _shape(x) if isinstance(x, dict) else None
+    indices_shape = _shape(indices) if isinstance(indices, dict) else None
+    if (
+        x_shape is None
+        or len(x_shape) < 2
+        or indices_shape is None
+        or not isinstance(weight, dict)
+    ):
+        return []
+    try:
+        spec = QuantizationSpec.from_dict(weight.get("quantization"))
+    except QuantizationError:
+        return []
+    if len(spec.logical_shape) != 3:
+        return []
+    leading = _broadcast_shapes_python(x_shape[:-1], indices_shape)
+    if leading is None:
+        return []
+    if y_shape != [*leading, spec.logical_shape[1]]:
+        return [
+            f"{label} y shape must equal broadcast(x leading dimensions, "
+            "indices shape) plus weight out_features"
+        ]
+    return []
+
+
+def _moe_switch_linear_contract(
+    *,
+    contract_id: str,
+    dtype: str,
+    scheme: str,
+    storage: str,
+    features: tuple[str, ...],
+    label: str,
+    description: str,
+) -> ExecutableContract:
+    def validate_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
+        return _moe_switch_linear_inputs(
+            inputs, dtype=dtype, scheme=scheme, storage=storage, label=label
+        )
+
+    def validate_relation(
+        inputs: Mapping[str, dict[str, Any]],
+        outputs: Mapping[str, dict[str, Any]],
+    ) -> Sequence[str]:
+        return _moe_switch_linear_relation(
+            inputs, outputs, dtype=dtype, label=label
+        )
+
+    return ExecutableContract(
+        id=contract_id,
+        inputs=("x", "indices", "weight"),
+        outputs=("y",),
+        validate_inputs=validate_inputs,
+        validate_relation=validate_relation,
+        features=features,
+        description=description,
+    )
+
+
+def _moe_switch_linear_contracts() -> tuple[ExecutableContract, ...]:
+    from inferref.quantization.spec import (
+        MLX_AFFINE_SCHEMES,
+        MLX_MICROSCALING_SCHEMES,
+    )
+
+    contracts: list[ExecutableContract] = []
+    for bits in (2, 3, 4, 5, 6, 8):
+        scheme = f"mlx-affine-uint{bits}/v1"
+        storage = MLX_AFFINE_SCHEMES[scheme]
+        for suffix, dtype in (("", "float16"), ("-bf16", "bfloat16")):
+            dtype_label = "bf16" if suffix else "float16"
+            contracts.append(
+                _moe_switch_linear_contract(
+                    contract_id=(
+                        f"moe/mlx-switch-linear-affine-w{bits}a16{suffix}/v1"
+                    ),
+                    dtype=dtype,
+                    scheme=scheme,
+                    storage=storage,
+                    features=(
+                        _MOE_SWITCH_LINEAR_FEATURE,
+                        "quantization/mlx-affine/v1",
+                    ),
+                    label=f"MoE MLX affine W{bits}A16 {dtype_label}",
+                    description=(
+                        f"{dtype_label} x and integer expert indices, MLX "
+                        f"affine uint{bits} per-group 3D [experts, "
+                        "out_features, in_features] weight, sparse "
+                        "active-expert float32 dequant/matmul, "
+                        f"{dtype_label} y; no bias"
+                    ),
+                )
+            )
+    for mode, weight_tag in (
+        ("mxfp4", "w4a16"),
+        ("mxfp8", "w8a16"),
+        ("nvfp4", "w4a16"),
+    ):
+        scheme = f"mlx-{mode}/v1"
+        storage = MLX_MICROSCALING_SCHEMES[scheme]
+        for suffix, dtype in (("", "float16"), ("-bf16", "bfloat16")):
+            dtype_label = "bf16" if suffix else "float16"
+            contracts.append(
+                _moe_switch_linear_contract(
+                    contract_id=(
+                        f"moe/mlx-switch-linear-{mode}-{weight_tag}{suffix}/v1"
+                    ),
+                    dtype=dtype,
+                    scheme=scheme,
+                    storage=storage,
+                    features=(
+                        _MOE_SWITCH_LINEAR_FEATURE,
+                        "quantization/mlx-microscaling/v1",
+                    ),
+                    label=(
+                        f"MoE MLX {mode} {weight_tag.upper()} {dtype_label}"
+                    ),
+                    description=(
+                        f"{dtype_label} x and integer expert indices, MLX "
+                        f"{mode} {storage} per-group 3D [experts, "
+                        "out_features, in_features] weight, sparse "
+                        "active-expert float32 dequant/matmul, "
+                        f"{dtype_label} y; no bias"
+                    ),
+                )
+            )
+    return tuple(contracts)
+
+
 def _w8a8_operand(
     record: Mapping[str, Any], label: str
 ) -> tuple[Any, list[str]]:
@@ -2210,6 +2456,7 @@ def _build_builtin_contracts() -> tuple[ExecutableContract, ...]:
                     features=("quantization/kv-cache/v1",),
                     description="quantize new K/V tokens and overwrite a position slice of quantized rank-4 caches",
                 ),
+                *_moe_switch_linear_contracts(),
                 ExecutableContract(
                     id="moe/topk-route-combine/v1",
                     inputs=("hidden_states", "router_logits", "top_k", "norm_topk_prob", "expert_outputs"),

@@ -1391,7 +1391,7 @@ def test_plain_embedding_as_linear_is_captured_as_lmhead(tmp_path) -> None:
 
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 def test_multi_input_quantized_leaf_fails_closed(tmp_path, bits) -> None:
-    class QuantizedSwitchLinear(FakeModule):
+    class UnknownMoEQuant(FakeModule):
         def __init__(self) -> None:
             super().__init__()
             self.bits = bits
@@ -1413,7 +1413,7 @@ def test_multi_input_quantized_leaf_fails_closed(tmp_path, bits) -> None:
             self.forward_calls += 1
             return FakeArray(np.asarray(x, dtype=np.float32))
 
-    switch = QuantizedSwitchLinear()
+    switch = UnknownMoEQuant()
     original_call = type(switch).__dict__["__call__"]
 
     class Model(FakeModule):
@@ -1442,7 +1442,7 @@ def test_multi_input_quantized_leaf_fails_closed(tmp_path, bits) -> None:
 
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 def test_3d_expert_stack_quantized_leaf_fails_closed(tmp_path, bits) -> None:
-    class QuantizedSwitchLinear(FakeModule):
+    class QuantizedLinear(FakeModule):
         def __init__(self) -> None:
             super().__init__()
             self.bits = bits
@@ -1464,7 +1464,7 @@ def test_3d_expert_stack_quantized_leaf_fails_closed(tmp_path, bits) -> None:
             self.forward_calls += 1
             return FakeArray(np.asarray(x, dtype=np.float32))
 
-    switch = QuantizedSwitchLinear()
+    switch = QuantizedLinear()
 
     class Model(FakeModule):
         def __init__(self) -> None:

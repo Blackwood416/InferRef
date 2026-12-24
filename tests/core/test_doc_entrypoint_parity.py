@@ -66,7 +66,7 @@ def test_evaluation_mcp_tool_parity() -> None:
 
 def test_builtin_contract_parity() -> None:
     contract_ids = [contract.id for contract in builtin_contracts()]
-    assert len(contract_ids) >= 39
+    assert len(contract_ids) >= 57
     assert {
         "linear/mlx-affine-w2a16/v1",
         "linear/mlx-affine-w2a16-bf16/v1",
@@ -86,6 +86,24 @@ def test_builtin_contract_parity() -> None:
         "linear/mlx-mxfp8-w8a16-bf16/v1",
         "linear/mlx-nvfp4-w4a16/v1",
         "linear/mlx-nvfp4-w4a16-bf16/v1",
+        "moe/mlx-switch-linear-affine-w2a16/v1",
+        "moe/mlx-switch-linear-affine-w2a16-bf16/v1",
+        "moe/mlx-switch-linear-affine-w3a16/v1",
+        "moe/mlx-switch-linear-affine-w3a16-bf16/v1",
+        "moe/mlx-switch-linear-affine-w4a16/v1",
+        "moe/mlx-switch-linear-affine-w4a16-bf16/v1",
+        "moe/mlx-switch-linear-affine-w5a16/v1",
+        "moe/mlx-switch-linear-affine-w5a16-bf16/v1",
+        "moe/mlx-switch-linear-affine-w6a16/v1",
+        "moe/mlx-switch-linear-affine-w6a16-bf16/v1",
+        "moe/mlx-switch-linear-affine-w8a16/v1",
+        "moe/mlx-switch-linear-affine-w8a16-bf16/v1",
+        "moe/mlx-switch-linear-mxfp4-w4a16/v1",
+        "moe/mlx-switch-linear-mxfp4-w4a16-bf16/v1",
+        "moe/mlx-switch-linear-mxfp8-w8a16/v1",
+        "moe/mlx-switch-linear-mxfp8-w8a16-bf16/v1",
+        "moe/mlx-switch-linear-nvfp4-w4a16/v1",
+        "moe/mlx-switch-linear-nvfp4-w4a16-bf16/v1",
     } <= set(contract_ids)
     corpus_parts = [
         _read("docs/AGENT_WORKFLOW.md"),

@@ -13,11 +13,14 @@ Every patched class is restored in ``finally``. ``mx.eval`` is called at each
 captured boundary (inputs on enter, outputs on exit) so lazy MLX graphs do not
 accumulate.
 
-Automatic leaf quantization recognises ``mlx.nn.QuantizedLinear`` (or a
-duck-typed module with ``bits``/``group_size``/``mode`` plus
-``weight``/``scales``/``biases``) and attaches the MLX affine
-``QuantizationSpec`` descriptor with unpacked logical codes and raw-preserved
-scale/bias tensors. Unsupported configurations fail closed.
+Automatic leaf quantization recognises ``mlx.nn.QuantizedLinear`` and
+``QuantizedSwitchLinear`` (or a duck-typed module with
+``bits``/``group_size``/``mode`` plus ``weight``/``scales``) and attaches the
+MLX affine ``QuantizationSpec`` descriptor with unpacked logical codes and
+raw-preserved scale/bias tensors. ``QuantizedSwitchLinear`` preserves every
+dynamic input (``x``, expert ``indices``, ...) with the 3D ``[E, O, I]``
+weight last; unrecognized multi-input quantized modules and unsupported
+configurations fail closed.
 """
 
 from __future__ import annotations
@@ -96,6 +99,7 @@ LINEAR = "Linear"
 EMBEDDING = "Embedding"
 LMHEAD = "LMHead"
 QUANTIZED_LINEAR = "QuantizedLinear"
+QUANTIZED_SWITCH_LINEAR = "QuantizedSwitchLinear"
 NORM = "Norm"
 
 _STEP_ID = re.compile(r"[A-Za-z0-9_.-]+")
@@ -133,7 +137,7 @@ class _Span:
 
 @dataclass
 class _QuantizedLeaf:
-    """Resolved MLX affine quantization for one ``QuantizedLinear`` leaf."""
+    """Resolved MLX affine quantization for one quantized leaf module."""
 
     weight_id: int
     bias_id: int | None
@@ -222,7 +226,8 @@ def compile_mlx_step_trace(
     if not capture.operators:
         raise HierarchicalTraceError(
             "step trace recorded no leaf module operators; ensure the model has "
-            "recognized leaf modules such as Linear/QuantizedLinear/Embedding/*Norm"
+            "recognized leaf modules such as Linear/QuantizedLinear/"
+            "QuantizedSwitchLinear/Embedding/*Norm"
         )
     output_id = table.intern_array(result, role="output")
     graph_outputs = [GraphIO(name=output_name, value=TensorRef(output_id))]
@@ -392,11 +397,15 @@ def _safe_getattr(module: Any, name: str) -> Any:
 
 def _looks_quantized(module: Any) -> bool:
     class_name = type(module).__name__
-    if class_name in (QUANTIZED_LINEAR, "QuantizedEmbedding"):
+    if class_name in (
+        QUANTIZED_LINEAR,
+        "QuantizedEmbedding",
+        QUANTIZED_SWITCH_LINEAR,
+    ):
         return True
     return all(
         _safe_getattr(module, name) is not None
-        for name in ("bits", "group_size", "mode", "weight", "scales", "biases")
+        for name in ("bits", "group_size", "mode", "weight", "scales")
     )
 
 
@@ -405,6 +414,8 @@ def _leaf_kind(path: str, module: Any, include_leaf_quantization: bool) -> str |
     leaf_name = path.rsplit(".", 1)[-1] if path else ""
     if class_name == QUANTIZED_LINEAR:
         return QUANTIZED_LINEAR
+    if class_name == QUANTIZED_SWITCH_LINEAR:
+        return QUANTIZED_SWITCH_LINEAR
     if class_name == "QuantizedEmbedding":
         return EMBEDDING
     if include_leaf_quantization and _looks_quantized(module):
@@ -496,8 +507,8 @@ def _select_modules(
     if not layer_paths and len(selections) == 1 and selections[0].leaf_kind is None:
         raise HierarchicalTraceError(
             "model has no selected modules to trace; expected at least one "
-            "Linear/QuantizedLinear/Embedding/*Norm/lm_head/projection leaf or "
-            "a layers.<i> block"
+            "Linear/QuantizedLinear/QuantizedSwitchLinear/Embedding/*Norm/"
+            "lm_head/projection leaf or a layers.<i> block"
         )
     return selections
 
@@ -701,7 +712,8 @@ class _StepCapture:
             for array in input_arrays:
                 input_ids.append(self.table.intern_array(array, role="activation"))
             if (
-                selection.leaf_kind in (QUANTIZED_LINEAR, EMBEDDING)
+                selection.leaf_kind
+                in (QUANTIZED_LINEAR, QUANTIZED_SWITCH_LINEAR, EMBEDDING)
                 and self.include_leaf_quantization
                 and _looks_quantized(module)
             ):
@@ -771,22 +783,33 @@ class _StepCapture:
         op_index = len(self.operators)
         keyword_args: dict[str, Any] = {}
         if frame.quant is not None:
-            if not frame.input_ids:
-                raise HierarchicalTraceError(
-                    f"quantized leaf {selection.path!r} received no tensor input"
+            if selection.leaf_kind == QUANTIZED_SWITCH_LINEAR:
+                if len(frame.input_ids) < 2:
+                    raise HierarchicalTraceError(
+                        f"QuantizedSwitchLinear leaf {selection.path!r} "
+                        f"received {len(frame.input_ids)} tensor input(s); "
+                        "expected at least 2 (x and expert indices)"
+                    )
+                positional = (
+                    *(TensorRef(vid) for vid in frame.input_ids),
+                    TensorRef(frame.quant.weight_id),
                 )
-            if len(frame.input_ids) != 1:
-                raise HierarchicalTraceError(
-                    f"quantized leaf {selection.path!r} received "
-                    f"{len(frame.input_ids)} tensor inputs; multi-input quantized "
-                    "modules (such as MoE QuantizedSwitchLinear / "
-                    "QuantizedGatherMM) are not yet supported as QuantizedLinear "
-                    "leaves"
+            else:
+                if not frame.input_ids:
+                    raise HierarchicalTraceError(
+                        f"quantized leaf {selection.path!r} received no tensor input"
+                    )
+                if len(frame.input_ids) != 1:
+                    raise HierarchicalTraceError(
+                        f"quantized leaf {selection.path!r} received "
+                        f"{len(frame.input_ids)} tensor inputs; multi-input "
+                        "quantized modules are only supported for "
+                        "QuantizedSwitchLinear leaves"
+                    )
+                positional = (
+                    TensorRef(frame.input_ids[0]),
+                    TensorRef(frame.quant.weight_id),
                 )
-            positional = (
-                TensorRef(frame.input_ids[0]),
-                TensorRef(frame.quant.weight_id),
-            )
             if frame.quant.bias_id is not None:
                 keyword_args["bias"] = TensorRef(frame.quant.bias_id)
         else:
@@ -876,7 +899,13 @@ def _prepare_quantized_leaf(
                 f"quantized leaf {label!r}: weight logical shape "
                 f"{packed_logical_shape} must be rank 2 (2D) "
                 "[out_features, in_features]; multi-expert/MoE quantized "
-                "leaves are not yet supported"
+                "leaves require QuantizedSwitchLinear"
+            )
+        if leaf_kind == QUANTIZED_SWITCH_LINEAR and len(packed_logical_shape) != 3:
+            raise HierarchicalTraceError(
+                f"quantized leaf {label!r}: weight logical shape "
+                f"{packed_logical_shape} must be rank 3 (3D) "
+                "[experts, out_features, in_features] for QuantizedSwitchLinear"
             )
     try:
         codes = unpack_mlx_uint32_weight(weight_np, bits=bits)
@@ -889,7 +918,13 @@ def _prepare_quantized_leaf(
         raise HierarchicalTraceError(
             f"quantized leaf {label!r}: weight logical shape {logical_shape} must "
             "be rank 2 (2D) [out_features, in_features]; multi-expert/MoE "
-            "quantized leaves are not yet supported"
+            "quantized leaves require QuantizedSwitchLinear"
+        )
+    if leaf_kind == QUANTIZED_SWITCH_LINEAR and len(logical_shape) != 3:
+        raise HierarchicalTraceError(
+            f"quantized leaf {label!r}: weight logical shape {logical_shape} must "
+            "be rank 3 (3D) [experts, out_features, in_features] for "
+            "QuantizedSwitchLinear"
         )
     if not logical_shape or logical_shape[-1] % group_size != 0:
         raise HierarchicalTraceError(
