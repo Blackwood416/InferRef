@@ -15,7 +15,11 @@ from inferref.compare.compare import compare_tensors
 from inferref.compare.tolerance import TolerancePolicy
 from inferref.ir.dtypes import FLOAT8_DTYPES
 from inferref.tensor import codec, float8_bytes_to_float32
-from inferref.tensor.dtype_numpy import inferref_dtype_for_numpy, is_carried_as_raw
+from inferref.tensor.dtype_numpy import (
+    _FLOAT8_TABLES,
+    inferref_dtype_for_numpy,
+    is_carried_as_raw,
+)
 
 
 def expected_values(dtype):
@@ -140,3 +144,82 @@ def test_fp8_malformed_payload_rejected(dtype, tmp_path):
     path.write_bytes(malformed)
     with pytest.raises(codec.IRTensorError, match="payload_nbytes"):
         codec.read_header(path)
+
+
+@pytest.mark.parametrize("dtype", sorted(FLOAT8_DTYPES))
+def test_lookup_table_bit_parity_and_shapes(dtype):
+    table = _FLOAT8_TABLES[dtype]
+    assert table.shape == (256,)
+    assert table.dtype == np.float32
+    assert not table.flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        table[0] = 1.0
+
+    raw = np.arange(256, dtype=np.uint8)
+    decoded = float8_bytes_to_float32(raw, dtype)
+    expected = expected_values(dtype)
+
+    assert isinstance(decoded, np.ndarray)
+    assert decoded.dtype == np.float32
+    assert decoded.shape == (256,)
+    # Compare exact IEEE-754 float32 bit patterns across all 256 codes.
+    decoded_u32 = decoded.view(np.uint32)
+    expected_u32 = expected.view(np.uint32)
+    np.testing.assert_array_equal(decoded_u32, expected_u32)
+
+    # Explicit bit checks for +0.0, -0.0, subnormals, infinities, and NaNs.
+    assert decoded_u32[0x00] == np.uint32(0x00000000)
+    assert decoded_u32[0x80] == np.uint32(0x80000000)
+    if dtype == "float8_e4m3fn":
+        # Subnormals: 1/512 .. 7/512 and their negatives.
+        np.testing.assert_array_equal(
+            decoded[0x01:0x08], np.arange(1, 8, dtype=np.float32) / np.float32(512.0)
+        )
+        np.testing.assert_array_equal(
+            decoded[0x81:0x88], -np.arange(1, 8, dtype=np.float32) / np.float32(512.0)
+        )
+        assert not np.any(np.isinf(decoded))
+        assert decoded_u32[0x7F] == np.uint32(0x7FC00000)
+        assert decoded_u32[0xFF] == np.uint32(0xFFC00000)
+    else:
+        # Subnormals: 1/65536 .. 3/65536 and their negatives.
+        np.testing.assert_array_equal(
+            decoded[0x01:0x04], np.arange(1, 4, dtype=np.float32) / np.float32(65536.0)
+        )
+        np.testing.assert_array_equal(
+            decoded[0x81:0x84], -np.arange(1, 4, dtype=np.float32) / np.float32(65536.0)
+        )
+        assert decoded_u32[0x7C] == np.uint32(0x7F800000)
+        assert decoded_u32[0xFC] == np.uint32(0xFF800000)
+        np.testing.assert_array_equal(
+            decoded_u32[0x7D:0x80], np.full(3, 0x7FC00000, dtype=np.uint32)
+        )
+        np.testing.assert_array_equal(
+            decoded_u32[0xFD:0x100], np.full(3, 0xFFC00000, dtype=np.uint32)
+        )
+
+    # 0D scalar arrays must return a 0D float32 np.ndarray with exact bit parity.
+    for code in (0x00, 0x01, 0x38, 0x7C, 0x7F, 0x80, 0xFC, 0xFF):
+        scalar_out = float8_bytes_to_float32(np.array(code, dtype=np.uint8), dtype)
+        assert isinstance(scalar_out, np.ndarray)
+        assert scalar_out.dtype == np.float32
+        assert scalar_out.shape == ()
+        assert scalar_out.view(np.uint32) == expected_u32[code]
+
+    # Empty arrays preserve exact shape and dtype.
+    for shape in ((0,), (0, 3), (3, 0, 2)):
+        empty_out = float8_bytes_to_float32(np.zeros(shape, dtype=np.uint8), dtype)
+        assert isinstance(empty_out, np.ndarray)
+        assert empty_out.dtype == np.float32
+        assert empty_out.shape == shape
+
+    # Non-contiguous strided slices decode with exact bit parity and matching shape.
+    strided = raw.reshape(16, 16)[::-2, 1::3]
+    assert not strided.flags.c_contiguous
+    strided_out = float8_bytes_to_float32(strided, dtype)
+    assert isinstance(strided_out, np.ndarray)
+    assert strided_out.dtype == np.float32
+    assert strided_out.shape == strided.shape
+    np.testing.assert_array_equal(
+        strided_out.view(np.uint32), expected_u32.reshape(16, 16)[::-2, 1::3]
+    )
