@@ -17,7 +17,7 @@ Two comparison modes:
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -520,6 +520,16 @@ def compare_testcase(
         return report
 
     # Case B: Per-role execution
+    quantization_param_paths: dict[int, Path] = {
+        entry["value_id"]: resolve_contained_path(
+            testcase_dir,
+            entry["payload"],
+            kind="quantization parameter",
+        )
+        for entry in manifest.get("quantization_parameters", [])
+    }
+    quantization_param_cache: dict[int, TensorView] = {}
+
     for output in manifest_outputs:
         name = output.get("name", "output")
         value_id = output.get("value_id")
@@ -606,45 +616,52 @@ def compare_testcase(
             else:
                 role_policy = resolved_policy
 
-            comparison = _compare_one_file(
-                name,
-                reference_path,
-                actual_path,
-                policy=role_policy,
-                ignore_stride=role_ignore_stride,
-                strict_layout=role_strict_layout,
-                value_id=value_id,
-                group_size=(
-                    output["quantization"].get("group_size")
-                    if isinstance(output.get("quantization"), dict)
-                    else None
-                ),
-            )
             if "quantization" in output:
-                from dataclasses import replace
-
                 from inferref.quantization.reference import dequantize
                 from inferref.quantization.spec import QuantizationSpec
 
                 try:
-                    parameters = {entry["value_id"]: codec.read(resolve_contained_path(
-                        testcase_dir, entry["payload"], kind="quantization parameter"))
-                        for entry in manifest.get("quantization_parameters", [])}
+                    spec = QuantizationSpec.from_dict(output["quantization"])
+                    parameters: dict[int, TensorView] = {}
+                    for dep_id in spec.dependencies:
+                        if dep_id not in quantization_param_cache:
+                            param_path = quantization_param_paths.get(dep_id)
+                            if param_path is None:
+                                raise ValueError(
+                                    f"missing quantization parameter value ID {dep_id}"
+                                )
+                            quantization_param_cache[dep_id] = codec.read(param_path)
+                        parameters[dep_id] = quantization_param_cache[dep_id]
                     reference = codec.read(reference_path)
-                    decoded = dequantize(reference, QuantizationSpec.from_dict(output["quantization"]), values=parameters)
-                    comparison = compare_tensors(name, replace(reference, dtype="float32", data=decoded),
-                                                 codec.read(actual_path), policy=role_policy,
-                                                 ignore_stride=role_ignore_stride, strict_layout=role_strict_layout,
-                                                 group_size=(
-                                                     output["quantization"].get("group_size")
-                                                     if isinstance(output.get("quantization"), dict)
-                                                     else None
-                                                 ))
+                    decoded = dequantize(reference, spec, values=parameters)
+                    actual = codec.read(actual_path)
+                    comparison = compare_tensors(
+                        name,
+                        replace(reference, dtype="float32", data=decoded),
+                        actual,
+                        policy=role_policy,
+                        ignore_stride=role_ignore_stride,
+                        strict_layout=role_strict_layout,
+                        group_size=spec.group_size,
+                    )
                 except (ValueError, OSError, TypeError) as exc:
-                    comparison = TensorComparison(name=name, status=STATUS_ERROR, message=str(exc))
+                    comparison = TensorComparison(
+                        name=name, status=STATUS_ERROR, message=str(exc)
+                    )
                 comparison.comparison_domain = "dequantized_reference_vs_float32_output"
-            elif manifest.get("quantization_parameters") and output.get("dtype") in {"float16", "float32"}:
-                comparison.comparison_domain = f"{output['dtype']}_kernel_output"
+            else:
+                comparison = _compare_one_file(
+                    name,
+                    reference_path,
+                    actual_path,
+                    policy=role_policy,
+                    ignore_stride=role_ignore_stride,
+                    strict_layout=role_strict_layout,
+                    value_id=value_id,
+                    group_size=None,
+                )
+                if manifest.get("quantization_parameters") and output.get("dtype") in {"float16", "float32"}:
+                    comparison.comparison_domain = f"{output['dtype']}_kernel_output"
 
         _annotate_from_testcase(comparison, output)
         report.comparisons.append(comparison)
