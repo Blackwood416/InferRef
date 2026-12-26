@@ -8,6 +8,7 @@ order fixed by the 0.13 specification (section 9.4).
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -100,24 +101,66 @@ def _entry(
     }
 
 
+def _correlation_centered(
+    x_centered: np.ndarray, x_norm: float, y: np.ndarray
+) -> float | None:
+    if x_norm <= 1e-15 or y.size < 2:
+        return None
+    y_centered = y - y.mean()
+    y_flat = y_centered.reshape(-1)
+    y_norm = float(np.linalg.norm(y_flat))
+    if y_norm <= 1e-15:
+        return None
+    value = float(np.dot(x_centered, y_flat) / (x_norm * y_norm))
+    return max(-1.0, min(1.0, value))
+
+
+def _correlation_prefiltered(first: np.ndarray, second: np.ndarray) -> float | None:
+    if first.size < 2 or second.size < 2:
+        return None
+    x_centered = first - first.mean()
+    x_flat = x_centered.reshape(-1)
+    x_norm = float(np.linalg.norm(x_flat))
+    return _correlation_centered(x_flat, x_norm, second)
+
+
+def _correlation_centered_signed_split(
+    x_pos: np.ndarray,
+    x_neg: np.ndarray,
+    x_norm: float,
+    r_pos: np.ndarray,
+    r_neg: np.ndarray,
+) -> float | None:
+    total = r_pos.size + r_neg.size
+    if x_norm <= 1e-15 or total < 2:
+        return None
+    y_mean = float(r_pos.sum() - r_neg.sum()) / total
+    pos_c = r_pos - y_mean
+    pos_norm = float(np.linalg.norm(pos_c.reshape(-1)))
+    pos_c *= x_pos
+    dot_pos = float(pos_c.sum())
+    neg_c = r_neg + y_mean
+    neg_norm = float(np.linalg.norm(neg_c.reshape(-1)))
+    neg_c *= x_neg
+    dot_neg = float(neg_c.sum())
+    y_norm = math.hypot(pos_norm, neg_norm)
+    if y_norm <= 1e-15:
+        return None
+    value = (dot_pos - dot_neg) / (x_norm * y_norm)
+    return max(-1.0, min(1.0, value))
+
+
 def _correlation(first: np.ndarray, second: np.ndarray) -> float | None:
     if first.size < 2 or second.size < 2:
         return None
     x = first.astype(np.float64, copy=False).reshape(-1)
     y = second.astype(np.float64, copy=False).reshape(-1)
     mask = np.isfinite(x) & np.isfinite(y)
+    if bool(mask.all()):
+        return _correlation_prefiltered(x, y)
     if int(mask.sum()) < 2:
         return None
-    x = x[mask]
-    y = y[mask]
-    x_centered = x - x.mean()
-    y_centered = y - y.mean()
-    x_norm = float(np.linalg.norm(x_centered))
-    y_norm = float(np.linalg.norm(y_centered))
-    if x_norm <= 1e-15 or y_norm <= 1e-15:
-        return None
-    value = float(np.dot(x_centered, y_centered) / (x_norm * y_norm))
-    return max(-1.0, min(1.0, value))
+    return _correlation_prefiltered(x[mask], y[mask])
 
 
 def _detect_nan_inf(
@@ -157,13 +200,40 @@ def _detect_nan_inf(
 def _detect_sign_inversion(
     reference: np.ndarray, actual: np.ndarray
 ) -> dict[str, Any] | None:
-    finite = np.isfinite(reference) & np.isfinite(actual)
-    finite_count = int(finite.sum())
-    if finite_count < 2:
+    if reference.size < 2:
         return None
-    reference_finite = reference[finite]
-    actual_finite = actual[finite]
-    plain = _correlation(actual_finite, reference_finite)
+    reference = np.asarray(reference, dtype=np.float64)
+    actual = np.asarray(actual, dtype=np.float64)
+
+    finite_ref = np.isfinite(reference)
+    finite_act = np.isfinite(actual)
+    all_finite = bool(finite_ref.all()) and bool(finite_act.all())
+    if all_finite:
+        finite: np.ndarray | None = None
+        finite_count = int(reference.size)
+        x_centered = actual - actual.mean()
+        x_centered_flat = x_centered.reshape(-1)
+        x_norm = float(np.linalg.norm(x_centered_flat))
+        if x_norm <= 1e-15:
+            return None
+        plain = _correlation_centered(
+            x_centered_flat, x_norm, reference.reshape(-1)
+        )
+        reference_finite: np.ndarray | None = None
+    else:
+        finite = finite_ref & finite_act
+        finite_count = int(finite.sum())
+        if finite_count < 2:
+            return None
+        reference_finite = reference[finite]
+        actual_finite = actual[finite]
+        x_centered = actual_finite - actual_finite.mean()
+        x_centered_flat = x_centered
+        x_norm = float(np.linalg.norm(x_centered_flat))
+        if x_norm <= 1e-15:
+            return None
+        plain = _correlation_centered(x_centered_flat, x_norm, reference_finite)
+
     if plain is not None and plain <= -_SIGN_CORRELATION_THRESHOLD:
         return _entry(
             "sign_inversion",
@@ -180,26 +250,35 @@ def _detect_sign_inversion(
     last = int(reference.shape[-1])
     if last < 2:
         return None
-    shape = (1,) * (reference.ndim - 1) + (last,)
     if last % 2 == 0:
         half = last // 2
-        half_pattern = np.ones(last, dtype=np.float64)
-        half_pattern[half:] = -1.0
-        signed_reference = reference * half_pattern.reshape(shape)
-        plus = _correlation(actual[finite], signed_reference[finite])
-        minus = _correlation(actual[finite], -signed_reference[finite])
+        if all_finite:
+            plus = _correlation_centered_signed_split(
+                x_centered[..., :half],
+                x_centered[..., half:],
+                x_norm,
+                reference[..., :half],
+                reference[..., half:],
+            )
+            finite_cols: np.ndarray | None = None
+        else:
+            assert finite is not None and reference_finite is not None
+            finite_cols = np.flatnonzero(finite) % last
+            signed_reference = np.where(
+                finite_cols < half, reference_finite, -reference_finite
+            )
+            plus = _correlation_centered(
+                x_centered_flat, x_norm, signed_reference
+            )
         best: float | None = None
         description = ""
-        if plus is not None and plus >= _SIGN_CORRELATION_THRESHOLD:
-            best = plus
-            description = "first_half_positive_second_half_negative"
-        if (
-            minus is not None
-            and minus >= _SIGN_CORRELATION_THRESHOLD
-            and (best is None or minus > best)
-        ):
-            best = minus
-            description = "first_half_negative_second_half_positive"
+        if plus is not None:
+            if plus >= _SIGN_CORRELATION_THRESHOLD:
+                best = plus
+                description = "first_half_positive_second_half_negative"
+            elif -plus >= _SIGN_CORRELATION_THRESHOLD:
+                best = -plus
+                description = "first_half_negative_second_half_positive"
         if best is not None and (plain is None or best > plain + 0.05):
             return _entry(
                 "sign_inversion",
@@ -213,22 +292,31 @@ def _detect_sign_inversion(
                 },
             )
 
-        alternating = np.where(np.arange(last) % 2 == 0, 1.0, -1.0)
-        signed_alternating = reference * alternating.reshape(shape)
-        plus = _correlation(actual[finite], signed_alternating[finite])
-        minus = _correlation(actual[finite], -signed_alternating[finite])
+        if all_finite:
+            plus = _correlation_centered_signed_split(
+                x_centered[..., 0::2],
+                x_centered[..., 1::2],
+                x_norm,
+                reference[..., 0::2],
+                reference[..., 1::2],
+            )
+        else:
+            assert finite_cols is not None and reference_finite is not None
+            signed_alternating = np.where(
+                (finite_cols & 1) == 0, reference_finite, -reference_finite
+            )
+            plus = _correlation_centered(
+                x_centered_flat, x_norm, signed_alternating
+            )
         best = None
         description = ""
-        if plus is not None and plus >= _SIGN_CORRELATION_THRESHOLD:
-            best = plus
-            description = "even_positive_odd_negative"
-        if (
-            minus is not None
-            and minus >= _SIGN_CORRELATION_THRESHOLD
-            and (best is None or minus > best)
-        ):
-            best = minus
-            description = "even_negative_odd_positive"
+        if plus is not None:
+            if plus >= _SIGN_CORRELATION_THRESHOLD:
+                best = plus
+                description = "even_positive_odd_negative"
+            elif -plus >= _SIGN_CORRELATION_THRESHOLD:
+                best = -plus
+                description = "even_negative_odd_positive"
         if best is not None and (plain is None or best > plain + 0.05):
             return _entry(
                 "sign_inversion",
@@ -245,15 +333,38 @@ def _detect_sign_inversion(
         second_reference = reference[..., half:]
         first_actual = actual[..., :half]
         second_actual = actual[..., half:]
-        first_mask = finite[..., :half]
-        second_mask = finite[..., half:]
-        cross_mask = first_mask & second_mask
-        cross_first = _correlation(
-            first_actual[cross_mask], second_reference[cross_mask]
-        )
-        cross_second = _correlation(
-            second_actual[cross_mask], first_reference[cross_mask]
-        )
+        if all_finite:
+            cross_first = _correlation_prefiltered(
+                first_actual, second_reference
+            )
+            if (
+                cross_first is not None
+                and abs(cross_first) >= _HALF_SWAP_CORRELATION_THRESHOLD
+            ):
+                cross_second = _correlation_prefiltered(
+                    second_actual, first_reference
+                )
+            else:
+                cross_second = None
+        else:
+            assert finite is not None
+            cross_mask = finite[..., :half] & finite[..., half:]
+            if int(cross_mask.sum()) >= 2:
+                cross_first = _correlation_prefiltered(
+                    first_actual[cross_mask], second_reference[cross_mask]
+                )
+                if (
+                    cross_first is not None
+                    and abs(cross_first) >= _HALF_SWAP_CORRELATION_THRESHOLD
+                ):
+                    cross_second = _correlation_prefiltered(
+                        second_actual[cross_mask], first_reference[cross_mask]
+                    )
+                else:
+                    cross_second = None
+            else:
+                cross_first = None
+                cross_second = None
         if cross_first is not None and cross_second is not None:
             opposite = (
                 cross_first >= _HALF_SWAP_CORRELATION_THRESHOLD
