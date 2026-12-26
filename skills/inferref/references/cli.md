@@ -30,6 +30,9 @@ differences unless `--first-failure` is passed.
 - `inferref analyze <trace> [--top <n>] [--json]` - summarise operator and region
   coverage.
 - `inferref validate <trace> [--json]` - check Trace IR invariants.
+- `inferref export <trace> [-o|--output <file>]` - export a trace as a single
+  JSON document (always emits JSON; writes to stdout unless `-o`/`--output` is
+  passed).
 
 ## Regions
 
@@ -67,6 +70,14 @@ and `suite run`. The default comparator is `tensor/numeric/v1`.
 `diagnostic_fingerprints` on failing numeric comparisons in full mode. Each
 fingerprint carries `pattern_id`, `confidence`, `root_cause_class`, and
 `evidence`; `status_only` evaluation responses omit the field entirely.
+
+## Adapters
+
+- `inferref adapter scaffold <testcase> [--language cpp] [-o|--output <dir>] [--runtime-bridge] [--json]` -
+  generate a compilable adapter project from one standalone testcase
+  (`--language` defaults to `cpp`, `-o`/`--output` defaults to `adapter/`, and
+  `--runtime-bridge` generates a runtime bridge delegating to a `DebugInvoke`
+  callback instead of `RunYourEngine`).
 
 ## Python-only MLX workflows
 
@@ -183,6 +194,11 @@ resulting trace or testcase into the normal CLI/alignment flow.
 - `inferref suite report <suite-run.json> --output <report.html> [--json]`.
 
 ## Alignment Orchestrator
+
+`inferref alignment` is a top-level alias for `inferref align` with the same
+subcommands and flags (for example, `inferref alignment init` and
+`inferref alignment status`). The same subcommand tree is also available under
+`inferref agent align` and `inferref agent alignment`.
 
 - `inferref align init <trace> <adapter> [--dir <dir>] [--name <id>] [--scenario <dir>] [--force] [--json]` -
   initialize an alignment session atomically; `--scenario` creates a 2D

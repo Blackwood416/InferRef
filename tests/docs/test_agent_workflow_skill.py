@@ -204,3 +204,151 @@ def test_script_runs_without_site_packages() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "OK: agent workflow checks passed" in result.stdout
+
+
+def _valid_repo(tmp_path: Path, guide: str) -> Path:
+    repo = _tree(tmp_path)
+    _write(repo, "docs/AGENT_WORKFLOW.md", guide)
+    _write(repo, "skills/inferref/SKILL.md", MINIMAL_SKILL)
+    _write(repo, "skills/inferref/agents/openai.yaml", "name: inferref\n")
+    return repo
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_error"),
+    [
+        (
+            "inferref adapter bogus_subcmd",
+            "unknown CLI subcommand: inferref adapter bogus_subcmd",
+        ),
+        (
+            "inferref alignment bogus_subcmd",
+            "unknown CLI subcommand: inferref alignment bogus_subcmd",
+        ),
+        (
+            "inferref agent align bogus_subcmd",
+            "unknown CLI subcommand: inferref agent align bogus_subcmd",
+        ),
+        (
+            "inferref agent alignment bogus_subcmd",
+            "unknown CLI subcommand: inferref agent alignment bogus_subcmd",
+        ),
+    ],
+)
+def test_check_rejects_bogus_nested_subcommands(
+    tmp_path: Path,
+    cli_metadata: object,
+    command: str,
+    expected_error: str,
+) -> None:
+    repo = _valid_repo(tmp_path, f"```bash\n{command}\n```\n")
+    result = _run(repo, cli_metadata)
+    assert result.returncode == 1
+    assert expected_error in result.stderr
+
+
+def test_check_accepts_valid_recursive_commands_and_group_help(
+    tmp_path: Path, cli_metadata: object
+) -> None:
+    guide = """# Workflow guide
+
+```bash
+inferref adapter --help
+inferref adapter scaffold testcase/ --language cpp -o adapter/ --runtime-bridge --json
+inferref alignment init trace/ adapter.json --dir alignment/ --json
+inferref agent align init trace/ adapter.json --dir alignment/ --json
+inferref agent alignment status alignment/ --json
+inferref export trace/ -o trace.json
+inferref align note session boundary category text --author tester --json
+```
+"""
+    repo = _valid_repo(tmp_path, guide)
+    result = _run(repo, cli_metadata)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_error"),
+    [
+        (
+            "inferref adapter scaffold testcase/ --bogus-flag",
+            "unknown flag '--bogus-flag' for inferref adapter scaffold",
+        ),
+        (
+            "inferref agent align init trace/ adapter.json --bogus-flag",
+            "unknown flag '--bogus-flag' for inferref agent align init",
+        ),
+        (
+            "inferref export trace/ --json",
+            "unknown flag '--json' for inferref export",
+        ),
+        (
+            "inferref adapter --bogus-flag",
+            "unknown flag '--bogus-flag' for inferref adapter",
+        ),
+    ],
+)
+def test_check_rejects_unknown_flags_for_recursive_commands(
+    tmp_path: Path,
+    cli_metadata: object,
+    command: str,
+    expected_error: str,
+) -> None:
+    repo = _valid_repo(tmp_path, f"```bash\n{command}\n```\n")
+    result = _run(repo, cli_metadata)
+    assert result.returncode == 1
+    assert expected_error in result.stderr
+
+
+def test_check_does_not_bleed_flags_across_non_continuation_lines(
+    tmp_path: Path, cli_metadata: object
+) -> None:
+    guide = """# Workflow guide
+
+```bash
+inferref doctor --json
+python examples/engine_sim/rope_numpy.py repro/rope --output engine-bad/ --inject-bug
+```
+"""
+    repo = _valid_repo(tmp_path, guide)
+    result = _run(repo, cli_metadata)
+    assert result.returncode == 0, result.stderr
+
+
+def test_check_scopes_shell_continuations_for_bash_and_powershell(
+    tmp_path: Path, cli_metadata: object
+) -> None:
+    valid_guide = """# Workflow guide
+
+```bash
+inferref adapter scaffold testcase/ \\
+  --language cpp \\
+  --runtime-bridge --json
+python helper.py --unrelated-flag
+```
+
+```powershell
+inferref agent align init trace/ adapter.json `
+  --dir alignment/ `
+  --json
+python helper.py --another-unrelated-flag
+```
+"""
+    repo = _valid_repo(tmp_path / "valid", valid_guide)
+    result = _run(repo, cli_metadata)
+    assert result.returncode == 0, result.stderr
+
+    invalid_guide = """# Workflow guide
+
+```powershell
+inferref adapter scaffold testcase/ `
+  --bogus-continuation-flag
+```
+"""
+    bad_repo = _valid_repo(tmp_path / "invalid", invalid_guide)
+    bad_result = _run(bad_repo, cli_metadata)
+    assert bad_result.returncode == 1
+    assert (
+        "unknown flag '--bogus-continuation-flag' for inferref adapter scaffold"
+        in bad_result.stderr
+    )
