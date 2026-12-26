@@ -30,6 +30,7 @@ from inferref.alignment.hashing import (
 )
 from inferref.alignment.schema import (
     BOUNDARY_STATES,
+    SESSION_STATUSES,
     AlignmentEvent,
     AlignmentSchemaError,
     AlignmentSnapshot,
@@ -108,6 +109,50 @@ def _read_json(path: Path, kind: str) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise _json_error(kind, path, exc) from exc
+
+
+def _read_last_non_empty_line(path: Path, *, chunk_size: int = 4096) -> str | None:
+    """Read the final non-empty UTF-8 line of a file by seeking backward in binary chunks."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    with open(path, "rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        remaining = stream.tell()
+        if remaining == 0:
+            return None
+
+        pending_parts: list[bytes] = []
+        while remaining > 0:
+            read_size = min(chunk_size, remaining)
+            remaining -= read_size
+            stream.seek(remaining)
+            chunk = stream.read(read_size)
+
+            if b"\n" not in chunk and remaining > 0:
+                pending_parts.append(chunk)
+                continue
+
+            if pending_parts:
+                pending_parts.append(chunk)
+                pending_parts.reverse()
+                block = b"".join(pending_parts)
+                pending_parts.clear()
+            else:
+                block = chunk
+
+            lines = block.split(b"\n")
+            start_idx = 0 if remaining == 0 else 1
+            for idx in range(len(lines) - 1, start_idx - 1, -1):
+                raw_line = lines[idx]
+                if raw_line.strip():
+                    decoded = raw_line.decode("utf-8").strip()
+                    if decoded:
+                        return decoded
+
+            if lines[0]:
+                pending_parts.append(lines[0])
+
+    return None
 
 
 def _fsync_file(path: Path) -> None:
@@ -932,17 +977,13 @@ class AlignmentStore:
         # 1. Check events.jsonl on disk
         if self.events_path.exists():
             disk_last_seq = 0
-            with open(self.events_path, "r", encoding="utf-8") as f:
-                lines = f.readlines()
-            for line in reversed(lines):
-                line = line.strip()
-                if line:
-                    try:
-                        disk_ev = json.loads(line)
-                        disk_last_seq = int(disk_ev.get("seq", 0))
-                    except Exception:
-                        pass
-                    break
+            last_line = _read_last_non_empty_line(self.events_path)
+            if last_line:
+                try:
+                    disk_ev = json.loads(last_line)
+                    disk_last_seq = int(disk_ev.get("seq", 0))
+                except Exception:
+                    pass
             if disk_last_seq != memory_last_seq:
                 raise AlignmentConflictError(
                     f"session disk event seq ({disk_last_seq}) does not match in-memory seq ({memory_last_seq}); writer is stale"
@@ -1100,11 +1141,11 @@ class AlignmentStore:
         _same_or_stale_digest(actual_run, run_record["sha256"], what=f"evidence {evidence.id} run record")
 
     @staticmethod
-    def _apply_event(snapshot: AlignmentSnapshot, event: AlignmentEvent) -> AlignmentSnapshot:
-        result = copy.deepcopy(snapshot)
-        data = dict(event.data)
-        result.last_event_seq = event.seq
-        result.updated_at = event.timestamp
+    def _apply_event_in_place(snapshot: AlignmentSnapshot, event: AlignmentEvent) -> None:
+        """Apply one event to a working snapshot in place without full validation."""
+        data = event.data
+        snapshot.last_event_seq = event.seq
+        snapshot.updated_at = event.timestamp
         if event.event in {
             "boundary_verified",
             "boundary_failed",
@@ -1120,7 +1161,7 @@ class AlignmentStore:
                 "boundary_failed": "failing",
                 "boundary_unsupported": "unsupported",
             }[event.event]
-            previous = result.boundaries.get(boundary, {})
+            previous = snapshot.boundaries.get(boundary, {})
             if not isinstance(previous, dict):
                 raise AlignmentIntegrityError(f"boundary aggregate {boundary!r} is not an object")
             updated = dict(previous)
@@ -1137,12 +1178,12 @@ class AlignmentStore:
             metadata = data.get("boundary_metadata")
             if isinstance(metadata, Mapping):
                 updated.update(copy.deepcopy(dict(metadata)))
-            result.boundaries[boundary] = updated
-            result.status = str(data.get("session_status", "aligning"))
+            snapshot.boundaries[boundary] = updated
+            snapshot.status = str(data.get("session_status", "aligning"))
         elif event.event == "execution_error":
             boundary = data.get("boundary")
             if isinstance(boundary, str) and boundary:
-                previous = result.boundaries.get(boundary, {})
+                previous = snapshot.boundaries.get(boundary, {})
                 if not isinstance(previous, dict):
                     raise AlignmentIntegrityError(f"boundary aggregate {boundary!r} is not an object")
                 updated = dict(previous)
@@ -1153,35 +1194,56 @@ class AlignmentStore:
                 metadata = data.get("boundary_metadata")
                 if isinstance(metadata, Mapping):
                     updated.update(copy.deepcopy(dict(metadata)))
-                result.boundaries[boundary] = updated
-            result.status = str(data.get("session_status", "blocked"))
+                snapshot.boundaries[boundary] = updated
+            snapshot.status = str(data.get("session_status", "blocked"))
         elif event.event == "session_verified":
-            result.status = "verified"
+            snapshot.status = "verified"
         elif event.event == "failure_domain_changed":
             if isinstance(data.get("classification"), dict):
-                result.classification = copy.deepcopy(data["classification"])
+                snapshot.classification = copy.deepcopy(data["classification"])
         elif event.event == "first_divergence_changed":
             if isinstance(data.get("narrowing"), dict):
-                result.narrowing = copy.deepcopy(data["narrowing"])
+                snapshot.narrowing = copy.deepcopy(data["narrowing"])
         elif event.event == "note_recorded" and isinstance(data.get("metrics"), dict):
             # Notes are evidence of workflow activity; they do not imply a
             # numerical status. Metrics supplied by a higher-level worker are
             # copied verbatim.
-            result.metrics = copy.deepcopy(data["metrics"])
+            snapshot.metrics = copy.deepcopy(data["metrics"])
         if isinstance(data.get("boundary_states"), Mapping):
             for b_name, b_st in data["boundary_states"].items():
                 if isinstance(b_st, str) and b_st in BOUNDARY_STATES:
-                    if b_name in result.boundaries and isinstance(result.boundaries[b_name], dict):
-                        result.boundaries[b_name]["state"] = b_st
-                    elif b_name not in result.boundaries:
-                        result.boundaries[b_name] = {
+                    if b_name in snapshot.boundaries and isinstance(snapshot.boundaries[b_name], dict):
+                        updated_entry = dict(snapshot.boundaries[b_name])
+                        updated_entry["state"] = b_st
+                        snapshot.boundaries[b_name] = updated_entry
+                    elif b_name not in snapshot.boundaries:
+                        snapshot.boundaries[b_name] = {
                             "state": b_st,
                             "last_event_seq": event.seq,
                             "evidence_ids": [],
                         }
         explicit_status = data.get("status")
-        if explicit_status in {"new", "aligning", "blocked", "verified", "stale", "error"}:
-            result.status = explicit_status
+        if explicit_status in SESSION_STATUSES:
+            snapshot.status = explicit_status
+        if snapshot.status not in SESSION_STATUSES:
+            raise AlignmentSchemaError(f"unknown alignment session status {snapshot.status!r}")
+
+    @staticmethod
+    def _apply_event(snapshot: AlignmentSnapshot, event: AlignmentEvent) -> AlignmentSnapshot:
+        result = copy.copy(snapshot)
+        data = event.data
+        needs_boundaries_copy = (
+            event.event in {"boundary_verified", "boundary_failed", "boundary_unsupported"}
+            or (
+                event.event == "execution_error"
+                and isinstance(data.get("boundary"), str)
+                and bool(data.get("boundary"))
+            )
+            or isinstance(data.get("boundary_states"), Mapping)
+        )
+        if needs_boundaries_copy:
+            result.boundaries = dict(snapshot.boundaries)
+        AlignmentStore._apply_event_in_place(result, event)
         result.validate()
         return result
 
@@ -1222,11 +1284,12 @@ class AlignmentStore:
         for event in self.events:
             if event.seq <= start:
                 continue
-            result = self._apply_event(result, event)
+            self._apply_event_in_place(result, event)
         if result.last_event_seq != self.events[-1].seq:
             raise AlignmentSequenceError(
                 f"replayed snapshot seq {result.last_event_seq} does not reach event log {self.events[-1].seq}"
             )
+        result.validate()
         return result
 
     def rebuild_snapshot(
