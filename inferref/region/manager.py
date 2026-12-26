@@ -70,6 +70,7 @@ def create_region(
         engine_op=engine_op,
     )
     package.regions.append(region)
+    package._invalidate_region_indices()
     return region
 
 
@@ -119,6 +120,7 @@ def delete_region(package: TracePackage, name_or_id: str | int) -> RegionRecord:
     if region is None:
         raise RegionError(f"no region named {name_or_id!r}")
     package.regions.remove(region)
+    package._invalidate_region_indices()
     return region
 
 

@@ -771,8 +771,8 @@ def _provenance(package: TracePackage, value: TensorValueRecord) -> dict[str, An
     source = package.source(op.source_id)
     # Regions nest (IR §36), so report the most specific one: "RoPE" tells a
     # kernel author what this tensor is, "TransformerBlock" does not.
-    containing = [r for r in package.regions if op.id in r.node_ids]
-    region = min(containing, key=lambda r: len(r.node_ids)).name if containing else None
+    innermost = package.innermost_region_for_op(op.id)
+    region = innermost.name if innermost is not None else None
     return {
         "producer": {
             "op_id": op.id,

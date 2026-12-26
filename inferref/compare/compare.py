@@ -762,9 +762,9 @@ def _annotate_from_trace(
         comparison.source = str(source) if source else None
         # Most specific containing region: regions nest (IR §36) and the
         # innermost one is what identifies the tensor.
-        containing = [r for r in package.regions if op.id in r.node_ids]
-        if containing:
-            comparison.region = min(containing, key=lambda r: len(r.node_ids)).name
+        innermost = package.innermost_region_for_op(op.id)
+        if innermost is not None:
+            comparison.region = innermost.name
 
 
 def _comparable_values(package: TracePackage) -> list[tuple[int, str]]:
