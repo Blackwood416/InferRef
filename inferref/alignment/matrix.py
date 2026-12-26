@@ -184,10 +184,10 @@ def build_fixture_matrix(
             historical_evidence.setdefault(cell_key, []).append(ev)
 
     all_boundary_ids = set(known_boundaries)
-    for k in current_evidence:
-        all_boundary_ids.add(k[0])
-    for k in historical_evidence:
-        all_boundary_ids.add(k[0])
+    for boundary_key in current_evidence:
+        all_boundary_ids.add(boundary_key[0])
+    for boundary_key in historical_evidence:
+        all_boundary_ids.add(boundary_key[0])
 
     boundary_states: dict[str, str] = {}
     for boundary in sorted(all_boundary_ids):
@@ -282,7 +282,8 @@ def build_fixture_matrix(
             ev_name = getattr(e, "event", None) if not isinstance(e, Mapping) else e.get("event")
             if ev_name == "session_verified":
                 raw_ts = getattr(e, "timestamp", None) if not isinstance(e, Mapping) else e.get("timestamp")
-                terminal_time = _parse_timestamp(raw_ts)
+                if isinstance(raw_ts, str):
+                    terminal_time = _parse_timestamp(raw_ts)
                 break
         if terminal_time is None:
             terminal_time = _parse_timestamp(session.updated_at)

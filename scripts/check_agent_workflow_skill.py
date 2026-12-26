@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Validate the InferRef agent workflow guide and Codex skill package.
 
 Stdlib-only. Run from the repository root:
