@@ -314,3 +314,261 @@ def test_stale_writer_rejected_and_log_preserved(tmp_path: Path) -> None:
     reloaded = AlignmentStore.load(session_dir)
     seqs = [e.seq for e in reloaded.events]
     assert seqs == [1, 2]
+
+
+def test_read_last_non_empty_line_edge_cases(tmp_path: Path) -> None:
+    from inferref.alignment.store import _read_last_non_empty_line
+
+    # Empty file
+    empty = tmp_path / "empty.jsonl"
+    empty.write_bytes(b"")
+    assert _read_last_non_empty_line(empty, chunk_size=16) is None
+
+    # Whitespace and blank lines only
+    blank = tmp_path / "blank.jsonl"
+    blank.write_bytes(b"\n  \r\n\t\n\r\n")
+    assert _read_last_non_empty_line(blank, chunk_size=8) is None
+
+    # Small file without trailing newline
+    small_no_nl = tmp_path / "small_no_nl.jsonl"
+    small_no_nl.write_text('{"seq":1}', encoding="utf-8")
+    assert _read_last_non_empty_line(small_no_nl, chunk_size=64) == '{"seq":1}'
+
+    # Trailing blank lines and Windows CRLF line endings
+    crlf = tmp_path / "crlf.jsonl"
+    crlf.write_bytes(b'{"seq":1}\r\n{"seq":2,"msg":"ok"}\r\n   \r\n\r\n')
+    assert _read_last_non_empty_line(crlf, chunk_size=16) == '{"seq":2,"msg":"ok"}'
+
+    # Multi-byte UTF-8 characters split across chunk boundaries
+    # 4-byte emoji + 3-byte CJK repeated so chunk boundaries cut mid-codepoint
+    utf8_payload = json.dumps({"seq": 7, "msg": "🚀中文测试" * 20}, ensure_ascii=False)
+    utf8_file = tmp_path / "utf8.jsonl"
+    utf8_file.write_bytes(b'{"seq":1}\n' + utf8_payload.encode("utf-8") + b"\n")
+    for chunk_size in (7, 13, 32, 64):
+        assert _read_last_non_empty_line(utf8_file, chunk_size=chunk_size) == utf8_payload
+
+    # Oversized final line larger than chunk_size (> 3x chunk_size)
+    oversized_payload = json.dumps({"seq": 99, "blob": "x" * 15000})
+    oversized = tmp_path / "oversized.jsonl"
+    oversized.write_bytes(b'{"seq":1}\n' + oversized_payload.encode("utf-8") + b"\n\n")
+    assert _read_last_non_empty_line(oversized, chunk_size=4096) == oversized_payload
+
+
+def test_verify_not_stale_reads_only_tail_and_handles_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+
+    from inferref.alignment.store import AlignmentConflictError
+
+    store = _store(tmp_path)
+    # Grow events.jsonl well beyond the 4096-byte tail chunk size.
+    for i in range(40):
+        store.commit_event(
+            {
+                "event": "boundary_verified",
+                "data": {"boundary": f"layer:{i}", "name": f"layer_{i}", "note": "a" * 200},
+            }
+        )
+    file_size = store.events_path.stat().st_size
+    assert file_size > 12_000
+
+    # Spy on bytes read from events.jsonl during _verify_not_stale_locked.
+    real_open = builtins.open
+    bytes_read_from_events = 0
+
+    class _CountingBinaryReader:
+        def __init__(self, stream):
+            self._stream = stream
+
+        def read(self, size=-1):
+            nonlocal bytes_read_from_events
+            data = self._stream.read(size)
+            bytes_read_from_events += len(data)
+            return data
+
+        def __getattr__(self, name):
+            return getattr(self._stream, name)
+
+        def __enter__(self):
+            self._stream.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._stream.__exit__(*args)
+
+    def _tracking_open(file, mode="r", *args, **kwargs):
+        handle = real_open(file, mode, *args, **kwargs)
+        if Path(file) == store.events_path and "b" in mode:
+            return _CountingBinaryReader(handle)
+        return handle
+
+    monkeypatch.setattr(builtins, "open", _tracking_open)
+    with store.lock():
+        store._verify_not_stale_locked()
+    assert 0 < bytes_read_from_events <= 4096
+
+    # Trailing blank lines + multi-byte UTF-8 + oversized final line (> 4096 bytes)
+    bytes_read_from_events = 0
+    store.commit_event(
+        {
+            "event": "note_recorded",
+            "data": {"label": "🚀中文" * 500, "padding": "z" * 6000},
+        }
+    )
+    with real_open(store.events_path, "ab") as f:
+        f.write(b"\r\n   \r\n")
+    bytes_read_from_events = 0
+    with store.lock():
+        store._verify_not_stale_locked()
+    # Must read the oversized tail line without reading the entire earlier log.
+    assert bytes_read_from_events < store.events_path.stat().st_size
+
+    monkeypatch.undo()
+
+    # Missing events.jsonl with non-zero memory_last_seq -> AlignmentConflictError
+    events_backup = store.events_path.read_bytes()
+    store.events_path.unlink()
+    with pytest.raises(AlignmentConflictError, match="missing"), store.lock():
+        store._verify_not_stale_locked()
+    store.events_path.write_bytes(events_backup)
+
+    # Manifest seq mismatch -> AlignmentConflictError
+    manifest_data = json.loads(store.manifest_path.read_text(encoding="utf-8"))
+    manifest_data["last_event_seq"] = 1
+    store.manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+    with pytest.raises(AlignmentConflictError, match="manifest seq"), store.lock():
+        store._verify_not_stale_locked()
+
+
+def test_failed_apply_event_does_not_mutate_snapshot(tmp_path: Path) -> None:
+    import copy
+
+    store = _store(tmp_path)
+    store.commit_event(
+        {
+            "event": "boundary_verified",
+            "data": {"boundary": "b:1", "name": "first"},
+        }
+    )
+    store.commit_event(
+        {
+            "event": "boundary_verified",
+            "data": {"boundary": "b:2", "name": "second"},
+        }
+    )
+    before = copy.deepcopy(store.snapshot.to_dict())
+
+    # 1. Missing required data.boundary
+    bad_missing_boundary = AlignmentEvent(
+        seq=4,
+        timestamp="2026-09-03T00:05:00Z",
+        event="boundary_verified",
+        data={"boundary_states": {"b:1": "failing"}},
+    )
+    with pytest.raises(AlignmentIntegrityError, match="requires data.boundary"):
+        AlignmentStore._apply_event(store.snapshot, bad_missing_boundary)
+    assert store.snapshot.to_dict() == before
+
+    # 2. Invalid session_status alongside boundary_states update
+    bad_status = AlignmentEvent(
+        seq=4,
+        timestamp="2026-09-03T00:05:00Z",
+        event="boundary_verified",
+        data={
+            "boundary": "b:1",
+            "session_status": "not-a-valid-status",
+            "boundary_states": {"b:2": "stale"},
+        },
+    )
+    with pytest.raises(AlignmentSchemaError, match="unknown alignment session status"):
+        AlignmentStore._apply_event(store.snapshot, bad_status)
+    assert store.snapshot.to_dict() == before
+
+    # 3. Non-dict boundary aggregate
+    store.snapshot.boundaries["b:bad"] = "not-a-dict"
+    bad_aggregate = AlignmentEvent(
+        seq=4,
+        timestamp="2026-09-03T00:05:00Z",
+        event="boundary_failed",
+        data={"boundary": "b:bad"},
+    )
+    with pytest.raises(AlignmentIntegrityError, match="is not an object"):
+        AlignmentStore._apply_event(store.snapshot, bad_aggregate)
+    assert store.snapshot.boundaries["b:bad"] == "not-a-dict"
+    del store.snapshot.boundaries["b:bad"]
+    assert store.snapshot.to_dict() == before
+
+
+def test_replayed_snapshot_matches_single_event_commits_byte_for_byte(tmp_path: Path) -> None:
+    from inferref.alignment.hashing import canonical_json
+
+    store = _store(tmp_path)
+    initial_manifest = store.manifest_path.read_bytes()
+
+    events = [
+        {
+            "event": "boundary_verified",
+            "data": {
+                "boundary": "b:0",
+                "name": "embed",
+                "step": 0,
+                "region": "root",
+                "boundary_metadata": {"max_abs_err": 1e-6},
+            },
+        },
+        {
+            "event": "boundary_failed",
+            "data": {"boundary": "b:1", "name": "attn", "phase": "prefill"},
+        },
+        {
+            "event": "boundary_unsupported",
+            "data": {"boundary": "b:2", "name": "moe"},
+        },
+        {
+            "event": "execution_error",
+            "data": {
+                "boundary": "b:3",
+                "boundary_metadata": {"stderr": "boom"},
+            },
+        },
+        {
+            "event": "failure_domain_changed",
+            "data": {"classification": {"domain": "numerical", "confidence": 0.9}},
+        },
+        {
+            "event": "first_divergence_changed",
+            "data": {"narrowing": {"boundary": "b:1", "depth": 2}},
+        },
+        {
+            "event": "note_recorded",
+            "data": {
+                "metrics": {"verified_count": 1, "failed_count": 1},
+                "boundary_states": {"b:0": "stale", "b:4": "untested"},
+            },
+        },
+        {
+            "event": "session_verified",
+            "data": {},
+        },
+        {
+            "event": "note_recorded",
+            "data": {"status": "aligning"},
+        },
+    ]
+    for ev in events:
+        store.commit_event(ev)
+
+    expected_bytes = canonical_json(store.snapshot.to_dict())
+
+    # Full rebuild from event log must match single-event commit snapshot byte for byte.
+    rebuilt = store.rebuild_snapshot(persist=False, full=True)
+    assert canonical_json(rebuilt.to_dict()) == expected_bytes
+
+    # Crash recovery replay (alignment.json left at seq=1) must also match byte for byte.
+    store.manifest_path.write_bytes(initial_manifest)
+    recovered = AlignmentStore.load(
+        store.root, replay=True, validate_artifacts=False, refresh_external=False
+    )
+    assert canonical_json(recovered.snapshot.to_dict()) == expected_bytes
+
