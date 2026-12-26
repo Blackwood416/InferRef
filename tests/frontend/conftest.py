@@ -1,15 +1,38 @@
 """Fixtures for the PyTorch frontend suite.
 
 Everything under ``tests/frontend/`` needs the ``torch`` extra. Collection is
-skipped rather than failed when it is absent, so ``pytest tests/`` still works
-in a core-only environment.
+skipped rather than failed when it is absent, so both ``pytest tests/`` and
+direct runs like ``pytest tests/frontend`` work in a core-only environment.
 """
 
 from __future__ import annotations
 
+import importlib.util
+from pathlib import Path
+
 import pytest
 
-torch = pytest.importorskip("torch", reason="frontend tests need the torch extra")
+_TORCH_SKIP_REASON = "frontend tests need the torch extra"
+
+
+def _torch_available() -> bool:
+    try:
+        return importlib.util.find_spec("torch") is not None
+    except ImportError:
+        return False
+
+
+class _TorchRequiredModule(pytest.Module):
+    """Skip frontend test modules during collection when torch is absent."""
+
+    def collect(self):
+        pytest.skip(_TORCH_SKIP_REASON, allow_module_level=True)
+
+
+def pytest_pycollect_makemodule(module_path: Path, parent: pytest.Collector):
+    if not _torch_available():
+        return _TorchRequiredModule.from_parent(parent, path=module_path)
+    return None
 
 
 @pytest.fixture
