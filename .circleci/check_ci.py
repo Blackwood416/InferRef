@@ -76,6 +76,65 @@ def check_frontend(hf_suite: str) -> None:
     print("all required PyTorch APIs are present")
 
 
+def verify_junit_results(
+    report: str,
+    *,
+    min_tests: int,
+    max_skips: int,
+    label: str = "",
+) -> None:
+    prefix = label or "junit"
+    if min_tests < 0:
+        raise SystemExit(f"{prefix}: --min-tests must be non-negative, got {min_tests}")
+    if max_skips < 0:
+        raise SystemExit(f"{prefix}: --max-skips must be non-negative, got {max_skips}")
+
+    try:
+        root = ET.parse(report).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise SystemExit(f"{prefix}: failed to read JUnit XML report {report!r}: {exc}") from exc
+
+    cases = root.findall(".//testcase")
+    failures = [c for c in cases if c.find("failure") is not None]
+    errors = [c for c in cases if c.find("error") is not None]
+    skipped = [c for c in cases if c.find("skipped") is not None]
+
+    total = len(cases)
+    executed = total - len(skipped) - len(failures) - len(errors)
+
+    def _case_name(case: ET.Element) -> str:
+        classname = case.attrib.get("classname", "")
+        name = case.attrib.get("name", "<unknown>")
+        return f"{classname}::{name}" if classname else name
+
+    if failures or errors:
+        bad_names = [_case_name(c) for c in (failures + errors)[:5]]
+        raise SystemExit(
+            f"{prefix}: JUnit report {report} contains {len(failures)} failure(s) "
+            f"and {len(errors)} error(s) (total={total}, executed={executed}, "
+            f"skipped={len(skipped)}): {', '.join(bad_names)}"
+        )
+
+    if executed < min_tests:
+        raise SystemExit(
+            f"{prefix}: only {executed} test(s) executed in {report} "
+            f"(minimum required: {min_tests}; total={total}, skipped={len(skipped)})"
+        )
+
+    if len(skipped) > max_skips:
+        skip_names = [_case_name(c) for c in skipped[:5]]
+        raise SystemExit(
+            f"{prefix}: {len(skipped)} test(s) skipped in {report} "
+            f"(maximum allowed: {max_skips}; total={total}, executed={executed}); "
+            f"sample skipped: {', '.join(skip_names)}"
+        )
+
+    print(
+        f"{prefix}: {executed} test(s) executed successfully, {len(skipped)} skipped "
+        f"(min_tests={min_tests}, max_skips={max_skips})"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -85,17 +144,33 @@ def main() -> None:
 
     frontend = sub.add_parser("frontend")
     frontend.add_argument("--hf-suite", default="")
+
     bnb = sub.add_parser("bnb-results")
     bnb.add_argument("report")
+
+    junit = sub.add_parser("junit-results")
+    junit.add_argument("report")
+    junit.add_argument("--min-tests", type=int, required=True)
+    junit.add_argument("--max-skips", type=int, required=True)
+    junit.add_argument("--label", default="")
 
     args = parser.parse_args()
     if args.command == "no-torch":
         assert_no_torch(args.message)
     elif args.command == "bnb-results":
-        cases = ET.parse(args.report).getroot().findall(".//testcase")
-        if len(cases) < 8 or any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
-            raise SystemExit("Required bitsandbytes coverage is missing, skipped or failed")
-        print(f"bitsandbytes: {len(cases)} tests executed successfully; none skipped")
+        verify_junit_results(
+            args.report,
+            min_tests=8,
+            max_skips=0,
+            label="bitsandbytes",
+        )
+    elif args.command == "junit-results":
+        verify_junit_results(
+            args.report,
+            min_tests=args.min_tests,
+            max_skips=args.max_skips,
+            label=args.label,
+        )
     else:
         check_frontend(args.hf_suite)
 
