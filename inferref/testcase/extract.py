@@ -462,22 +462,31 @@ def _build_staged_testcase(
     comparison: dict[str, Any] | Any | None = None,
 ) -> ExtractedTestcase:
     graph = package.graph
+    from inferref.ir.version import QUANTIZED_FORMAT_VERSION
     from inferref.quantization.artifacts import (
-        validate_registry,
+        validate_graph_quantization_closure,
         validate_trace_metadata,
     )
+    from inferref.quantization.spec import QuantizationError
 
-    validate_trace_metadata(package)
+    trace_closure = validate_trace_metadata(package)
     referenced_value_ids = set(input_ids) | set(output_ids)
     for op in operators:
         referenced_value_ids.update(graph.op_input_value_ids(op))
         referenced_value_ids.update(graph.op_output_value_ids(op))
         for alias in op.effects.aliases:
             referenced_value_ids.update((alias.input_value_id, alias.output_value_id))
-    quantized = any(value.quantization is not None for value in graph.values)
-    closure = validate_registry([v.to_dict() for v in graph.values], referenced_value_ids) if quantized else None
-    if closure:
+    has_referenced_quantization = any(
+        graph.has_value(value_id) and graph.value(value_id).quantization is not None
+        for value_id in referenced_value_ids
+    )
+    if trace_closure is not None or has_referenced_quantization:
+        if has_referenced_quantization and package.manifest.format_version != QUANTIZED_FORMAT_VERSION:
+            raise QuantizationError("embedded quantization requires trace format_version 1.0")
+        closure = validate_graph_quantization_closure(graph, referenced_value_ids)
         referenced_value_ids.update(closure.value_ids)
+    else:
+        closure = None
     result = ExtractedTestcase(path=output, name=name)
     manifest_inputs: list[dict[str, Any]] = []
     manifest_outputs: list[dict[str, Any]] = []
@@ -615,8 +624,7 @@ def _build_staged_testcase(
             # projected node set. Boundary provenance remains on inputs/outputs.
             "producer": (value.producer if value.producer in selected_op_ids else None),
         }
-        for value in graph.values
-        if value.id in referenced_value_ids
+        for value in graph.values_in_order(referenced_value_ids)
     ]
 
     raw_contracts = list(contracts or ())
@@ -771,8 +779,7 @@ def _provenance(package: TracePackage, value: TensorValueRecord) -> dict[str, An
     source = package.source(op.source_id)
     # Regions nest (IR §36), so report the most specific one: "RoPE" tells a
     # kernel author what this tensor is, "TransformerBlock" does not.
-    containing = [r for r in package.regions if op.id in r.node_ids]
-    region = min(containing, key=lambda r: len(r.node_ids)).name if containing else None
+    region = package.smallest_region_for_op(op.id)
     return {
         "producer": {
             "op_id": op.id,
