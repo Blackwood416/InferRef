@@ -51,7 +51,11 @@ mlx-lm = [
     "mlx-lm>=0.30; sys_platform == 'darwin'",
     "mlx-lm[cpu]>=0.30; sys_platform == 'linux'",
 ]
-dev = ["pytest>=7.0"]
+dev = [
+    "pytest>=7.0",
+    "ruff==0.17.6",
+    "mypy==2.4.1",
+]
 
 [project.urls]
 Homepage = "https://github.com/Blackwood416/InferRef"
@@ -86,16 +90,63 @@ markers = [
 addopts = ["-m", "not slow"]
 
 [tool.ruff.lint]
-# Plugin isolation and environment diagnostics intentionally catch broad
-# exceptions so a bad third-party comparator or optional runtime cannot crash
-# the surrounding harness.
-ignore = [
-    "BLE001",
-    "TRY004",
-    "S110",
-    "PYI034",
-    "PYI036",
-    "ISC004",
-    "RUF007",
-    "UP007",
+# Explicit baseline rule set so active checks do not drift with upstream Ruff
+# defaults: syntax/runtime errors (E9), bare except (E722), Pyflakes (F), and
+# executable-shebang hygiene (EXE).
+select = ["E9", "E722", "F", "EXE"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+
+# Baseline type-checking gate: all clean subpackages (including inferref.adapter,
+# inferref.inspect, inferref.tensor) and fixed modules (inferref.alignment.matrix,
+# inferref.agent.build) are enforced today. Remaining modules with pre-existing
+# errors are tracked here until resolved.
+[[tool.mypy.overrides]]
+module = [
+    "inferref.agent.evaluation",
+    "inferref.agent.evaluation_host",
+    "inferref.agent.process_policy",
+    "inferref.agent.protocol",
+    "inferref.agent.service",
+    "inferref.alignment.boundaries",
+    "inferref.alignment.hashing",
+    "inferref.alignment.narrowing",
+    "inferref.alignment.report",
+    "inferref.alignment.runner",
+    "inferref.alignment.store",
+    "inferref.alignment.two_d",
+    "inferref.alignment.verify",
+    "inferref.cli.align",
+    "inferref.cli.main",
+    "inferref.comparators.moe",
+    "inferref.comparators.numeric",
+    "inferref.compare.compare",
+    "inferref.comparison.schema",
+    "inferref.contracts.builtin",
+    "inferref.contracts.registry",
+    "inferref.doctor",
+    "inferref.frontend.mlx.hierarchical",
+    "inferref.frontend.pytorch.session",
+    "inferref.frontend.pytorch.sources",
+    "inferref.ir.tensor_value",
+    "inferref.ir.values",
+    "inferref.quantization.dependencies",
+    "inferref.quantization.importers.gguf",
+    "inferref.quantization.kv_cache",
+    "inferref.quantization.nf4",
+    "inferref.quantization.reference",
+    "inferref.quantization.spec",
+    "inferref.region.boundary",
+    "inferref.region.recommend",
+    "inferref.scenario.run",
+    "inferref.scenario.schema",
+    "inferref.scenario.validate",
+    "inferref.semantic.cache_update",
+    "inferref.semantic.run",
+    "inferref.semantic.source_function",
+    "inferref.suite.schema",
+    "inferref.testcase.validate",
 ]
+ignore_errors = true

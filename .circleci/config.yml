@@ -265,6 +265,26 @@ jobs:
           path: test-results
       - store_artifacts:
           path: bnb-qualification/report.json
+  lint-linux:
+    docker:
+      - image: cimg/python:3.12
+    steps:
+      - checkout
+      - run:
+          name: Install core and pinned static analysis tools
+          command: |
+            python -m pip install --upgrade pip
+            pip install -e ".[dev]"
+      - run:
+          name: Assert PyTorch really is absent
+          command: python .circleci/check_ci.py no-torch --message "torch is installed; lint job must run without it"
+      - run:
+          name: Run lint checks
+          command: ruff check inferref tests scripts .circleci examples
+      - run:
+          name: Run type checks
+          command: mypy inferref
+
   core-linux:
     parameters:
       python:
@@ -281,11 +301,6 @@ jobs:
       - run:
           name: Assert PyTorch really is absent
           command: python .circleci/check_ci.py no-torch --message "torch is installed; this job must run without it"
-      - run:
-          name: Run lint checks
-          command: |
-            pip install ruff
-            ruff check inferref tests
       - run:
           name: Run agent workflow docs gate
           command: |
@@ -609,6 +624,12 @@ workflows:
               only: /^v.*/
       # Full Linux correctness matrix: every branch only. Tag pipelines run
       # the Windows qualification below instead of duplicating the branch run.
+      - lint-linux:
+          filters:
+            branches:
+              only: /.+/
+            tags:
+              ignore: /.*/
       - core-linux:
           filters:
             branches:

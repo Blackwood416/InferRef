@@ -98,7 +98,7 @@ def wait_with_limits(process: subprocess.Popen[bytes], *, deadline: float, outpu
     return status, scan
 
 
-def terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
+def terminate_process_tree(process: subprocess.Popen[Any]) -> None:
     if process.poll() is not None: return
     if os.name == "nt":
         try:
@@ -116,7 +116,7 @@ def terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
         process.kill(); process.wait(timeout=5)
 
 
-def assign_windows_kill_job(process: subprocess.Popen[bytes]) -> int:
+def assign_windows_kill_job(process: subprocess.Popen[Any]) -> int:
     import ctypes
     from ctypes import wintypes
     class Basic(ctypes.Structure):
