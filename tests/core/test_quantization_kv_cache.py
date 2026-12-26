@@ -13,6 +13,7 @@ import pytest
 from inferref.quantization import (
     QuantizationError,
     QuantizationSpec,
+    QuantizedAppendResult,
     cosine_similarity,
     dequantize,
     dequantize_fp8,
@@ -23,6 +24,7 @@ from inferref.quantization import (
     quantized_append_reference,
     sdpa_gqa_quant_kv_reference,
 )
+from inferref.quantization import kv_cache as kv_cache_module
 from inferref.quantization.artifacts import validate_registry
 from inferref.tensor import codec
 from inferref.tensor.dtype_numpy import (
@@ -987,6 +989,338 @@ def test_drift_metrics_zero_norms_nonfinite_and_float64_oracle():
         assert all(value is None for value in drift_metrics(left, right).values())
     with pytest.raises(QuantizationError):
         cosine_similarity(np.ones(2), np.ones(3))
+
+
+# -- lazy dequantization, direct tensor construction & validation ---------
+
+
+@pytest.mark.parametrize("scheme", ["affine-int8/v1", FP8_SCHEME])
+@pytest.mark.parametrize(
+    ("granularity", "axis", "group_size", "dynamic"),
+    [
+        ("per_tensor", None, None, False),
+        ("per_axis", 1, None, False),
+        ("per_axis", 2, None, True),
+        ("per_group", 3, 3, True),
+    ],
+)
+def test_append_lazy_dequant_skips_full_dequantize_and_codec_roundtrip(
+    monkeypatch, scheme, granularity, axis, group_size, dynamic
+):
+    shape = (1, 2, 6, 7)
+    is_fp8 = scheme == FP8_SCHEME
+    storage_dtype = "float8_e4m3fn" if is_fp8 else "int8"
+    raw = (
+        np.zeros(shape, dtype=np.uint8)
+        if is_fp8
+        else np.zeros(shape, dtype=np.int8)
+    )
+    cache_k = tensor(raw, storage_dtype)
+    cache_v = tensor(raw, storage_dtype)
+    spec = (
+        fp8_spec(shape, granularity=granularity, axis=axis, group_size=group_size)
+        if is_fp8
+        else int8_spec(
+            shape,
+            granularity=granularity,
+            axis=axis,
+            group_size=group_size,
+            zero_point_value_id=2,
+        )
+    )
+    scale = np.full(spec.parameter_shape, 0.25, dtype=np.float32)
+    values = {1: tensor(scale)}
+    if not is_fp8:
+        values[2] = tensor(np.zeros(spec.parameter_shape, dtype=np.int8), "int8")
+    new_k = np.linspace(-2.0, 2.5, 1 * 2 * 2 * 7, dtype=np.float32).reshape(1, 2, 2, 7)
+    new_v = np.linspace(-1.5, 3.0, 1 * 2 * 2 * 7, dtype=np.float32).reshape(1, 2, 2, 7)
+    position = pos(2)
+
+    dequant_calls = []
+    real_dequantize = kv_cache_module.dequantize
+
+    def spy_dequantize(*args, **kwargs):
+        dequant_calls.append(args[0])
+        return real_dequantize(*args, **kwargs)
+
+    def fail_codec(*_args, **_kwargs):
+        raise AssertionError("quantized_append_reference must not call codec.encode/decode")
+
+    monkeypatch.setattr(kv_cache_module, "dequantize", spy_dequantize)
+    monkeypatch.setattr(codec, "encode", fail_codec)
+    monkeypatch.setattr(codec, "decode", fail_codec)
+
+    result = quantized_append_reference(
+        cache_k,
+        cache_v,
+        new_k,
+        new_v,
+        position,
+        spec,
+        spec,
+        values=values,
+        dynamic_parameters=dynamic,
+    )
+    assert len(dequant_calls) == 0
+    assert result.cache_k_out.is_canonical_contiguous
+    assert result.cache_k_out.storage_offset == 0
+    assert result.cache_k_out.stride == codec.contiguous_stride(shape)
+    assert result.cache_k_out.data.flags.c_contiguous
+
+    # First access computes and caches dequantized_k; repeated reads reuse cache.
+    dk1 = result.dequantized_k
+    assert len(dequant_calls) == 1
+    dk2 = result.dequantized_k
+    dk3 = result.cache_k_dequantized
+    assert dk2 is dk1
+    assert dk3 is dk1
+    assert len(dequant_calls) == 1
+
+    # Accessing V computes once and caches independently.
+    dv1 = result.dequantized_v
+    assert len(dequant_calls) == 2
+    dv2 = result.cache_v_dequantized
+    assert dv2 is dv1
+    assert len(dequant_calls) == 2
+
+    # Bit-identical to calling dequantize directly on output tensors.
+    expected_k = real_dequantize(result.cache_k_out, result.spec_k_out, values=result.values_out)
+    expected_v = real_dequantize(result.cache_v_out, result.spec_v_out, values=result.values_out)
+    np.testing.assert_array_equal(dk1, expected_k)
+    np.testing.assert_array_equal(dv1, expected_v)
+
+
+def test_quantized_append_result_precomputed_backward_compat_and_immutability(monkeypatch):
+    shape = (1, 1, 2, 4)
+    cache = tensor(np.zeros(shape, dtype=np.int8), "int8")
+    spec = int8_spec(shape)
+    scale_tv = tensor(np.float32(0.5))
+    values = {1: scale_tv}
+    precomputed_k = np.full(shape, 1.25, dtype=np.float32)
+    precomputed_v = np.full(shape, -2.5, dtype=np.float32)
+
+    def fail_dequantize(*_args, **_kwargs):
+        raise AssertionError("precomputed dequantized arrays must not trigger dequantize")
+
+    monkeypatch.setattr(kv_cache_module, "dequantize", fail_dequantize)
+
+    res = QuantizedAppendResult(
+        cache_k_out=cache,
+        cache_v_out=cache,
+        dequantized_k=precomputed_k,
+        dequantized_v=precomputed_v,
+        spec_k_out=spec,
+        spec_v_out=spec,
+        scale_k_out=scale_tv,
+        scale_v_out=scale_tv,
+        zero_point_k_out=None,
+        zero_point_v_out=None,
+        scale_k_value_id=1,
+        scale_v_value_id=1,
+        zero_point_k_value_id=None,
+        zero_point_v_value_id=None,
+        values_out=values,
+    )
+    assert res.dequantized_k is precomputed_k
+    assert res.cache_k_dequantized is precomputed_k
+    assert res.dequantized_v is precomputed_v
+    assert res.cache_v_dequantized is precomputed_v
+
+    with pytest.raises((AttributeError, TypeError)):
+        res.cache_k_out = cache  # type: ignore[misc]
+    with pytest.raises((AttributeError, TypeError)):
+        res.dequantized_k = precomputed_k  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("nan_code", [0x7F, 0xFF])
+@pytest.mark.parametrize("slot", [0, 1])
+@pytest.mark.parametrize("side", ["k", "v"])
+def test_append_fp8_nan_code_fails_closed_untouched_and_overwritten(nan_code, slot, side):
+    shape = (1, 1, 3, 2)
+    clean = np.zeros(shape, dtype=np.uint8)
+    corrupt = np.zeros(shape, dtype=np.uint8)
+    corrupt[0, 0, slot, 1] = nan_code
+    spec = fp8_spec(shape)
+    cache_k = tensor(corrupt if side == "k" else clean, "float8_e4m3fn")
+    cache_v = tensor(corrupt if side == "v" else clean, "float8_e4m3fn")
+    new_vals = np.ones((1, 1, 1, 2), dtype=np.float32)
+    # position=1 overwrites slot 1 while leaving slot 0 untouched; both must fail closed.
+    with pytest.raises(QuantizationError, match="finite"):
+        quantized_append_reference(
+            cache_k, cache_v, new_vals, new_vals, pos(1), spec, spec,
+            values={1: tensor(0.5)},
+        )
+
+
+@pytest.mark.parametrize(
+    ("granularity", "axis", "group_size"),
+    [
+        ("per_tensor", None, None),
+        ("per_axis", 1, None),
+        ("per_axis", 2, None),
+        ("per_group", 3, 3),
+    ],
+)
+def test_append_input_overflow_validation_fp8_and_int8(granularity, axis, group_size):
+    shape = (1, 2, 3, 5)
+    fmax = np.finfo(np.float32).max
+    new_zeros = np.zeros((1, 2, 1, 5), dtype=np.float32)
+
+    # FP8: non-zero code (0x40 = 2.0) with scale=FLT_MAX overflows; all-zero codes do not.
+    fspec = fp8_spec(shape, granularity=granularity, axis=axis, group_size=group_size)
+    fscale = np.full(fspec.parameter_shape, fmax, dtype=np.float32)
+    fvalues = {1: tensor(fscale)}
+    zero_fp8 = tensor(np.zeros(shape, dtype=np.uint8), "float8_e4m3fn")
+    res_fp8 = quantized_append_reference(
+        zero_fp8, zero_fp8, new_zeros, new_zeros, pos(0), fspec, fspec, values=fvalues
+    )
+    assert np.all(res_fp8.dequantized_k == 0.0)
+
+    overflow_fp8 = np.zeros(shape, dtype=np.uint8)
+    overflow_fp8[0, 1, 2, 4] = 0x40  # in tail group when group_size=3
+    with pytest.raises(QuantizationError, match="overflow"):
+        quantized_append_reference(
+            tensor(overflow_fp8, "float8_e4m3fn"),
+            zero_fp8,
+            new_zeros,
+            new_zeros,
+            pos(0),
+            fspec,
+            fspec,
+            values=fvalues,
+        )
+
+    # INT8 asymmetric: |q - zp| == 1 with scale=FLT_MAX is finite; |q - zp| == 2 overflows.
+    ispec = int8_spec(
+        shape,
+        granularity=granularity,
+        axis=axis,
+        group_size=group_size,
+        zero_point_value_id=2,
+    )
+    iscale = np.full(ispec.parameter_shape, fmax, dtype=np.float32)
+    izero = np.full(ispec.parameter_shape, 10, dtype=np.int8)
+    ivalues = {1: tensor(iscale), 2: tensor(izero, "int8")}
+
+    ok_int8 = np.full(shape, 11, dtype=np.int8)  # |11 - 10| = 1 -> 1 * FLT_MAX is finite
+    res_int8 = quantized_append_reference(
+        tensor(ok_int8, "int8"),
+        tensor(ok_int8, "int8"),
+        new_zeros,
+        new_zeros,
+        pos(0),
+        ispec,
+        ispec,
+        values=ivalues,
+    )
+    assert np.all(np.isfinite(res_int8.dequantized_k))
+
+    bad_int8 = ok_int8.copy()
+    bad_int8[0, 1, 2, 4] = 12  # |12 - 10| = 2 -> 2 * FLT_MAX overflows float32
+    with pytest.raises(QuantizationError, match="overflow"):
+        quantized_append_reference(
+            tensor(bad_int8, "int8"),
+            tensor(ok_int8, "int8"),
+            new_zeros,
+            new_zeros,
+            pos(0),
+            ispec,
+            ispec,
+            values=ivalues,
+        )
+
+
+def test_append_dynamic_per_group_group_size_larger_than_head_dim():
+    shape = (1, 2, 3, 5)
+    new_vals = np.linspace(-2.0, 3.0, 1 * 2 * 1 * 5, dtype=np.float32).reshape(1, 2, 1, 5)
+    for is_fp8 in (False, True):
+        storage_dtype = "float8_e4m3fn" if is_fp8 else "int8"
+        raw = np.zeros(shape, dtype=np.uint8 if is_fp8 else np.int8)
+        spec = (
+            fp8_spec(shape, granularity="per_group", axis=3, group_size=8)
+            if is_fp8
+            else int8_spec(
+                shape,
+                granularity="per_group",
+                axis=3,
+                group_size=8,
+                zero_point_value_id=2,
+            )
+        )
+        assert spec.parameter_shape == (1, 2, 3, 1)
+        values = {1: tensor(np.ones((1, 2, 3, 1), dtype=np.float32))}
+        if not is_fp8:
+            values[2] = tensor(np.zeros((1, 2, 3, 1), dtype=np.int8), "int8")
+        res = quantized_append_reference(
+            tensor(raw, storage_dtype),
+            tensor(raw, storage_dtype),
+            new_vals,
+            new_vals,
+            pos(1),
+            spec,
+            spec,
+            values=values,
+            dynamic_parameters=True,
+        )
+        expected = dequantize(res.cache_k_out, res.spec_k_out, values=res.values_out)
+        np.testing.assert_array_equal(res.dequantized_k, expected)
+
+
+@pytest.mark.parametrize("scheme", ["affine-int8/v1", FP8_SCHEME])
+def test_append_multistep_decode_chaining_large_capacity(monkeypatch, scheme):
+    shape = (1, 2, 2048, 32)
+    is_fp8 = scheme == FP8_SCHEME
+    storage_dtype = "float8_e4m3fn" if is_fp8 else "int8"
+    spec_k = (
+        fp8_spec(shape, granularity="per_group", axis=3, group_size=16)
+        if is_fp8
+        else int8_spec(shape, granularity="per_group", axis=3, group_size=16)
+    )
+    spec_v = spec_k
+    cache_k = tensor(np.zeros(shape, dtype=np.uint8 if is_fp8 else np.int8), storage_dtype)
+    cache_v = tensor(np.zeros(shape, dtype=np.uint8 if is_fp8 else np.int8), storage_dtype)
+    values = {1: tensor(np.ones(spec_k.parameter_shape, dtype=np.float32))}
+    rng = np.random.default_rng(7)
+
+    dequant_calls = 0
+    real_dequantize = kv_cache_module.dequantize
+
+    def spy_dequantize(*args, **kwargs):
+        nonlocal dequant_calls
+        dequant_calls += 1
+        return real_dequantize(*args, **kwargs)
+
+    monkeypatch.setattr(kv_cache_module, "dequantize", spy_dequantize)
+
+    last_result = None
+    for step in range(32):
+        new_k = rng.standard_normal((1, 2, 1, 32)).astype(np.float32)
+        new_v = rng.standard_normal((1, 2, 1, 32)).astype(np.float32)
+        last_result = quantized_append_reference(
+            cache_k,
+            cache_v,
+            new_k,
+            new_v,
+            pos(step),
+            spec_k,
+            spec_v,
+            values=values,
+            dynamic_parameters=True,
+        )
+        cache_k, cache_v = last_result.cache_k_out, last_result.cache_v_out
+        spec_k, spec_v = last_result.spec_k_out, last_result.spec_v_out
+        values = last_result.values_out
+
+    assert dequant_calls == 0
+    assert last_result is not None
+    dq_k = last_result.dequantized_k
+    dq_v = last_result.dequantized_v
+    assert dequant_calls == 2
+    assert dq_k.shape == shape and dq_k.dtype == np.float32
+    assert dq_v.shape == shape and dq_v.dtype == np.float32
+    # Untouched tail slots remain exact zero.
+    np.testing.assert_array_equal(dq_k[:, :, 32:, :], 0.0)
+    np.testing.assert_array_equal(dq_v[:, :, 32:, :], 0.0)
 
 
 # -- no-Torch core path ---------------------------------------------------
