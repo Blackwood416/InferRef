@@ -46,12 +46,21 @@ def dequantize_nf4(codes: codec.TensorView, spec: QuantizationSpec, *, values) -
     indices = _tensor(codes, "uint4", spec.logical_shape, "NF4 indices")
     if np.any(indices > 15):
         raise QuantizationError("NF4 codebook index outside [0, 15]")
-    groups = np.arange(indices.size, dtype=np.int64) // spec.group_size
+    group_size = spec.group_size
+    assert group_size is not None
+    flat = book[indices.reshape(-1)]
+    full_blocks, rem = divmod(flat.size, group_size)
+    split = full_blocks * group_size
     with np.errstate(over="raise", invalid="raise", under="ignore"):
         try:
-            return (book[indices.reshape(-1)] * scale[groups]).reshape(spec.logical_shape)
+            if full_blocks:
+                blocks = flat[:split].reshape(full_blocks, group_size)
+                blocks *= scale[:full_blocks, None]
+            if rem:
+                flat[split:] *= scale[full_blocks]
         except FloatingPointError:
             raise QuantizationError("NF4 dequantization overflow in float32") from None
+    return flat.reshape(spec.logical_shape)
 
 
 @dataclass(frozen=True)

@@ -99,7 +99,71 @@ def _expand(data: np.ndarray, spec: QuantizationSpec) -> np.ndarray:
     return np.broadcast_to(data, spec.logical_shape)
 
 
-def _parameters(
+def _apply_parameter_inplace(
+    buf: np.ndarray,
+    param: np.ndarray,
+    spec: QuantizationSpec,
+    ufunc: np.ufunc,
+) -> None:
+    """Apply ``ufunc(buf, param, out=buf)`` using reshaped local broadcasting."""
+    if spec.granularity == "per_tensor":
+        ufunc(buf, param, out=buf)
+        return
+    if spec.granularity == "per_axis":
+        assert spec.axis is not None
+        shape = [1] * len(spec.logical_shape)
+        shape[spec.axis] = spec.logical_shape[spec.axis]
+        ufunc(buf, param.reshape(shape), out=buf)
+        return
+    if spec.granularity == "per_group":
+        assert spec.axis is not None and spec.group_size is not None
+        axis = spec.axis
+        group_size = spec.group_size
+        head = spec.logical_shape[:axis]
+        axis_len = spec.logical_shape[axis]
+        tail = spec.logical_shape[axis + 1:]
+        full_groups, rem = divmod(axis_len, group_size)
+        split = full_groups * group_size
+        prefix = (slice(None),) * axis
+        if full_groups:
+            buf_full = (
+                buf if rem == 0 else buf[(*prefix, slice(0, split))]
+            ).reshape(*head, full_groups, group_size, *tail)
+            param_full = np.expand_dims(
+                param if rem == 0 else param[(*prefix, slice(0, full_groups))],
+                axis=axis + 1,
+            )
+            ufunc(buf_full, param_full, out=buf_full)
+        if rem:
+            buf_tail = buf[(*prefix, slice(split, None))]
+            param_tail = param[(*prefix, slice(full_groups, full_groups + 1))]
+            ufunc(buf_tail, param_tail, out=buf_tail)
+        return
+    if spec.scheme in FP8_SCHEMES and spec.granularity == "per_block":
+        assert spec.block_shape is not None
+        h, w = spec.logical_shape
+        br, bc = spec.block_shape
+        nr, rem_r = divmod(h, br)
+        nc, rem_c = divmod(w, bc)
+        r_split = nr * br
+        c_split = nc * bc
+        if nr and nc:
+            full = buf[:r_split, :c_split].reshape(nr, br, nc, bc)
+            ufunc(full, param[:nr, None, :nc, None], out=full)
+        if nr and rem_c:
+            right = buf[:r_split, c_split:].reshape(nr, br, rem_c)
+            ufunc(right, param[:nr, None, nc : nc + 1], out=right)
+        if rem_r and nc:
+            bottom = buf[r_split:, :c_split].reshape(rem_r, nc, bc)
+            ufunc(bottom, param[nr : nr + 1, :nc, None], out=bottom)
+        if rem_r and rem_c:
+            corner = buf[r_split:, c_split:]
+            ufunc(corner, param[nr, nc], out=corner)
+        return
+    raise QuantizationError(f"unsupported granularity: {spec.granularity!r}")
+
+
+def _raw_parameters(
     spec: QuantizationSpec, values: Mapping[int, TensorView],
 ) -> tuple[np.ndarray, np.ndarray]:
     if not isinstance(spec, QuantizationSpec):
@@ -127,6 +191,13 @@ def _parameters(
         low, high = spec.code_range
         if np.any(zero < low) or np.any(zero > high):
             raise QuantizationError("zero point outside storage code range")
+    return scale, zero
+
+
+def _parameters(
+    spec: QuantizationSpec, values: Mapping[int, TensorView],
+) -> tuple[np.ndarray, np.ndarray]:
+    scale, zero = _raw_parameters(spec, values)
     return _expand(scale, spec), _expand(zero, spec)
 
 
@@ -148,14 +219,18 @@ def dequantize_affine(
     Both intermediate and output precision are float32. Unrepresentable finite
     results are rejected, not quietly returned as infinities.
     """
-    scale, zero = _parameters(spec, values)
+    scale, zero = _raw_parameters(spec, values)
     raw = _tensor(codes, spec.storage_dtype, spec.logical_shape, "codes")
     low, high = spec.code_range
     if np.any(raw < low) or np.any(raw > high):
         raise QuantizationError("codes outside storage range")
     try:
         with np.errstate(over="raise", invalid="raise", under="ignore"):
-            return np.asarray((raw.astype(np.float32) - zero) * scale, dtype=np.float32)
+            result = raw.astype(np.float32, order="C", copy=True)
+            if spec.zero_point_value_id is not None:
+                _apply_parameter_inplace(result, zero, spec, np.subtract)
+            _apply_parameter_inplace(result, scale, spec, np.multiply)
+            return result
     except FloatingPointError:
         raise QuantizationError("dequantization overflow in float32") from None
 
@@ -194,7 +269,7 @@ def _mlx_parameter(
     return np.asarray(decoded, dtype=np.float32)
 
 
-def _mlx_parameters(
+def _raw_mlx_parameters(
     spec: QuantizationSpec, values: Mapping[int, TensorView],
 ) -> tuple[np.ndarray, np.ndarray]:
     if not isinstance(spec, QuantizationSpec):
@@ -209,6 +284,13 @@ def _mlx_parameters(
     bias = _mlx_parameter(
         values, spec.bias_value_id, spec.parameter_shape, "bias"
     )
+    return scale, bias
+
+
+def _mlx_parameters(
+    spec: QuantizationSpec, values: Mapping[int, TensorView],
+) -> tuple[np.ndarray, np.ndarray]:
+    scale, bias = _raw_mlx_parameters(spec, values)
     return _expand(scale, spec), _expand(bias, spec)
 
 
@@ -222,16 +304,16 @@ def dequantize_mlx_affine(
     float32 before the per-element multiply-add, and unrepresentable results
     fail closed.
     """
-    scale, bias = _mlx_parameters(spec, values)
+    scale, bias = _raw_mlx_parameters(spec, values)
     raw = _tensor(codes, spec.storage_dtype, spec.logical_shape, "codes")
     low, high = spec.code_range
     if np.any(raw < low) or np.any(raw > high):
         raise QuantizationError("codes outside storage range")
     try:
         with np.errstate(over="raise", invalid="raise", under="ignore"):
-            result = np.asarray(
-                raw.astype(np.float32) * scale + bias, dtype=np.float32
-            )
+            result = raw.astype(np.float32, order="C", copy=True)
+            _apply_parameter_inplace(result, scale, spec, np.multiply)
+            _apply_parameter_inplace(result, bias, spec, np.add)
     except FloatingPointError:
         raise QuantizationError("dequantization overflow in float32") from None
     if not np.all(np.isfinite(result)):
@@ -239,10 +321,10 @@ def dequantize_mlx_affine(
     return result
 
 
-def _mlx_microscaling_parameters(
+def _raw_mlx_microscaling_parameters(
     spec: QuantizationSpec, values: Mapping[int, TensorView],
 ) -> tuple[np.ndarray, np.float32 | None]:
-    """Validate microscaling scales and return ``(expanded_scale, inv_or_None)``."""
+    """Validate microscaling scales and return ``(raw_scale, inv_or_None)``."""
     if not isinstance(spec, QuantizationSpec):
         raise QuantizationError("spec must be a validated QuantizationSpec")
     if spec.scheme not in MLX_MICROSCALING_SCHEMES:
@@ -287,6 +369,14 @@ def _mlx_microscaling_parameters(
         if np.any(scale_bytes == 0xFF):
             raise QuantizationError("E8M0 scale byte 0xFF (NaN) is not allowed")
         scale = decode_e8m0_scale(scale_bytes)
+    return np.asarray(scale, dtype=np.float32), inv
+
+
+def _mlx_microscaling_parameters(
+    spec: QuantizationSpec, values: Mapping[int, TensorView],
+) -> tuple[np.ndarray, np.float32 | None]:
+    """Validate microscaling scales and return ``(expanded_scale, inv_or_None)``."""
+    scale, inv = _raw_mlx_microscaling_parameters(spec, values)
     return np.asarray(_expand(scale, spec), dtype=np.float32), inv
 
 
@@ -308,12 +398,14 @@ def dequantize_mlx_microscaling(
             "dequantize_mlx_microscaling requires an MLX microscaling scheme"
         )
     raw = _tensor(codes, spec.storage_dtype, spec.logical_shape, "codes")
-    scale, inv = _mlx_microscaling_parameters(spec, values)
+    scale, inv = _raw_mlx_microscaling_parameters(spec, values)
     low, high = spec.code_range
     if np.any(raw < low) or np.any(raw > high):
         raise QuantizationError("codes outside storage range")
     if spec.scheme == "mlx-mxfp8/v1":
-        decoded = float8_bytes_to_float32(raw, "float8_e4m3fn")
+        decoded = np.ascontiguousarray(
+            float8_bytes_to_float32(raw, "float8_e4m3fn"), dtype=np.float32
+        )
         if not np.all(np.isfinite(decoded)):
             raise QuantizationError("FP8 E4M3 codes must decode to finite values")
     else:
@@ -321,22 +413,22 @@ def dequantize_mlx_microscaling(
     try:
         with np.errstate(over="raise", invalid="raise", under="ignore"):
             if inv is not None:
-                scaled = np.asarray(scale * inv, dtype=np.float32)
-                result = np.asarray(decoded * scaled, dtype=np.float32)
+                eff_scale = np.asarray(scale * inv, dtype=np.float32)
+                _apply_parameter_inplace(decoded, eff_scale, spec, np.multiply)
             else:
-                result = np.asarray(decoded * scale, dtype=np.float32)
+                _apply_parameter_inplace(decoded, scale, spec, np.multiply)
     except FloatingPointError:
         raise QuantizationError(
             "MLX microscaling dequantization overflow in float32"
         ) from None
-    if not np.all(np.isfinite(result)):
+    if not np.all(np.isfinite(decoded)):
         raise QuantizationError(
             "MLX microscaling dequantization produced nonfinite float32"
         )
-    return result
+    return decoded
 
 
-def _fp8_parameters(spec: QuantizationSpec, values: Mapping[int, TensorView]) -> np.ndarray:
+def _raw_fp8_parameters(spec: QuantizationSpec, values: Mapping[int, TensorView]) -> np.ndarray:
     if not isinstance(spec, QuantizationSpec):
         raise QuantizationError("spec must be a validated QuantizationSpec")
     if spec.scheme not in FP8_SCHEMES:
@@ -346,7 +438,11 @@ def _fp8_parameters(spec: QuantizationSpec, values: Mapping[int, TensorView]) ->
     scale = _parameter(values, spec.scale_value_id, "float32", spec.parameter_shape, "scale")
     if not np.all(np.isfinite(scale) & (scale > 0)):
         raise QuantizationError("scale values must be finite and strictly positive")
-    return _expand(scale, spec)
+    return scale
+
+
+def _fp8_parameters(spec: QuantizationSpec, values: Mapping[int, TensorView]) -> np.ndarray:
+    return _expand(_raw_fp8_parameters(spec, values), spec)
 
 
 def dequantize_fp8(
@@ -356,19 +452,21 @@ def dequantize_fp8(
 
     Non-finite decoded codes and non-positive scales fail closed.
     """
-    scale = _fp8_parameters(spec, values)
+    scale = _raw_fp8_parameters(spec, values)
     raw = _tensor(codes, spec.storage_dtype, spec.logical_shape, "codes")
-    decoded = float8_bytes_to_float32(raw, spec.storage_dtype)
+    decoded = np.ascontiguousarray(
+        float8_bytes_to_float32(raw, spec.storage_dtype), dtype=np.float32
+    )
     if not np.all(np.isfinite(decoded)):
         raise QuantizationError("FP8 codes must decode to finite values")
     try:
         with np.errstate(over="raise", invalid="raise", under="ignore"):
-            result = np.asarray(decoded * scale, dtype=np.float32)
+            _apply_parameter_inplace(decoded, scale, spec, np.multiply)
     except FloatingPointError:
         raise QuantizationError("FP8 dequantization overflow in float32") from None
-    if not np.all(np.isfinite(result)):
+    if not np.all(np.isfinite(decoded)):
         raise QuantizationError("FP8 dequantization produced nonfinite float32")
-    return result
+    return decoded
 
 
 def linear_scaled_fp8_reference(
@@ -470,11 +568,17 @@ def quantize_affine(
         raise QuantizationError(
             "quantize_affine is not defined for MLX microscaling schemes"
         )
-    scale, zero = _parameters(spec, values)
+    scale, zero = _raw_parameters(spec, values)
     source = _float32(source, spec.logical_shape, "source")
     with np.errstate(over="ignore", invalid="raise", divide="raise", under="ignore"):
-        rounded = np.rint(source / scale)
-        return np.asarray(np.clip(rounded + zero, *spec.code_range), dtype=numpy_dtype_for(spec.storage_dtype))
+        work = np.array(source, dtype=np.float32, order="C", copy=True)
+        _apply_parameter_inplace(work, scale, spec, np.divide)
+        np.rint(work, out=work)
+        if spec.zero_point_value_id is not None:
+            _apply_parameter_inplace(work, zero, spec, np.add)
+        low, high = spec.code_range
+        np.clip(work, np.float32(low), np.float32(high), out=work)
+        return work.astype(numpy_dtype_for(spec.storage_dtype))
 
 
 def linear_int8_reference(
