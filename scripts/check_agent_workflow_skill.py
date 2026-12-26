@@ -38,16 +38,6 @@ GUIDE_REL = Path("docs") / "AGENT_WORKFLOW.md"
 SKILL_REL = Path("skills") / "inferref" / "SKILL.md"
 OPENAI_YAML_REL = Path("skills") / "inferref" / "agents" / "openai.yaml"
 SKILL_DIR_REL = Path("skills") / "inferref"
-COMMAND_GROUPS = (
-    "agent",
-    "align",
-    "scenario",
-    "suite",
-    "contract",
-    "comparator",
-    "region",
-    "testcase",
-)
 
 _PATH_PATTERNS = (
     (re.compile(r"E:\\RiderProjects", re.IGNORECASE), "author machine path"),
@@ -69,16 +59,15 @@ _CREDENTIAL_PATTERNS = (
 )
 
 _COMMAND_RE = re.compile(
-    r"\binferref\b\s+([a-z][a-z0-9_]*)(?:\s+([a-z][a-z0-9_-]*))?"
+    r"\binferref\b((?:\s+[a-z][a-z0-9_-]*(?![A-Za-z0-9_./:\\-]))+)"
 )
 _FLAG_RE = re.compile(r"(?<![A-Za-z0-9])(--[a-z][a-z0-9-]*|-[a-z])(?![A-Za-z0-9])")
 
 
 @dataclasses.dataclass(frozen=True)
 class CliMetadata:
-    top_commands: frozenset[str]
-    group_commands: dict[str, frozenset[str]]
-    command_flags: dict[tuple[str, str | None], frozenset[str]]
+    subcommands: dict[tuple[str, ...], frozenset[str]]
+    command_flags: dict[tuple[str, ...], frozenset[str]]
     mcp_tools: frozenset[str]
 
 
@@ -89,7 +78,6 @@ import re
 import sys
 
 repo = sys.argv[1]
-groups = json.loads(sys.argv[2])
 flag_re = re.compile(r"(?<![A-Za-z0-9])(--[a-z][a-z0-9-]*|-[a-z])(?![A-Za-z0-9])")
 
 if repo not in sys.path:
@@ -110,22 +98,23 @@ def _parser_flags(parser):
     return sorted(set(flag_re.findall(parser.format_help())))
 
 
-root = build_parser()
-top_action = _subparsers_action(root)
-top_choices = top_action.choices if top_action is not None else {}
-
-top_commands = sorted(top_choices.keys())
-group_commands = {}
+subcommands = {}
 command_flags = {}
 
-for top_name, top_parser in top_choices.items():
-    command_flags[top_name] = _parser_flags(top_parser)
-    if top_name in groups:
-        sub_action = _subparsers_action(top_parser)
-        sub_choices = sub_action.choices if sub_action is not None else {}
-        group_commands[top_name] = sorted(sub_choices.keys())
-        for sub_name, sub_parser in sub_choices.items():
-            command_flags[f"{top_name} {sub_name}"] = _parser_flags(sub_parser)
+
+def _walk(parser, path):
+    key = " ".join(path)
+    command_flags[key] = _parser_flags(parser)
+    sub_action = _subparsers_action(parser)
+    if sub_action is None:
+        return
+    choices = sub_action.choices or {}
+    subcommands[key] = sorted(choices.keys())
+    for name, sub_parser in choices.items():
+        _walk(sub_parser, (*path, name))
+
+
+_walk(build_parser(), ())
 
 payload = capabilities().to_dict()
 mcp_tools = sorted(set(payload.get("data", {}).get("mcp_tools", [])))
@@ -133,8 +122,7 @@ mcp_tools = sorted(set(payload.get("data", {}).get("mcp_tools", [])))
 print(
     json.dumps(
         {
-            "top_commands": top_commands,
-            "group_commands": group_commands,
+            "subcommands": subcommands,
             "command_flags": command_flags,
             "mcp_tools": mcp_tools,
         }
@@ -151,7 +139,6 @@ def load_cli_metadata(repo: Path = REPO_ROOT) -> CliMetadata:
             "-c",
             _METADATA_PROBE,
             str(repo),
-            json.dumps(list(COMMAND_GROUPS)),
         ],
         cwd=repo,
         capture_output=True,
@@ -160,8 +147,7 @@ def load_cli_metadata(repo: Path = REPO_ROOT) -> CliMetadata:
     )
     if result.returncode != 0:
         return CliMetadata(
-            top_commands=frozenset(),
-            group_commands={group: frozenset() for group in COMMAND_GROUPS},
+            subcommands={},
             command_flags={},
             mcp_tools=frozenset(),
         )
@@ -169,26 +155,22 @@ def load_cli_metadata(repo: Path = REPO_ROOT) -> CliMetadata:
         raw = json.loads(result.stdout)
     except json.JSONDecodeError:
         return CliMetadata(
-            top_commands=frozenset(),
-            group_commands={group: frozenset() for group in COMMAND_GROUPS},
+            subcommands={},
             command_flags={},
             mcp_tools=frozenset(),
         )
 
-    command_flags: dict[tuple[str, str | None], frozenset[str]] = {}
-    for key, flag_list in raw.get("command_flags", {}).items():
-        parts = key.split(" ", 1)
-        if len(parts) == 2:
-            command_flags[(parts[0], parts[1])] = frozenset(flag_list)
-        else:
-            command_flags[(parts[0], None)] = frozenset(flag_list)
+    subcommands: dict[tuple[str, ...], frozenset[str]] = {
+        tuple(key.split()): frozenset(children)
+        for key, children in raw.get("subcommands", {}).items()
+    }
+    command_flags: dict[tuple[str, ...], frozenset[str]] = {
+        tuple(key.split()): frozenset(flag_list)
+        for key, flag_list in raw.get("command_flags", {}).items()
+    }
 
     return CliMetadata(
-        top_commands=frozenset(raw.get("top_commands", ())),
-        group_commands={
-            group: frozenset(raw.get("group_commands", {}).get(group, ()))
-            for group in COMMAND_GROUPS
-        },
+        subcommands=subcommands,
         command_flags=command_flags,
         mcp_tools=frozenset(raw.get("mcp_tools", ())),
     )
@@ -210,9 +192,9 @@ def main(
     repo = Path(args.repo).resolve()
     errors: list[str] = []
     mentions: tuple[
-        set[tuple[str, str | None]],
+        set[tuple[str, ...]],
         set[str],
-        dict[tuple[str, str | None], set[str]],
+        dict[tuple[str, ...], set[str]],
     ] = (
         set(),
         set(),
@@ -324,11 +306,11 @@ def _check_cleanliness(files: list[Path], errors: list[str]) -> None:
 def _extract_mentions(
     files: list[Path],
 ) -> tuple[
-    set[tuple[str, str]], set[str], dict[tuple[str, str], set[str]]
+    set[tuple[str, ...]], set[str], dict[tuple[str, ...], set[str]]
 ]:
-    commands: set[tuple[str, str]] = set()
+    commands: set[tuple[str, ...]] = set()
     tools: set[str] = set()
-    flags: dict[tuple[str, str], set[str]] = {}
+    flags: dict[tuple[str, ...], set[str]] = {}
     for path in files:
         text = path.read_text(encoding="utf-8")
         for kind, span in _code_spans(text):
@@ -351,9 +333,9 @@ def _extract_mentions(
 
 def _check_commands(
     mentions: tuple[
-        set[tuple[str, str | None]],
+        set[tuple[str, ...]],
         set[str],
-        dict[tuple[str, str | None], set[str]],
+        dict[tuple[str, ...], set[str]],
     ],
     errors: list[str],
     *,
@@ -363,32 +345,32 @@ def _check_commands(
     if metadata is None:
         metadata = load_cli_metadata(REPO_ROOT)
 
-    top_commands = metadata.top_commands
-    group_commands = metadata.group_commands
+    subcommands = metadata.subcommands
     command_flags = metadata.command_flags
     mcp_tools = metadata.mcp_tools
 
-    for top, sub in sorted(commands, key=lambda item: (item[0], item[1] or "")):
-        if top not in top_commands:
-            errors.append(
-                f"unknown CLI command: inferref {top}"
-                f"{(' ' + sub) if sub else ''}"
-            )
-            known_flags: frozenset[str] = frozenset()
-        elif sub and top in group_commands:
-            if sub not in group_commands[top]:
-                errors.append(
-                    f"unknown CLI subcommand: inferref {top} {sub}"
-                )
-                known_flags = frozenset()
-            else:
-                known_flags = command_flags.get((top, sub), frozenset())
-        else:
-            known_flags = command_flags.get((top, None), frozenset())
+    for tokens in sorted(commands):
+        path: tuple[str, ...] = ()
+        unknown = False
+        for token in tokens:
+            if path not in subcommands:
+                # Reached a leaf parser; remaining tokens are positional arguments.
+                break
+            if token not in subcommands[path]:
+                bad_path = (*path, token)
+                kind = "command" if not path else "subcommand"
+                errors.append(f"unknown CLI {kind}: inferref {' '.join(bad_path)}")
+                path = bad_path
+                unknown = True
+                break
+            path = (*path, token)
 
-        for flag in sorted(flags.get((top, sub), ())):
+        known_flags = (
+            frozenset() if unknown else command_flags.get(path, frozenset())
+        )
+        rendered = f"inferref {' '.join(path)}"
+        for flag in sorted(flags.get(tokens, ())):
             if flag not in known_flags:
-                rendered = f"inferref {top}" + (f" {sub}" if sub else "")
                 errors.append(f"unknown flag {flag!r} for {rendered}")
     for tool in sorted(tools):
         if tool not in mcp_tools:
@@ -404,30 +386,36 @@ def _code_spans(text: str) -> list[tuple[str, str]]:
     return spans
 
 
+def _is_continuation_line(line: str) -> bool:
+    return line.rstrip().endswith(("\\", "`"))
+
+
 def _span_commands(
     span: tuple[str, str],
-) -> list[tuple[tuple[str, str], set[str]]]:
+) -> list[tuple[tuple[str, ...], set[str]]]:
     kind, content = span
-    result: list[tuple[tuple[str, str], set[str]]] = []
+    result: list[tuple[tuple[str, ...], set[str]]] = []
     if kind == "inline":
         match = _COMMAND_RE.search(content)
         if match is not None:
-            result.append(
-                ((match.group(1), match.group(2)), _line_flags(content))
-            )
+            tokens = tuple(match.group(1).split())
+            result.append((tokens, _line_flags(content)))
         return result
-    current: tuple[str, str] | None = None
+    current: tuple[str, ...] | None = None
     for line in content.splitlines():
         match = _COMMAND_RE.search(line)
         if match is not None:
-            current = (match.group(1), match.group(2))
-            result.append((current, _line_flags(line)))
+            command = tuple(match.group(1).split())
+            result.append((command, _line_flags(line)))
+            current = command if _is_continuation_line(line) else None
             continue
         if not line.strip():
             current = None
             continue
         if current is not None:
             result.append((current, _line_flags(line)))
+            if not _is_continuation_line(line):
+                current = None
     return result
 
 
