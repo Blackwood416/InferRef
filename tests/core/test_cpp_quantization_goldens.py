@@ -23,6 +23,8 @@ from inferref.quantization import QuantizationError, QuantizationSpec, dequantiz
 from inferref.tensor import codec
 from inferref.testcase.validate import validate_testcase
 
+pytestmark = pytest.mark.cpp
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = REPO_ROOT / "scripts" / "generate_cpp_golden.py"
 FIXTURE_ROOT = REPO_ROOT / "tests" / "fixtures" / "cpp_quantization_goldens"
@@ -529,92 +531,13 @@ def test_generated_testcases_pass_standalone_validation() -> None:
         assert result.reproducible, case["name"]
 
 
-def _existing_selftest() -> Path | None:
-    override = os.environ.get("INFERREF_CPP_QUANTIZATION_SELFTEST")
-    if override:
-        return Path(override)
-    sources = [
-        *sorted((REPO_ROOT / "cpp" / "include" / "inferref").glob("*.hpp")),
-        REPO_ROOT / "cpp" / "examples" / "quantization_selftest" / "main.cpp",
-    ]
-    newest_source = max(
-        (path.stat().st_mtime for path in sources if path.is_file()),
-        default=0.0,
-    )
-    for build in sorted(REPO_ROOT.glob("cpp/build*")):
-        for candidate in (
-            build / "inferref_quantization_selftest.exe",
-            build / "inferref_quantization_selftest",
-            build / "Release" / "inferref_quantization_selftest.exe",
-            build / "Release" / "inferref_quantization_selftest",
-        ):
-            if candidate.is_file() and candidate.stat().st_mtime >= newest_source:
-                return candidate
-    return None
-
-
-def _build_selftest(tmp_path: Path) -> Path | None:
-    """Build only the quantization self-test; returns None without a toolchain."""
-
-    cmake = shutil.which("cmake")
-    if not cmake:
-        return None
-    build_dir = tmp_path / "cpp-build"
-    configure = subprocess.run(
-        [
-            cmake,
-            "-S",
-            str(REPO_ROOT / "cpp"),
-            "-B",
-            str(build_dir),
-            "-DCMAKE_BUILD_TYPE=Release",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if configure.returncode != 0:
-        return None
-    build = subprocess.run(
-        [
-            cmake,
-            "--build",
-            str(build_dir),
-            "--config",
-            "Release",
-            "--target",
-            "inferref_quantization_selftest",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if build.returncode != 0:
-        return None
-    for candidate in (
-        build_dir / "inferref_quantization_selftest.exe",
-        build_dir / "inferref_quantization_selftest",
-        build_dir / "Release" / "inferref_quantization_selftest.exe",
-        build_dir / "Release" / "inferref_quantization_selftest",
-    ):
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def test_cpp_selftest_matches_python_goldens(tmp_path: Path) -> None:
+def test_cpp_selftest_matches_python_goldens(
+    quantization_selftest_binary: Path,
+) -> None:
     """Bit-for-bit float32 agreement between the Python goldens and C++."""
 
-    selftest = _existing_selftest() or _build_selftest(tmp_path)
-    if selftest is None:
-        pytest.skip("no C++ toolchain or existing quantization self-test binary")
-
     result = subprocess.run(
-        [str(selftest), str(FIXTURE_ROOT)],
+        [str(quantization_selftest_binary), str(FIXTURE_ROOT)],
         capture_output=True,
         text=True,
         encoding="utf-8",

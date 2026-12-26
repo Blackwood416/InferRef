@@ -81,6 +81,7 @@ testpaths = ["tests"]
 markers = [
     "slow: end-to-end tests that build and install a fixture distribution",
     "mlx: integration tests requiring the optional mlx package",
+    "cpp: tests that configure and build C++ targets with CMake",
 ]
 addopts = ["-m", "not slow"]
 
