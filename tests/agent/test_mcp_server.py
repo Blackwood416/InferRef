@@ -172,3 +172,75 @@ def test_mcp_run_scenario_enforces_paths_and_runs(
             assert payload["data"]["status"] == "pass"
 
     asyncio.run(exercise())
+
+
+def test_mcp_server_tools_support_comparator(tmp_path: Path) -> None:
+    import numpy as np
+
+    from inferref.tensor import codec
+    from inferref.testcase.requirements import derive_requirements
+
+    tc_dir = tmp_path / "tc_mcp"
+    tc_dir.mkdir(parents=True, exist_ok=True)
+    in_path = codec.write_array(
+        tc_dir / "inputs" / "x.irtensor", np.array([1.0, 2.0], dtype=np.float32)
+    )
+    ref_path = codec.write_array(
+        tc_dir / "reference" / "y.irtensor", np.array([2.0, 4.0], dtype=np.float32)
+    )
+    in_meta = codec.read(in_path).to_metadata()
+    ref_meta = codec.read(ref_path).to_metadata()
+    manifest = {
+        "format": "inferref-testcase",
+        "format_version": "0.3",
+        "name": "test_op",
+        "origin": {"trace": "trace", "operator_id": 1},
+        "reproducible": True,
+        "inputs": [{"name": "x", "value_id": 1, "payload": "inputs/x.irtensor", **in_meta}],
+        "outputs": [
+            {"name": "y", "value_id": 2, "payload": "reference/y.irtensor", **ref_meta}
+        ],
+        "nodes": [
+            {
+                "id": 1,
+                "operator": "aten::mul",
+                "positional_args": [{"kind": "tensor", "value_id": 1}],
+                "keyword_args": {},
+                "result": {"kind": "tensor", "value_id": 2},
+            }
+        ],
+        "values": [
+            {"id": 1, "storage_id": 11, **in_meta},
+            {"id": 2, "storage_id": 12, **ref_meta},
+        ],
+    }
+    manifest["requirements"] = derive_requirements(manifest)
+    (tc_dir / "testcase.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    engine_out = tmp_path / "engine_out_mcp"
+    engine_out.mkdir(parents=True, exist_ok=True)
+    codec.write_array(
+        engine_out / "y.irtensor", np.array([2.0, 4.0], dtype=np.float32)
+    )
+
+    async def exercise() -> None:
+        async with Client(
+            create_server(read_roots=[tmp_path], write_roots=[tmp_path])
+        ) as client:
+            result = await client.call_tool(
+                "inferref_compare_outputs",
+                {
+                    "testcase": str(tc_dir),
+                    "engine_output": str(engine_out),
+                    "comparator": "tensor/numeric/v1",
+                    "atol": 0.001,
+                },
+            )
+            payload = result.structured_content
+            assert payload["operation"] == "compare_outputs"
+            assert payload["status"] == "pass"
+            assert "effective_comparison" in payload["data"]
+            assert payload["data"]["effective_comparison"]["comparator"] == "tensor/numeric/v1"
+            assert payload["data"]["effective_comparison"]["config"]["atol"] == 0.001
+
+    asyncio.run(exercise())

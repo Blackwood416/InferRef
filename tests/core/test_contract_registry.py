@@ -1071,39 +1071,117 @@ def test_contract_list_cli_with_real_distribution(
     )
 
 
+def _build_fixture_wheel(fixture: Path, output_dir: Path) -> Path:
+    """Build a pure-Python wheel for ``tests/fixtures/contract_pack`` offline."""
+
+    import base64
+    import hashlib
+    import zipfile
+
+    dist_name = "inferref_qwen"
+    version = "0.1.0"
+    dist_info = f"{dist_name}-{version}.dist-info"
+    wheel_path = output_dir / f"{dist_name}-{version}-py3-none-any.whl"
+    records: list[str] = []
+
+    def _add_bytes(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
+        zf.writestr(arcname, data)
+        digest = (
+            base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        records.append(f"{arcname},sha256={digest},{len(data)}")
+
+    package_root = fixture / dist_name
+    with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted(package_root.rglob("*.py")):
+            rel = path.relative_to(fixture).as_posix()
+            _add_bytes(zf, rel, path.read_bytes())
+
+        _add_bytes(
+            zf,
+            f"{dist_info}/METADATA",
+            (
+                "Metadata-Version: 2.1\n"
+                "Name: inferref-qwen\n"
+                f"Version: {version}\n"
+                "Summary: Fixture contract pack for InferRef contract registry tests\n"
+                "Requires-Python: >=3.10\n"
+            ).encode(),
+        )
+        _add_bytes(
+            zf,
+            f"{dist_info}/WHEEL",
+            (
+                b"Wheel-Version: 1.0\n"
+                b"Generator: inferref-test\n"
+                b"Root-Is-Purelib: true\n"
+                b"Tag: py3-none-any\n"
+            ),
+        )
+        _add_bytes(
+            zf,
+            f"{dist_info}/entry_points.txt",
+            (
+                b"[inferref.contracts]\n"
+                b"qwen = inferref_qwen.contracts:build\n"
+                b"qwen-broken = inferref_qwen.contracts:build_broken\n"
+            ),
+        )
+        record_name = f"{dist_info}/RECORD"
+        records.append(f"{record_name},,")
+        zf.writestr(record_name, ("\n".join(records) + "\n").encode())
+
+    return wheel_path
+
+
 @pytest.mark.slow
 def test_fixture_pack_pip_install_end_to_end(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Acceptance 1: a real ``pip install`` of the fixture distribution."""
+    """Acceptance 1: a real offline ``pip install`` of the fixture distribution."""
 
+    import importlib.util
     import subprocess
     import sys
 
     target = tmp_path / "site"
     fixture = REPO_ROOT / "tests" / "fixtures" / "contract_pack"
-    # Use pip's standard build isolation instead of --no-build-isolation: the
-    # host venv's setuptools is not guaranteed (Python 3.12+ venvs ship none,
-    # Python 3.10 venvs ship a version that needs the separate wheel package),
-    # while an isolated build env provisions the declared backend for us.
-    try:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "install",
-                "--no-deps",
-                "--target",
-                str(target),
-                str(fixture),
-            ],
-            capture_output=True,
-            check=False,
-            text=True,
-        )
-    except FileNotFoundError as exc:  # pragma: no cover - exotic environments
-        pytest.skip(f"pip is unavailable: {exc}")
+    wheel = _build_fixture_wheel(fixture, tmp_path)
+
+    if importlib.util.find_spec("pip") is not None:
+        cmd = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-deps",
+            "--no-index",
+            "--target",
+            str(target),
+            str(wheel),
+        ]
+    elif (uv := shutil.which("uv")) is not None:
+        cmd = [
+            uv,
+            "pip",
+            "install",
+            "--no-deps",
+            "--offline",
+            "--target",
+            str(target),
+            str(wheel),
+        ]
+    else:  # pragma: no cover - exotic environments
+        pytest.skip("neither pip nor uv is available")
+
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        check=False,
+        text=True,
+    )
     assert result.returncode == 0, result.stderr[-2000:]
 
     monkeypatch.syspath_prepend(str(target))

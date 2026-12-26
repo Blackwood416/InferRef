@@ -5,7 +5,7 @@ Tests:
 2. Conditional format versioning (testcase 0.2 vs 0.3, suite 0.2 vs 0.3, comparison_requires_0_3, Suite.to_dict preservation).
 3. Two-Axis tolerance resolution and effective_comparison with fine-grained sources tracking.
 4. Pre-flight validation before engine execution.
-5. End-to-end propagation through testcase, suite, scenario, agent protocol, and MCP server.
+5. End-to-end propagation through testcase, suite, scenario, and agent protocol.
 """
 
 from __future__ import annotations
@@ -657,24 +657,18 @@ def test_cli_compare_with_comparator_flag(tmp_path: Path) -> None:
     assert rc == 0
 
 
-def test_mcp_server_tools_support_comparator(tmp_path: Path) -> None:
-    pytest.importorskip("mcp")
-    from inferref.agent.mcp_server import create_server
-
-    server = create_server(read_roots=[tmp_path], write_roots=[tmp_path])
-    assert server is not None
-
-    tc_dir = tmp_path / "tc_mcp"
+def test_agent_compare_outputs_supports_comparator(tmp_path: Path) -> None:
+    tc_dir = tmp_path / "tc_agent_cmp"
     _create_minimal_testcase(tc_dir, format_version="0.3")
 
-    engine_out = tmp_path / "engine_out_mcp"
+    engine_out = tmp_path / "engine_out_agent_cmp"
     engine_out.mkdir(parents=True, exist_ok=True)
     _write_irtensor(engine_out / "y.irtensor", np.array([2.0, 4.0], dtype=np.float32))
 
-    # Test compare_outputs tool logic
     resp = compare_outputs(tc_dir, engine_out, comparator="tensor/numeric/v1", atol=0.001)
     assert resp.status == "pass"
     assert "effective_comparison" in resp.data
+    assert resp.data["effective_comparison"]["comparator"] == "tensor/numeric/v1"
     assert resp.data["effective_comparison"]["config"]["atol"] == 0.001
 
 
