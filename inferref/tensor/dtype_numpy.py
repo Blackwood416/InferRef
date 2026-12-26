@@ -82,6 +82,30 @@ def is_carried_as_raw(name: str) -> bool:
     return name == "bfloat16" or name in FLOAT8_DTYPES
 
 
+def _build_float8_table(dtype: str) -> np.ndarray:
+    """Precompute the 256-entry float32 lookup table for a native FP8 dtype."""
+    bits = np.arange(256, dtype=np.uint8)
+    mantissa_bits, bias = (3, 7) if dtype == "float8_e4m3fn" else (2, 15)
+    magnitude = bits & 0x7F
+    exponent = (magnitude >> mantissa_bits).astype(np.int32)
+    mantissa = (magnitude & ((1 << mantissa_bits) - 1)).astype(np.float32)
+    significand = np.where(exponent == 0, mantissa, mantissa + (1 << mantissa_bits))
+    values = np.ldexp(significand, np.maximum(exponent, 1) - bias - mantissa_bits)
+    if dtype == "float8_e4m3fn":
+        values = np.where(magnitude == 0x7F, np.float32(np.nan), values)
+    else:
+        values = np.where(magnitude == 0x7C, np.float32(np.inf), values)
+        values = np.where(magnitude > 0x7C, np.float32(np.nan), values)
+    table = np.copysign(values, np.where(bits & 0x80, -1.0, 1.0)).astype(np.float32)
+    table.setflags(write=False)
+    return table
+
+
+_FLOAT8_TABLES: dict[str, np.ndarray] = {
+    dtype: _build_float8_table(dtype) for dtype in FLOAT8_DTYPES
+}
+
+
 def float8_bytes_to_float32(raw: np.ndarray, dtype: str) -> np.ndarray:
     """Decode native FP8 bytes, preserving signed zeros, infinities and NaNs.
 
@@ -94,18 +118,7 @@ def float8_bytes_to_float32(raw: np.ndarray, dtype: str) -> np.ndarray:
     bits = np.asarray(raw)
     if bits.dtype != np.dtype("uint8"):
         raise ValueError("FP8 decoding requires raw uint8 bit patterns")
-    mantissa_bits, bias = (3, 7) if dtype == "float8_e4m3fn" else (2, 15)
-    magnitude = bits & 0x7f
-    exponent = (magnitude >> mantissa_bits).astype(np.int32)
-    mantissa = (magnitude & ((1 << mantissa_bits) - 1)).astype(np.float32)
-    significand = np.where(exponent == 0, mantissa, mantissa + (1 << mantissa_bits))
-    values = np.ldexp(significand, np.maximum(exponent, 1) - bias - mantissa_bits)
-    if dtype == "float8_e4m3fn":
-        values = np.where(magnitude == 0x7f, np.float32(np.nan), values)
-    else:
-        values = np.where(magnitude == 0x7c, np.float32(np.inf), values)
-        values = np.where(magnitude > 0x7c, np.float32(np.nan), values)
-    return np.copysign(values, np.where(bits & 0x80, -1.0, 1.0)).astype(np.float32)
+    return np.asarray(_FLOAT8_TABLES[dtype][bits], dtype=np.float32)
 
 
 def bfloat16_bytes_to_float32(raw: np.ndarray) -> np.ndarray:
