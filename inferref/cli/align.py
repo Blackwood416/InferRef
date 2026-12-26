@@ -73,7 +73,7 @@ def cmd_align_init(args: argparse.Namespace) -> int:
     try:
         pkg = TracePackage.load(trace_path)
         adapter = EngineAdapter.load(adapter_path)
-        trace_digest = trace_metadata_sha256(pkg.root)
+        trace_digest = trace_metadata_sha256(pkg.root, package=pkg)
         adapter_digest = normalized_adapter_sha256(adapter.to_dict())
 
         import shutil

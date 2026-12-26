@@ -657,7 +657,7 @@ def alignment_init(
 
         pkg = TracePackage.load(t_path)
         adapter = EngineAdapter.load(a_path)
-        trace_sha = trace_metadata_sha256(pkg.root)
+        trace_sha = trace_metadata_sha256(pkg.root, package=pkg)
         adapter_sha = normalized_adapter_sha256(adapter.to_dict())
 
         if force and s_dir.exists():

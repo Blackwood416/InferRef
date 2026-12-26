@@ -254,7 +254,10 @@ class AlignmentRunner:
             )
 
         trace_path = getattr(package, "root", None) or package
-        trace_sha = trace_metadata_sha256(trace_path)
+        trace_sha = trace_metadata_sha256(
+            trace_path,
+            package=package if isinstance(package, TracePackage) else None,
+        )
         session_trace_sha = store.snapshot.source.get("trace", {}).get("metadata_sha256")
         if session_trace_sha and trace_sha != session_trace_sha:
             raise ValueError(
@@ -353,7 +356,9 @@ class AlignmentRunner:
         # A long-lived API runner must not reuse testcases after source code or
         # scale bytes changed since construction. CLI calls normally recreate
         # the runner, but both entry points share this freshness check.
-        current_trace_sha = trace_metadata_sha256(self.package.root)
+        current_trace_sha = trace_metadata_sha256(
+            self.package.root, package=self.package
+        )
         expected_trace_sha = self.store.snapshot.source.get("trace", {}).get("metadata_sha256")
         if expected_trace_sha and current_trace_sha != expected_trace_sha:
             raise ValueError("trace metadata digest mismatch: source changed during alignment session")
@@ -617,7 +622,9 @@ class AlignmentRunner:
             boundary_id = step_boundary_id(step_id)
         if not session_is_v0_2(self.store.snapshot):
             raise ValueError("step boundaries require an alignment session v0.2")
-        current_trace_sha = trace_metadata_sha256(self.package.root)
+        current_trace_sha = trace_metadata_sha256(
+            self.package.root, package=self.package
+        )
         expected_trace_sha = self.store.snapshot.source.get("trace", {}).get(
             "metadata_sha256"
         )
