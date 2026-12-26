@@ -28,10 +28,6 @@ METRIC_NAMES = (
 )
 
 
-def _finite_pairs(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    return np.isfinite(a) & np.isfinite(b)
-
-
 @dataclass
 class Metrics:
     """Numerical comparison result for one tensor pair (SPEC §27)."""
@@ -112,13 +108,47 @@ def compute_metrics(
         return metrics
 
     is_complex = np.iscomplexobj(ref) or np.iscomplexobj(act)
-    ref_f = ref.astype(np.complex128) if is_complex else ref.astype(np.float64)
-    act_f = act.astype(np.complex128) if is_complex else act.astype(np.float64)
+    target_dtype = np.complex128 if is_complex else np.float64
+    ref_f = ref.astype(target_dtype, copy=False)
+    act_f = act.astype(target_dtype, copy=False)
 
-    metrics.nan_count = int(np.isnan(act_f).sum())
-    metrics.inf_count = int(np.isinf(act_f).sum())
-    metrics.reference_nan_count = int(np.isnan(ref_f).sum())
-    metrics.reference_inf_count = int(np.isinf(ref_f).sum())
+    ref_finite = np.isfinite(ref_f)
+    act_finite = np.isfinite(act_f)
+    if ref_finite.all() and act_finite.all():
+        if np.array_equal(ref_f, act_f):
+            metrics.exact_match = True
+            metrics.cosine_similarity = 1.0
+            return metrics
+
+        if is_complex or ref_f.ndim == 0:
+            diff = np.abs(act_f - ref_f)
+        else:
+            diff = act_f - ref_f
+            np.abs(diff, out=diff)
+        metrics.max_abs_error = float(diff.max())
+        metrics.mean_abs_error = float(diff.mean())
+        diff_flat = diff.reshape(-1)
+        metrics.rmse = float(np.sqrt(np.dot(diff_flat, diff_flat) / diff.size))
+        denom = np.abs(ref_f)
+        rel = np.zeros_like(diff)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            np.divide(diff, denom, out=rel, where=denom > 0)
+        metrics.max_rel_error = float(np.nanmax(rel)) if rel.size else 0.0
+        metrics.cosine_similarity = _cosine(ref_f, act_f)
+
+        with np.errstate(invalid="ignore"):
+            tol = np.multiply(denom, rtol, out=rel)
+            tol += atol
+            mismatches = ~(diff <= tol)
+        _record_mismatches(metrics, mismatches, ref_f, act_f)
+        return metrics
+
+    ref_nonfinite = ref_f[~ref_finite]
+    act_nonfinite = act_f[~act_finite]
+    metrics.nan_count = int(np.isnan(act_nonfinite).sum())
+    metrics.inf_count = int(np.isinf(act_nonfinite).sum())
+    metrics.reference_nan_count = int(np.isnan(ref_nonfinite).sum())
+    metrics.reference_inf_count = int(np.isinf(ref_nonfinite).sum())
 
     metrics.exact_match = bool(np.array_equal(ref_f, act_f, equal_nan=equal_nan))
 
@@ -126,32 +156,43 @@ def compute_metrics(
     # separately: matching NaN/Inf placement is fine, differing placement is a
     # mismatch in its own right. inf - inf legitimately produces nan here, and
     # those elements are excluded from the aggregates below.
-    finite = _finite_pairs(ref_f, act_f)
-    nonfinite_agree = _nonfinite_agreement(ref_f, act_f, equal_nan=equal_nan)
-    metrics.nan_mismatch = bool((~finite & ~nonfinite_agree).any())
+    finite = ref_finite & act_finite
+    nonfinite = ~finite
+    nonfinite_agree = _nonfinite_agreement(
+        ref_f[nonfinite], act_f[nonfinite], equal_nan=equal_nan
+    )
+    metrics.nan_mismatch = bool((~nonfinite_agree).any())
 
-    with np.errstate(invalid="ignore"):
-        diff = np.abs(act_f - ref_f)
+    within = np.zeros(ref_f.shape, dtype=bool)
+    within[nonfinite] = nonfinite_agree
+
     if finite.any():
-        finite_diff = diff[finite]
+        finite_ref = ref_f[finite]
+        finite_act = act_f[finite]
+        finite_diff = np.abs(finite_act - finite_ref)
         metrics.max_abs_error = float(finite_diff.max())
         metrics.mean_abs_error = float(finite_diff.mean())
         metrics.rmse = float(np.sqrt(np.mean(np.square(finite_diff))))
-        denom = np.abs(ref_f[finite])
+        denom = np.abs(finite_ref)
         with np.errstate(divide="ignore", invalid="ignore"):
             rel = np.where(denom > 0, finite_diff / denom, 0.0)
         metrics.max_rel_error = float(np.nanmax(rel)) if rel.size else 0.0
-        metrics.cosine_similarity = _cosine(ref_f[finite], act_f[finite])
+        metrics.cosine_similarity = _cosine(finite_ref, finite_act)
+        with np.errstate(invalid="ignore"):
+            within[finite] = finite_diff <= (atol + rtol * denom)
     else:
         metrics.cosine_similarity = 1.0 if metrics.exact_match else 0.0
 
-    # Tolerance test, treating disagreeing non-finite entries as mismatches.
-    with np.errstate(invalid="ignore"):
-        within = np.zeros(ref_f.shape, dtype=bool)
-        within[finite] = diff[finite] <= (atol + rtol * np.abs(ref_f[finite]))
-        within[~finite] = nonfinite_agree[~finite]
+    _record_mismatches(metrics, ~within, ref_f, act_f)
+    return metrics
 
-    mismatches = ~within
+
+def _record_mismatches(
+    metrics: Metrics,
+    mismatches: np.ndarray,
+    ref_f: np.ndarray,
+    act_f: np.ndarray,
+) -> None:
     metrics.mismatch_count = int(mismatches.sum())
     if metrics.mismatch_count:
         flat = int(np.argmax(mismatches.reshape(-1)))
@@ -161,7 +202,6 @@ def compute_metrics(
         )
         metrics.first_mismatch_reference = _scalar(ref_f.reshape(-1)[flat])
         metrics.first_mismatch_actual = _scalar(act_f.reshape(-1)[flat])
-    return metrics
 
 
 def _nonfinite_agreement(

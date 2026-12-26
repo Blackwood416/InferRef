@@ -151,6 +151,182 @@ def test_empty_tensors_match() -> None:
     assert m.mismatch_count == 0
 
 
+def _reference_compute_metrics(
+    reference: np.ndarray,
+    actual: np.ndarray,
+    *,
+    atol: float = 0.0,
+    rtol: float = 0.0,
+    equal_nan: bool = True,
+) -> dict[str, object]:
+    """Reference implementation matching original compute_metrics semantics."""
+    from inferref.compare.metrics import Metrics, _cosine, _nonfinite_agreement, _scalar
+
+    ref = np.asarray(reference)
+    act = np.asarray(actual)
+    metrics = Metrics(element_count=int(ref.size))
+    if ref.size == 0:
+        metrics.exact_match = True
+        return metrics.to_dict()
+
+    is_complex = np.iscomplexobj(ref) or np.iscomplexobj(act)
+    ref_f = ref.astype(np.complex128) if is_complex else ref.astype(np.float64)
+    act_f = act.astype(np.complex128) if is_complex else act.astype(np.float64)
+
+    metrics.nan_count = int(np.isnan(act_f).sum())
+    metrics.inf_count = int(np.isinf(act_f).sum())
+    metrics.reference_nan_count = int(np.isnan(ref_f).sum())
+    metrics.reference_inf_count = int(np.isinf(ref_f).sum())
+    metrics.exact_match = bool(np.array_equal(ref_f, act_f, equal_nan=equal_nan))
+
+    finite = np.isfinite(ref_f) & np.isfinite(act_f)
+    nonfinite_agree = _nonfinite_agreement(ref_f, act_f, equal_nan=equal_nan)
+    metrics.nan_mismatch = bool((~finite & ~nonfinite_agree).any())
+
+    with np.errstate(invalid="ignore"):
+        diff = np.abs(act_f - ref_f)
+    if finite.any():
+        finite_diff = diff[finite]
+        metrics.max_abs_error = float(finite_diff.max())
+        metrics.mean_abs_error = float(finite_diff.mean())
+        metrics.rmse = float(np.sqrt(np.mean(np.square(finite_diff))))
+        denom = np.abs(ref_f[finite])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rel = np.where(denom > 0, finite_diff / denom, 0.0)
+        metrics.max_rel_error = float(np.nanmax(rel)) if rel.size else 0.0
+        metrics.cosine_similarity = _cosine(ref_f[finite], act_f[finite])
+    else:
+        metrics.cosine_similarity = 1.0 if metrics.exact_match else 0.0
+
+    with np.errstate(invalid="ignore"):
+        within = np.zeros(ref_f.shape, dtype=bool)
+        within[finite] = diff[finite] <= (atol + rtol * np.abs(ref_f[finite]))
+        within[~finite] = nonfinite_agree[~finite]
+
+    mismatches = ~within
+    metrics.mismatch_count = int(mismatches.sum())
+    if metrics.mismatch_count:
+        flat = int(np.argmax(mismatches.reshape(-1)))
+        metrics.first_mismatch_flat_index = flat
+        metrics.first_mismatch_index = tuple(
+            int(i) for i in np.unravel_index(flat, ref_f.shape)
+        )
+        metrics.first_mismatch_reference = _scalar(ref_f.reshape(-1)[flat])
+        metrics.first_mismatch_actual = _scalar(act_f.reshape(-1)[flat])
+    return metrics.to_dict()
+
+
+def _assert_metrics_dict_equal(actual: dict[str, object], expected: dict[str, object]) -> None:
+    assert actual.keys() == expected.keys()
+    for key, exp_val in expected.items():
+        act_val = actual[key]
+        if key == "first_mismatch":
+            assert isinstance(act_val, dict) and isinstance(exp_val, dict)
+            assert act_val["flat_index"] == exp_val["flat_index"]
+            assert act_val["index"] == exp_val["index"]
+            for field in ("reference", "actual"):
+                a_f = act_val[field]
+                e_f = exp_val[field]
+                if np.isnan(e_f):
+                    assert np.isnan(a_f), f"{key}.{field}: expected nan, got {a_f}"
+                else:
+                    assert a_f == pytest.approx(e_f, rel=1e-12, abs=1e-15)
+        elif isinstance(exp_val, float):
+            if np.isnan(exp_val):
+                assert np.isnan(act_val), f"{key}: expected nan, got {act_val}"
+            else:
+                assert act_val == pytest.approx(exp_val, rel=1e-12, abs=1e-15), key
+        else:
+            assert act_val == exp_val, f"{key}: {act_val!r} != {exp_val!r}"
+
+
+@pytest.mark.parametrize(
+    ("name", "reference", "actual", "atol", "rtol", "equal_nan"),
+    [
+        ("empty_1d", np.zeros(0), np.zeros(0), 0.0, 0.0, True),
+        ("empty_nd", np.zeros((2, 0, 3)), np.zeros((2, 0, 3)), 1e-5, 1e-5, True),
+        ("scalar_exact", np.array(3.5), np.array(3.5), 0.0, 0.0, True),
+        ("scalar_mismatch", np.array(1.0), np.array(2.0), 0.0, 0.0, True),
+        ("scalar_nan_equal", np.array(np.nan), np.array(np.nan), 0.0, 0.0, True),
+        ("scalar_nan_unequal", np.array(np.nan), np.array(np.nan), 0.0, 0.0, False),
+        ("all_zero_exact", np.zeros((2, 3)), np.zeros((2, 3)), 0.0, 0.0, True),
+        ("all_zero_vs_nonzero", np.zeros(4), np.array([0.0, 1e-3, 0.0, 0.0]), 0.0, 0.0, True),
+        ("exact_match_signed_zero", np.array([-0.0, 1.5, -2.5]), np.array([0.0, 1.5, -2.5]), 0.0, 0.0, True),
+        ("exact_match_noncontiguous", np.arange(12.0).reshape(3, 4).T, np.arange(12.0).reshape(3, 4).T.copy(), 0.0, 0.0, True),
+        ("close_pass", np.array([[1.0, -2.0], [0.0, 10.0]]), np.array([[1.0 + 1e-6, -2.0 - 1e-6], [1e-7, 10.0 + 1e-5]]), 1e-5, 1e-5, True),
+        ("close_mismatch", np.array([[1.0, -2.0], [0.0, 10.0]]), np.array([[1.0 + 1e-6, -2.0 - 0.1], [1e-7, 10.0 + 0.5]]), 1e-5, 1e-5, True),
+        ("mixed_nan_inf_match", np.array([1.0, np.nan, np.inf, -np.inf, 2.0]), np.array([1.0, np.nan, np.inf, -np.inf, 2.0001]), 1e-3, 0.0, True),
+        ("mixed_nan_inf_mismatch", np.array([1.0, np.nan, np.inf, -np.inf, 2.0]), np.array([1.0, 5.0, -np.inf, -np.inf, 2.5]), 1e-3, 0.0, True),
+        ("mixed_one_side_nonfinite", np.array([1.0, 2.0, 3.0]), np.array([1.0, np.nan, np.inf]), 0.0, 0.0, True),
+        ("equal_nan_false_mixed", np.array([1.0, np.nan, 3.0]), np.array([1.0, np.nan, 3.0]), 0.0, 0.0, False),
+        ("all_nonfinite_match", np.array([np.nan, np.inf, -np.inf]), np.array([np.nan, np.inf, -np.inf]), 0.0, 0.0, True),
+        ("all_nonfinite_equal_nan_false", np.array([np.nan, np.inf, -np.inf]), np.array([np.nan, np.inf, -np.inf]), 0.0, 0.0, False),
+        ("all_nonfinite_inf_flip", np.array([np.inf, -np.inf]), np.array([-np.inf, -np.inf]), 0.0, 0.0, True),
+        ("complex64_exact", np.array([1 + 2j, -3 + 4j], dtype=np.complex64), np.array([1 + 2j, -3 + 4j], dtype=np.complex64), 0.0, 0.0, True),
+        ("complex64_close_mismatch", np.array([1 + 2j, -3 + 4j], dtype=np.complex64), np.array([1 + 2j, -3 + 4.5j], dtype=np.complex64), 1e-3, 0.0, True),
+        ("complex128_nonfinite", np.array([1 + 0j, complex(np.nan, np.inf), complex(np.inf, 1.0)], dtype=np.complex128), np.array([1 + 0j, complex(np.nan, np.inf), complex(np.inf, 2.0)], dtype=np.complex128), 0.0, 0.0, True),
+        ("complex128_equal_nan_false", np.array([complex(np.nan, np.inf)], dtype=np.complex128), np.array([complex(np.nan, np.inf)], dtype=np.complex128), 0.0, 0.0, False),
+    ],
+)
+def test_compute_metrics_parity_across_edge_cases(
+    name: str,
+    reference: np.ndarray,
+    actual: np.ndarray,
+    atol: float,
+    rtol: float,
+    equal_nan: bool,
+) -> None:
+    got = compute_metrics(reference, actual, atol=atol, rtol=rtol, equal_nan=equal_nan).to_dict()
+    expected = _reference_compute_metrics(reference, actual, atol=atol, rtol=rtol, equal_nan=equal_nan)
+    _assert_metrics_dict_equal(got, expected)
+
+
+def test_compute_metrics_does_not_copy_comparable_dtypes() -> None:
+    class _NoCopyCheckArray(np.ndarray):
+        def astype(self, dtype, order="K", casting="unsafe", subok=True, copy=True):
+            if copy and np.dtype(dtype) == self.dtype:
+                raise AssertionError(f"unexpected copy=True astype({dtype})")
+            return super().astype(
+                dtype, order=order, casting=casting, subok=subok, copy=copy
+            )
+
+    ref_f64 = np.array([1.0, 2.0, 3.0], dtype=np.float64).view(_NoCopyCheckArray)
+    act_f64 = np.array([1.0, 2.5, 3.0], dtype=np.float64).view(_NoCopyCheckArray)
+    m = compute_metrics(ref_f64, act_f64)
+    assert m.mismatch_count == 1
+
+    m_exact = compute_metrics(ref_f64, ref_f64)
+    assert m_exact.exact_match
+
+    ref_c128 = np.array([1 + 2j, 3 - 4j], dtype=np.complex128).view(_NoCopyCheckArray)
+    act_c128 = np.array([1 + 2j, 3 - 5j], dtype=np.complex128).view(_NoCopyCheckArray)
+    m_c = compute_metrics(ref_c128, act_c128)
+    assert m_c.mismatch_count == 1
+
+
+def test_compute_metrics_exact_match_bypasses_full_error_computation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inferref.compare import metrics as metrics_mod
+
+    def _should_not_run(*args, **kwargs):
+        raise AssertionError("exact-match fast path should bypass full error computation")
+
+    monkeypatch.setattr(metrics_mod, "_cosine", _should_not_run)
+    monkeypatch.setattr(metrics_mod, "_record_mismatches", _should_not_run)
+
+    a = np.array([1.0, -2.5, 0.0, 4.0], dtype=np.float64)
+    m = compute_metrics(a, a.copy())
+    assert m.exact_match is True
+    assert m.cosine_similarity == 1.0
+    assert m.max_abs_error == 0.0
+    assert m.max_rel_error == 0.0
+    assert m.mean_abs_error == 0.0
+    assert m.rmse == 0.0
+    assert m.mismatch_count == 0
+    assert m.first_mismatch_index is None
+
+
 # -- tolerance policy ------------------------------------------------------
 
 
