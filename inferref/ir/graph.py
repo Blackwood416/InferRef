@@ -6,6 +6,7 @@ trace inputs/outputs.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -50,6 +51,8 @@ class Graph:
     def _invalidate_lazy_indices(self) -> None:
         """Clear all lazily constructed adjacency, order, and module caches."""
         self._ops_order_cache: tuple[OperatorRecord, ...] | None = None
+        self._op_exec_indices_cache: tuple[int, ...] | None = None
+        self._op_exec_ids_cache: tuple[int, ...] | None = None
         self._op_exec_rank_cache: dict[int, int] | None = None
         self._ops_order_stamp: tuple[list[OperatorRecord], int] | None = None
 
@@ -95,6 +98,8 @@ class Graph:
         stamp = self._ops_order_stamp
         if (
             self._ops_order_cache is not None
+            and self._op_exec_indices_cache is not None
+            and self._op_exec_ids_cache is not None
             and stamp is not None
             and stamp[0] is self.operators
             and stamp[1] == len(self.operators)
@@ -102,9 +107,24 @@ class Graph:
             return self._ops_order_cache
         ordered = tuple(sorted(self.operators, key=lambda o: o.execution_index))
         self._ops_order_cache = ordered
+        self._op_exec_indices_cache = tuple(op.execution_index for op in ordered)
+        self._op_exec_ids_cache = tuple(op.id for op in ordered)
         self._op_exec_rank_cache = {op.id: idx for idx, op in enumerate(ordered)}
         self._ops_order_stamp = (self.operators, len(self.operators))
         return ordered
+
+    def op_ids_in_execution_span(
+        self, first_execution_index: int, last_execution_index: int
+    ) -> tuple[int, ...]:
+        """Return operator ids in execution order with ``first <= execution_index <= last``."""
+        if first_execution_index > last_execution_index:
+            return ()
+        self._ensure_ops_order()
+        assert self._op_exec_indices_cache is not None
+        assert self._op_exec_ids_cache is not None
+        start = bisect_left(self._op_exec_indices_cache, first_execution_index)
+        end = bisect_right(self._op_exec_indices_cache, last_execution_index)
+        return self._op_exec_ids_cache[start:end]
 
     def op_execution_rank_index(self) -> dict[int, int]:
         """Map ``op.id`` to its position in execution order."""

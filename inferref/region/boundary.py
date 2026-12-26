@@ -93,7 +93,7 @@ def nodes_between(graph: Graph, from_op: int, to_op: int) -> list[int]:
     hi = graph.op(to_op).execution_index
     if lo > hi:
         lo, hi = hi, lo
-    return [op.id for op in graph.ops_in_execution_order() if lo <= op.execution_index <= hi]
+    return list(graph.op_ids_in_execution_span(lo, hi))
 
 
 def nodes_for_module(graph: Graph, module_ids: Sequence[int]) -> list[int]:
