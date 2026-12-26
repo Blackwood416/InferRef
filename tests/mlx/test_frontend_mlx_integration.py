@@ -43,8 +43,9 @@ from inferref.tensor.dtype_numpy import bfloat16_bytes_to_float32
 
 pytestmark = pytest.mark.mlx
 
-QWEN35_DEFAULT_MODEL_DIR = Path(
-    "E:/RiderProjects/InferRef/.scratch/models/Qwen3.5-0.8B-4bit"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+QWEN35_DEFAULT_MODEL_DIR = (
+    REPO_ROOT / ".scratch" / "models" / "Qwen3.5-0.8B-4bit"
 )
 
 LINEAR_HELPERS = {

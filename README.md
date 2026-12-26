@@ -630,7 +630,7 @@ and 0.13 adds three harder Python benchmarks (`quant_kv_decode_drift`,
 inferref agent evaluate examples/agent_eval/rope_sign/benchmark.json \
   --agents codex,claude \
   --report-dir .scratch/agent-eval/rope-sign \
-  --public-attestation docs/dev/attestations/rope-sign.json \
+  --public-attestation .scratch/attestations/rope-sign.json \
   --json
 ```
 
@@ -838,6 +838,8 @@ inferref trace run_model.py --scope model.layers.0 -o trace/ -- --batch 4
 | `inferref agent evaluate` | Run the blind repair benchmark with external coding Agents |
 | `inferref scenario validate/run` | Ordered testcase chains with state binding (Scenario v0.1) |
 | `inferref suite validate/run/report` | Validate and run testcase suites, render matrix reports |
+| `inferref align init/plan/run/status/summary/narrow/note/verify-patch/report` | Alignment Orchestrator: evidence-driven engine alignment |
+| `inferref alignment` | Alias for `inferref align` |
 | `inferref export` | Whole trace as one JSON document |
 
 Every command accepts `--json` for agent and CI consumption (SPEC §42), except
@@ -878,10 +880,12 @@ cpp/build/inferref_compare ref.irtensor actual.irtensor
 | `inferref/semantic/` | stdlib | Semantic detectors (SPEC §17, §56) |
 | `inferref/inspect/` | stdlib | Text views and coverage analysis |
 | `inferref/agent/` | numpy + optional MCP | Agent envelope, engine adapter, MCP transport |
+| `inferref/alignment/` | numpy | Alignment Orchestrator sessions, boundaries, narrowing, reports |
+| `inferref/quantization/` | numpy | Quantization specs, reference dequant/linear kernels, format importers |
 | `inferref/suite/` | numpy | Suite manifests, matrix runs, HTML/JSON reports |
 | `inferref/scenario/` | numpy | Scenario schema, validation, stateful replay |
 | `inferref/adapter/` | stdlib | Adapter scaffold generator |
-| `inferref/cli/` | stdlib | argparse CLI; imports torch only for `trace` |
+| `inferref/cli/` | numpy | argparse CLI; imports torch only for `trace` |
 | `inferref/frontend/pytorch/` | torch | Dispatcher-level runtime tracer |
 | `inferref/frontend/mlx/` | optional `mlx` | Module/region-level MLX tracer |
 | `cpp/include/inferref/` | — | Header-only C++ reader + comparator |
@@ -919,15 +923,21 @@ Pass `--strict-layout` to enforce it.
 ```bash
 python -m pytest tests -q
 python -m pytest tests/core -q     # no PyTorch required
+ctest --test-dir cpp/build --output-on-failure
 ```
 
-The suite is hermetic — no downloads, no network — and split along the dependency boundary:
+The default suite (`-m "not slow"`) is hermetic — no downloads, no network — and split along the
+dependency boundary (the opt-in `@pytest.mark.slow` `pip` build-isolation test in
+`tests/core/test_contract_registry.py` may invoke `pip` to provision its build backend):
 
 | Suite | Requires torch | Covers |
 | --- | --- | --- |
 | `tests/core` | No | Trace IR, `.irtensor` codec, comparator, validation, semantic detection |
+| `tests/agent` | No (optional `mcp`) | MCP server, alignment MCP tools, ablation, blind repair evaluation |
+| `tests/docs` | No | Workflow guide, Codex skill, README, and repository hygiene checks |
 | `tests/frontend` | Yes | Tracing semantics, testcases, regions, CLI, end-to-end |
 | `tests/mlx` | Optional `mlx` | MLX frontend integration (`@pytest.mark.mlx`, skips cleanly) |
+| `ctest --test-dir cpp/build` | No | Header-only C++ `.irtensor` reader, comparator, and self-test |
 
 `tests/core` is verified to run with `import torch` hard-blocked, which is how Trace IR §57
 criterion 10 is enforced rather than assumed. All ten acceptance criteria are covered.
