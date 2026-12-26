@@ -11,6 +11,7 @@ import sys
 import time
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,11 +29,14 @@ from inferref.agent.protocol import AgentProtocolError, EngineAdapter
 from inferref.agent.run_record import write_run_record
 from inferref.compare.compare import compare_testcase
 from inferref.compare.tolerance import DEFAULT_TOLERANCES, TolerancePolicy
-from inferref.comparison.resolution import resolve_comparison_policy
+from inferref.comparison.resolution import (
+    EffectiveComparison,
+    resolve_comparison_policy,
+)
 from inferref.comparison.schema import ComparisonSpec
 from inferref.contracts import contract_requirements
 from inferref.testcase.requirements import testcase_requirements
-from inferref.testcase.validate import require_valid_testcase
+from inferref.testcase.validate import TestcaseValidationResult, require_valid_testcase
 
 # Batch wire format written for, and read back from, one adapter process
 # (InferRef 0.12 section 7.3, mirrored from cpp/include/inferref/bridge.hpp).
@@ -146,10 +150,20 @@ def _validate_adapter_binary_paths(adapter: EngineAdapter) -> None:
         ) from exc
 
 
-def execute_adapter(
+@dataclass(frozen=True)
+class PreparedExecution:
+    """Pre-validated testcase, comparison policy, and capability check result."""
+
+    testcase_path: Path
+    validation: TestcaseValidationResult
+    effective_comparison: EffectiveComparison
+    requirements: dict[str, Any]
+    capability_status: str
+
+
+def prepare_adapter_execution(
     testcase: str | Path,
     adapter: EngineAdapter,
-    runs_root: str | Path,
     *,
     suite_spec: ComparisonSpec | dict[str, Any] | None = None,
     comparator: str | None = None,
@@ -160,10 +174,19 @@ def execute_adapter(
     policy: TolerancePolicy | None = None,
     ignore_stride: bool = False,
     strict_layout: bool = False,
-    first_failure: bool = True,
-) -> dict[str, Any]:
+    validated_testcase: TestcaseValidationResult | None = None,
+) -> PreparedExecution | dict[str, Any]:
+    """Run testcase validation, comparison policy resolution, and capability checks.
+
+    Returns either a :class:`PreparedExecution` ready for launch or an
+    ``unsupported`` result dictionary matching :func:`execute_adapter`.
+    """
     testcase_path = Path(testcase).resolve()
-    validation = require_valid_testcase(testcase_path)
+    if validated_testcase is None:
+        validation = require_valid_testcase(testcase_path)
+    else:
+        validated_testcase.raise_for_errors()
+        validation = validated_testcase
     if not validation.reproducible:
         blockers = ", ".join(issue.code for issue in validation.issues) or "unknown"
         raise AgentProtocolError(
@@ -174,7 +197,9 @@ def execute_adapter(
     tc_spec = validation.manifest.get("comparison")
     cli_atol = policy.override_atol if policy and policy.override_atol is not None else atol
     cli_rtol = policy.override_rtol if policy and policy.override_rtol is not None else rtol
-    cli_tolerance = policy.per_dtype if (policy and policy.per_dtype != DEFAULT_TOLERANCES) else tolerance
+    cli_tolerance = (
+        policy.per_dtype if (policy and policy.per_dtype != DEFAULT_TOLERANCES) else tolerance
+    )
 
     effective_comp = resolve_comparison_policy(
         testcase_spec=tc_spec,
@@ -201,9 +226,14 @@ def execute_adapter(
     capability_status = "unchecked"
     if adapter.capabilities is None and needs_quantization(requirements):
         return {
-            "run_id": None, "adapter": adapter.to_dict(), "testcase": str(testcase_path),
-            "requirements": requirements, "capability_status": "unsupported",
-            "status": "unsupported", "execution": None, "comparison": None,
+            "run_id": None,
+            "adapter": adapter.to_dict(),
+            "testcase": str(testcase_path),
+            "requirements": requirements,
+            "capability_status": "unsupported",
+            "status": "unsupported",
+            "execution": None,
+            "comparison": None,
             "effective_comparison": effective_comp.to_dict(),
             "unsupported": ["quantized testcases require explicit adapter capabilities"],
         }
@@ -228,6 +258,55 @@ def execute_adapter(
                 "effective_comparison": effective_comp.to_dict(),
                 "unsupported": incompatible,
             }
+
+    return PreparedExecution(
+        testcase_path=testcase_path,
+        validation=validation,
+        effective_comparison=effective_comp,
+        requirements=requirements,
+        capability_status=capability_status,
+    )
+
+
+def execute_adapter(
+    testcase: str | Path,
+    adapter: EngineAdapter,
+    runs_root: str | Path,
+    *,
+    suite_spec: ComparisonSpec | dict[str, Any] | None = None,
+    comparator: str | None = None,
+    comparison_config: dict[str, Any] | None = None,
+    atol: float | None = None,
+    rtol: float | None = None,
+    tolerance: str | Path | dict[str, Any] | None = None,
+    policy: TolerancePolicy | None = None,
+    ignore_stride: bool = False,
+    strict_layout: bool = False,
+    first_failure: bool = True,
+    validated_testcase: TestcaseValidationResult | None = None,
+) -> dict[str, Any]:
+    prepared = prepare_adapter_execution(
+        testcase,
+        adapter,
+        suite_spec=suite_spec,
+        comparator=comparator,
+        comparison_config=comparison_config,
+        atol=atol,
+        rtol=rtol,
+        tolerance=tolerance,
+        policy=policy,
+        ignore_stride=ignore_stride,
+        strict_layout=strict_layout,
+        validated_testcase=validated_testcase,
+    )
+    if isinstance(prepared, dict):
+        return prepared
+
+    testcase_path = prepared.testcase_path
+    validation = prepared.validation
+    effective_comp = prepared.effective_comparison
+    requirements = prepared.requirements
+    capability_status = prepared.capability_status
 
     cwd = adapter.working_directory()
     if not cwd.is_dir():
@@ -280,6 +359,7 @@ def execute_adapter(
                 output_path,
                 effective_comparison=effective_comp,
                 first_failure=first_failure,
+                validated_testcase=validation,
             )
             rep_dict = report.to_dict()
             result["comparison"] = rep_dict

@@ -600,3 +600,98 @@ def test_report_contains_spec_appendix_b_fields(tmp_path: Path) -> None:
     assert payload["first_failure"]["metrics"]["first_mismatch"]["index"] == [1, 1]
     # The JSON form must be serialisable for agent/CI consumption (SPEC §42).
     json.dumps(payload)
+
+
+def test_compare_testcase_prevalidated_skips_revalidation_and_stays_compatible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inferref.compare import compare as compare_mod
+    from inferref.testcase.validate import require_valid_testcase
+
+    values = np.arange(4, dtype=np.float32)
+    tc_dir = tmp_path / "tc"
+    eng_dir = tmp_path / "engine"
+    _make_testcase(tc_dir, {"out": values})
+    codec.write_array(eng_dir / "out.irtensor", values)
+
+    validation = require_valid_testcase(tc_dir)
+
+    calls = 0
+    orig_req = compare_mod.require_valid_testcase
+
+    def counted_req(path):
+        nonlocal calls
+        calls += 1
+        return orig_req(path)
+
+    monkeypatch.setattr(compare_mod, "require_valid_testcase", counted_req)
+
+    # Pre-validated path skips require_valid_testcase
+    prevalidated_report = compare_testcase(tc_dir, eng_dir, validated_testcase=validation)
+    assert prevalidated_report.status == STATUS_PASS
+    assert calls == 0
+
+    # Omitting validated_testcase preserves backwards compatibility
+    default_report = compare_testcase(tc_dir, eng_dir)
+    assert default_report.status == STATUS_PASS
+    assert calls == 1
+
+
+def test_execute_adapter_validates_testcase_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inferref.agent import executor as executor_mod
+    from inferref.agent.protocol import (
+        ENGINE_ADAPTER_FORMAT,
+        ENGINE_ADAPTER_VERSION,
+        EngineAdapter,
+    )
+    from inferref.compare import compare as compare_mod
+
+    values = np.arange(4, dtype=np.float32)
+    tc_dir = tmp_path / "tc"
+    _make_testcase(tc_dir, {"out": values})
+
+    adapter_path = tmp_path / "adapter.json"
+    adapter_path.write_text(
+        json.dumps(
+            {
+                "format": ENGINE_ADAPTER_FORMAT,
+                "format_version": ENGINE_ADAPTER_VERSION,
+                "name": "copy-py",
+                "target_device": "cpu",
+                "capabilities": {
+                    "device_types": ["cpu"],
+                    "dtypes": ["float32"],
+                    "max_rank": 4,
+                    "features": [],
+                },
+                "command": [
+                    "{python}",
+                    "-c",
+                    "import shutil, sys; from pathlib import Path; "
+                    "shutil.copytree(Path(sys.argv[1]) / 'reference', Path(sys.argv[2]), dirs_exist_ok=True)",
+                    "{testcase}",
+                    "{output}",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    adapter = EngineAdapter.load(adapter_path)
+
+    calls = 0
+    orig_req = executor_mod.require_valid_testcase
+
+    def counted_req(path):
+        nonlocal calls
+        calls += 1
+        return orig_req(path)
+
+    monkeypatch.setattr(executor_mod, "require_valid_testcase", counted_req)
+    monkeypatch.setattr(compare_mod, "require_valid_testcase", counted_req)
+
+    result = executor_mod.execute_adapter(tc_dir, adapter, tmp_path / "runs")
+    assert result["status"] == "pass"
+    assert calls == 1
+

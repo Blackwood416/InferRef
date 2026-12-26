@@ -747,3 +747,370 @@ def test_suite_report_handles_non_string_json_values(tmp_path: Path) -> None:
     assert "<th>2<small>1</small></th>" in rendered_html
     assert "<th>99<small>10, None, ok</small></th>" in rendered_html
     assert "first failed step: 0" in rendered_html
+
+
+BATCH_BRIDGE = r"""
+import json, os, sys
+from pathlib import Path
+import numpy as np
+from inferref.tensor import codec
+
+
+def run_one(case_dir: Path, out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest = json.loads((case_dir / "testcase.json").read_text(encoding="utf-8"))
+    x = codec.read(case_dir / manifest["inputs"][0]["payload"]).as_comparable()
+    codec.write_array(out_dir / "out.irtensor", np.asarray(x + 1, dtype=np.float32))
+
+
+if "--batch-manifest" in sys.argv:
+    mp = Path(sys.argv[sys.argv.index("--batch-manifest") + 1])
+    manifest = json.loads(mp.read_text(encoding="utf-8"))
+    if os.environ.get("BATCH_OMIT_RESULTS") == "1":
+        raise SystemExit(0)
+    items = []
+    for item in manifest["items"]:
+        run_one(Path(item["testcase_dir"]), Path(item["output_dir"]))
+        items.append(
+            {
+                "id": item["id"],
+                "status": "passed",
+                "exit_code": 0,
+                "testcase_dir": item["testcase_dir"],
+                "output_dir": item["output_dir"],
+                "error": None,
+            }
+        )
+    (mp.parent / "batch-results.json").write_text(
+        json.dumps(
+            {
+                "format": "inferref-batch-results",
+                "format_version": "1.0",
+                "items": items,
+                "counts": {"total": len(items), "passed": len(items), "failed": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+else:
+    case_dir = Path(sys.argv[1]) if len(sys.argv) > 2 else Path(os.environ["INFERREF_TESTCASE"])
+    out_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(os.environ["INFERREF_OUTPUT"])
+    run_one(case_dir, out_dir)
+"""
+
+
+def _write_batch_adapter(
+    path: Path,
+    script: Path,
+    *,
+    name: str = "batch-py",
+    features: list[str] | None = None,
+    command: list[str] | None = None,
+    binary_paths: list[str] | None = None,
+    environment: dict[str, str] | None = None,
+    dtypes: list[str] | None = None,
+) -> Path:
+    doc: dict[str, object] = {
+        "format": ENGINE_ADAPTER_FORMAT,
+        "format_version": ENGINE_ADAPTER_VERSION,
+        "name": name,
+        "target_device": "cpu",
+        "capabilities": {
+            "device_types": ["cpu"],
+            "dtypes": dtypes or ["float32"],
+            "max_rank": 8,
+            "features": ["batch_execution"] if features is None else features,
+        },
+        "command": ["{python}", str(script)] if command is None else command,
+    }
+    if binary_paths is not None:
+        doc["binary_paths"] = binary_paths
+    if environment is not None:
+        doc["environment"] = environment
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    return path
+
+
+def test_suite_batch_execution_runs_one_subprocess_hashes_once_and_validates_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from inferref.agent import executor as executor_mod
+    from inferref.alignment import hashing
+    from inferref.compare import compare as compare_mod
+    from inferref.suite import run as suite_run_mod
+
+    hashing._BINARY_HASH_CACHE.clear()
+    (tmp_path / "engine.bin").write_bytes(b"binary-payload" * 1024)
+    script = tmp_path / "bridge.py"
+    script.write_text(BATCH_BRIDGE, encoding="utf-8")
+    adapter = _write_batch_adapter(
+        tmp_path / "adapter.json",
+        script,
+        binary_paths=["engine.bin"],
+    )
+
+    cases_spec = []
+    for idx in range(4):
+        _case(tmp_path / "cases" / f"c{idx}")
+        cases_spec.append({"id": f"c{idx}", "testcase": f"cases/c{idx}", "tags": ["batch"]})
+    suite = tmp_path / "suite.json"
+    suite.write_text(
+        json.dumps(
+            {
+                "format": "inferref-suite",
+                "format_version": "0.2",
+                "name": "batch-suite",
+                "cases": cases_spec,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    counts = {"popen": 0, "sha256_file": 0, "require_valid_testcase": 0}
+    orig_popen = subprocess.Popen
+    orig_sha = hashing.sha256_file
+    orig_req = suite_run_mod.require_valid_testcase
+
+    def counted_popen(*args, **kwargs):
+        counts["popen"] += 1
+        return orig_popen(*args, **kwargs)
+
+    def counted_sha(*args, **kwargs):
+        counts["sha256_file"] += 1
+        return orig_sha(*args, **kwargs)
+
+    def counted_req(*args, **kwargs):
+        counts["require_valid_testcase"] += 1
+        return orig_req(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", counted_popen)
+    monkeypatch.setattr(hashing, "sha256_file", counted_sha)
+    monkeypatch.setattr(suite_run_mod, "require_valid_testcase", counted_req)
+    monkeypatch.setattr(executor_mod, "require_valid_testcase", counted_req)
+    monkeypatch.setattr(compare_mod, "require_valid_testcase", counted_req)
+
+    runs_dir = tmp_path / "runs"
+    report = run_suite(suite, adapter, runs_dir)
+
+    assert report["format"] == "inferref-suite-run"
+    assert report["format_version"] == "0.3"
+    assert report["status"] == "pass"
+    assert report["accepted"] is True
+    assert report["counts"] == {
+        "total": 4,
+        "pass": 4,
+        "unsupported": 0,
+        "partial": 0,
+        "failed": 0,
+        "rejected": 0,
+    }
+    assert "adapter" in report
+    assert [c["id"] for c in report["cases"]] == ["c0", "c1", "c2", "c3"]
+    for case_rec in report["cases"]:
+        assert case_rec["status"] == "pass"
+        assert "run" in case_rec
+        output_dir = Path(case_rec["run"]["output"])
+        assert (output_dir / "inferref-run.json").is_file()
+    assert counts == {"popen": 1, "sha256_file": 1, "require_valid_testcase": 4}
+
+
+def test_suite_batch_mixed_scenarios_unsupported_and_non_batch_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inferref.agent import executor as executor_mod
+    from inferref.alignment import hashing
+    from inferref.compare import compare as compare_mod
+    from inferref.suite import run as suite_run_mod
+
+    hashing._BINARY_HASH_CACHE.clear()
+    (tmp_path / "engine.bin").write_bytes(b"mixed-binary" * 512)
+    script = tmp_path / "bridge.py"
+    script.write_text(BATCH_BRIDGE, encoding="utf-8")
+
+    batch_adapter = _write_batch_adapter(
+        tmp_path / "batch.json",
+        script,
+        name="batch-adapter",
+        binary_paths=["engine.bin"],
+    )
+    # Require explicit contracts=[] so a testcase with a contract is unsupported
+    batch_doc = json.loads(batch_adapter.read_text(encoding="utf-8"))
+    batch_doc["capabilities"]["contracts"] = []
+    batch_adapter.write_text(json.dumps(batch_doc), encoding="utf-8")
+
+    seq_adapter = _write_batch_adapter(
+        tmp_path / "seq.json",
+        script,
+        name="seq-adapter",
+        features=[],
+        command=["{python}", str(script), "{testcase}", "{output}"],
+        binary_paths=["engine.bin"],
+    )
+    seq_doc = json.loads(seq_adapter.read_text(encoding="utf-8"))
+    seq_doc["capabilities"]["contracts"] = []
+    seq_adapter.write_text(json.dumps(seq_doc), encoding="utf-8")
+
+    _case(tmp_path / "cases" / "ok1")
+    _case(tmp_path / "cases" / "ok2")
+    _case(tmp_path / "cases" / "unsupported", contract="softmax/last-dim/v1")
+
+    suite = tmp_path / "suite.json"
+    suite.write_text(
+        json.dumps(
+            {
+                "format": "inferref-suite",
+                "format_version": "0.2",
+                "name": "mixed",
+                "cases": [
+                    {"id": "ok1", "testcase": "cases/ok1", "tags": ["t"]},
+                    {"id": "unsupported", "testcase": "cases/unsupported", "tags": ["t"]},
+                    {"id": "ok2", "testcase": "cases/ok2", "tags": ["t"]},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    counts = {"sha256_file": 0, "require_valid_testcase": 0}
+    orig_sha = hashing.sha256_file
+    orig_req = suite_run_mod.require_valid_testcase
+
+    def counted_sha(*args, **kwargs):
+        counts["sha256_file"] += 1
+        return orig_sha(*args, **kwargs)
+
+    def counted_req(*args, **kwargs):
+        counts["require_valid_testcase"] += 1
+        return orig_req(*args, **kwargs)
+
+    monkeypatch.setattr(hashing, "sha256_file", counted_sha)
+    monkeypatch.setattr(suite_run_mod, "require_valid_testcase", counted_req)
+    monkeypatch.setattr(executor_mod, "require_valid_testcase", counted_req)
+    monkeypatch.setattr(compare_mod, "require_valid_testcase", counted_req)
+
+    report = run_suite(
+        suite, [batch_adapter, seq_adapter], tmp_path / "runs", allow_unsupported=True
+    )
+    assert report["status"] == "partial"
+    assert report["accepted"] is True
+    assert [c["id"] for c in report["cases"]] == ["ok1", "unsupported", "ok2"]
+    assert [r["adapter_id"] for r in report["cases"][0]["results"]] == [
+        "batch-adapter",
+        "seq-adapter",
+    ]
+    assert report["counts"] == {
+        "total": 6,
+        "pass": 4,
+        "unsupported": 2,
+        "partial": 0,
+        "failed": 0,
+        "rejected": 0,
+    }
+    assert counts == {"sha256_file": 1, "require_valid_testcase": 3}
+
+
+@pytest.mark.parametrize("mode", ["unsupported", "results_error"])
+def test_suite_batch_fallback_on_unsupported_and_untrusted_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from inferref.suite import run as suite_run_mod
+
+    script = tmp_path / "bridge.py"
+    script.write_text(BATCH_BRIDGE, encoding="utf-8")
+
+    if mode == "unsupported":
+        adapter = _write_batch_adapter(tmp_path / "adapter.json", script)
+        monkeypatch.setattr(
+            suite_run_mod,
+            "execute_adapter_batch",
+            lambda *a, **k: {
+                "status": "unsupported",
+                "results": [],
+                "error": "batch unsupported",
+            },
+        )
+    else:
+        adapter = _write_batch_adapter(
+            tmp_path / "adapter.json",
+            script,
+            environment={"BATCH_OMIT_RESULTS": "1"},
+        )
+
+    _case(tmp_path / "cases" / "a")
+    _case(tmp_path / "cases" / "b")
+    suite = tmp_path / "suite.json"
+    suite.write_text(
+        json.dumps(
+            {
+                "format": "inferref-suite",
+                "format_version": "0.2",
+                "name": "fallback",
+                "cases": [
+                    {"id": "a", "testcase": "cases/a"},
+                    {"id": "b", "testcase": "cases/b"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = run_suite(suite, adapter, tmp_path / "runs")
+    assert report["status"] == "pass"
+    assert report["counts"]["pass"] == 2
+    assert all(c["status"] == "pass" for c in report["cases"])
+
+
+def test_suite_batch_fail_fast_bypasses_batching_and_stops_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inferref.agent.protocol import AgentProtocolError
+    from inferref.suite import run as suite_run_mod
+    from inferref.suite.paths import artifact_key
+
+    script = tmp_path / "bridge.py"
+    script.write_text(BATCH_BRIDGE, encoding="utf-8")
+    adapter = _write_batch_adapter(tmp_path / "adapter.json", script)
+
+    _case(tmp_path / "cases" / "c0")
+    c1 = _case(tmp_path / "cases" / "c1")
+    _case(tmp_path / "cases" / "c2")
+
+    # Make c1 non-reproducible so execute_adapter raises AgentProtocolError
+    c1_manifest = json.loads((c1 / "testcase.json").read_text(encoding="utf-8"))
+    c1_manifest["reproducible"] = False
+    (c1 / "testcase.json").write_text(json.dumps(c1_manifest), encoding="utf-8")
+
+    suite = tmp_path / "suite.json"
+    suite.write_text(
+        json.dumps(
+            {
+                "format": "inferref-suite",
+                "format_version": "0.2",
+                "name": "fail-fast",
+                "cases": [
+                    {"id": "c0", "testcase": "cases/c0"},
+                    {"id": "c1", "testcase": "cases/c1"},
+                    {"id": "c2", "testcase": "cases/c2"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        suite_run_mod,
+        "execute_adapter_batch",
+        lambda *a, **k: pytest.fail("fail_fast=True must bypass execute_adapter_batch"),
+    )
+
+    runs_dir = tmp_path / "runs"
+    with pytest.raises(AgentProtocolError, match="not independently reproducible"):
+        run_suite(suite, adapter, runs_dir, fail_fast=True)
+
+    # c0 ran, c1 failed before launch, c2 never ran
+    adapter_dir = runs_dir / artifact_key("batch-py", fallback="adapter")
+    assert (adapter_dir / artifact_key("c0", fallback="case")).exists()
+    assert not (adapter_dir / artifact_key("c2", fallback="case")).exists()
+

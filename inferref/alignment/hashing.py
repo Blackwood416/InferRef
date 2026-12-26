@@ -20,6 +20,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -27,6 +29,9 @@ from typing import Any
 from inferref.ir.paths import PathBoundaryError, resolve_contained_path
 
 BINARY_FINGERPRINT_FORMAT = "inferref-binary-fingerprint/v1"
+_BINARY_HASH_CACHE_MAX_ENTRIES = 1024
+_BINARY_HASH_CACHE: OrderedDict[tuple[str, int, int, int], str] = OrderedDict()
+_BINARY_HASH_CACHE_LOCK = threading.Lock()
 
 
 class HashingError(ValueError):
@@ -444,7 +449,7 @@ def _is_absolute_binary_path(configured: str) -> bool:
     )
 
 
-def _regular_binary_file(candidate: Path, configured: str) -> Path:
+def _regular_binary_file_stat(candidate: Path, configured: str) -> tuple[Path, os.stat_result]:
     try:
         stat = candidate.lstat()
     except FileNotFoundError as exc:
@@ -456,9 +461,30 @@ def _regular_binary_file(candidate: Path, configured: str) -> Path:
     if not _is_regular_stat(stat):
         raise HashingError(f"binary path is not a regular file: {configured}")
     try:
-        return candidate.resolve(strict=True)
+        return candidate.resolve(strict=True), stat
     except OSError as exc:
         raise HashingError(f"cannot resolve binary path {configured}: {exc}") from exc
+
+
+def _regular_binary_file(candidate: Path, configured: str) -> Path:
+    resolved, _ = _regular_binary_file_stat(candidate, configured)
+    return resolved
+
+
+def _cached_binary_sha256(resolved: Path, stat: os.stat_result) -> str:
+    key = (str(resolved), stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    with _BINARY_HASH_CACHE_LOCK:
+        cached = _BINARY_HASH_CACHE.get(key)
+        if cached is not None:
+            _BINARY_HASH_CACHE.move_to_end(key)
+            return cached
+    digest = sha256_file(resolved)
+    with _BINARY_HASH_CACHE_LOCK:
+        _BINARY_HASH_CACHE[key] = digest
+        _BINARY_HASH_CACHE.move_to_end(key)
+        while len(_BINARY_HASH_CACHE) > _BINARY_HASH_CACHE_MAX_ENTRIES:
+            _BINARY_HASH_CACHE.popitem(last=False)
+    return digest
 
 
 def _reject_symlink_parents(base: Path, configured: str) -> None:
@@ -479,21 +505,21 @@ def _reject_symlink_parents(base: Path, configured: str) -> None:
 
 def _hash_binary_path(base: Path, configured: str) -> tuple[str, str]:
     if _is_absolute_binary_path(configured):
-        resolved = _regular_binary_file(Path(configured), configured)
+        resolved, stat = _regular_binary_file_stat(Path(configured), configured)
     else:
         try:
             resolve_contained_path(base, configured, kind="binary path")
         except PathBoundaryError as exc:
             raise HashingError(str(exc)) from exc
         _reject_symlink_parents(base, configured)
-        resolved = _regular_binary_file(base / configured, configured)
+        resolved, stat = _regular_binary_file_stat(base / configured, configured)
     try:
         relative = resolved.relative_to(base)
     except ValueError:
         normalized = resolved.as_posix()
     else:
         normalized = relative.as_posix()
-    return normalized, sha256_file(resolved)
+    return normalized, _cached_binary_sha256(resolved, stat)
 
 
 def binary_paths_fingerprint(adapter_or_mapping: Any) -> dict[str, Any]:

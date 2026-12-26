@@ -29,7 +29,7 @@ from inferref.ir.package import TracePackage
 from inferref.ir.paths import resolve_contained_path
 from inferref.tensor import codec
 from inferref.tensor.codec import TensorView
-from inferref.testcase.validate import require_valid_testcase
+from inferref.testcase.validate import TestcaseValidationResult, require_valid_testcase
 
 STATUS_PASS = "pass"
 STATUS_FAIL = "fail"
@@ -300,6 +300,7 @@ def compare_testcase(
     effective_comparison: Any | None = None,
     comparator: str | None = None,
     comparison_config: dict[str, Any] | None = None,
+    validated_testcase: TestcaseValidationResult | None = None,
 ) -> ComparisonReport:
     """Compare a testcase's reference outputs against an engine output directory.
 
@@ -317,7 +318,11 @@ def compare_testcase(
     testcase_dir = Path(testcase_dir)
     engine_dir = Path(engine_dir)
 
-    validation = require_valid_testcase(testcase_dir)
+    if validated_testcase is None:
+        validation = require_valid_testcase(testcase_dir)
+    else:
+        validated_testcase.raise_for_errors()
+        validation = validated_testcase
     manifest = validation.manifest
 
     if effective_comparison is None:

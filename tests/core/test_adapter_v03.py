@@ -897,3 +897,66 @@ def test_normalize_adapter_raw_build_matches_loaded_adapter(tmp_path: Path) -> N
         "cwd": None,
         "timeout_s": 300.0,
     }
+
+
+def test_binary_paths_fingerprint_caches_unchanged_and_invalidates_on_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inferref.alignment import hashing
+
+    hashing._BINARY_HASH_CACHE.clear()
+    adapter_root = tmp_path / "adapter-root"
+    binary = adapter_root / "build" / "engine.bin"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_bytes(b"version-1-payload")
+    adapter = _write_adapter(adapter_root, binary_paths=["build/engine.bin"])
+
+    hash_calls = 0
+    orig_sha256_file = hashing.sha256_file
+
+    def counted_sha256_file(path: str | Path) -> str:
+        nonlocal hash_calls
+        hash_calls += 1
+        return orig_sha256_file(path)
+
+    monkeypatch.setattr(hashing, "sha256_file", counted_sha256_file)
+
+    first = binary_paths_fingerprint(adapter)
+    second = binary_paths_fingerprint(adapter)
+    assert first == second
+    assert hash_calls == 1
+
+    # Modify file content on disk -> must invalidate cache and produce new digest.
+    binary.write_bytes(b"version-2-payload-updated")
+    third = binary_paths_fingerprint(adapter)
+    assert third["fingerprint"] != first["fingerprint"]
+    assert third["files"]["build/engine.bin"] == orig_sha256_file(binary)
+    assert hash_calls == 2
+
+
+def test_binary_paths_fingerprint_rejects_symlink_introduced_after_cache(
+    tmp_path: Path,
+) -> None:
+    from inferref.alignment import hashing
+
+    hashing._BINARY_HASH_CACHE.clear()
+    adapter_root = tmp_path / "adapter-root"
+    binary = adapter_root / "build" / "engine.bin"
+    target = adapter_root / "build" / "real.bin"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_bytes(b"regular-binary")
+    target.write_bytes(b"real-binary")
+    adapter = _write_adapter(adapter_root, binary_paths=["build/engine.bin"])
+
+    cached = binary_paths_fingerprint(adapter)
+    assert cached["files"]["build/engine.bin"] == sha256_file(binary)
+
+    binary.unlink()
+    try:
+        binary.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+    with pytest.raises(HashingError, match="symlink"):
+        binary_paths_fingerprint(adapter)
+

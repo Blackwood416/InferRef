@@ -1109,6 +1109,7 @@ class AlignmentRunner:
                 item["output_dir"],
                 effective_comparison=effective_comparison,
                 first_failure=bool(overrides.get("first_failure", True)),
+                validated_testcase=validation,
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             result.update(
