@@ -279,53 +279,64 @@ def _detect_sign_inversion(
     return None
 
 
+def _is_divisible(values: np.ndarray, divisor: int) -> np.ndarray:
+    if divisor & (divisor - 1) == 0:
+        return (values & (divisor - 1)) == 0
+    return (values % divisor) == 0
+
+
 def _ratio_change_indices(
     flat_reference: np.ndarray,
     flat_actual: np.ndarray,
     scale_epsilon: float,
-) -> tuple[list[int], list[float]]:
+) -> tuple[np.ndarray, np.ndarray]:
     valid = (
         np.isfinite(flat_reference)
         & np.isfinite(flat_actual)
         & (np.abs(flat_reference) > scale_epsilon)
     )
-    indices = np.flatnonzero(valid)
-    if indices.size < 2:
-        return [], []
-    ratios = flat_actual[indices] / flat_reference[indices]
-    changes: list[int] = []
-    previous = float(ratios[0])
-    for position in range(1, ratios.size):
-        current = float(ratios[position])
-        if abs(current - previous) > _CHANGE_RELATIVE_THRESHOLD * max(
-            1.0, abs(previous), abs(current)
-        ):
-            changes.append(int(indices[position]))
-        previous = current
-    return changes, [float(value) for value in ratios]
+    if bool(valid.all()):
+        if flat_reference.size < 2:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+        ratios = flat_actual / flat_reference
+        indices: np.ndarray | None = None
+    else:
+        indices = np.flatnonzero(valid)
+        if indices.size < 2:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+        ratios = flat_actual[indices] / flat_reference[indices]
+    previous = ratios[:-1]
+    current = ratios[1:]
+    with np.errstate(invalid="ignore"):
+        scale = np.maximum(1.0, np.maximum(np.abs(previous), np.abs(current)))
+        mask = np.abs(current - previous) > _CHANGE_RELATIVE_THRESHOLD * scale
+    if indices is None:
+        changes = np.flatnonzero(mask) + 1
+    else:
+        changes = indices[1:][mask]
+    return changes, ratios
 
 
-def _error_change_indices(
-    flat_reference: np.ndarray, flat_actual: np.ndarray
-) -> list[int]:
-    error = flat_actual - flat_reference
+def _error_change_indices(error: np.ndarray) -> np.ndarray:
     valid = np.isfinite(error)
-    indices = np.flatnonzero(valid)
-    if indices.size < 2:
-        return []
-    values = error[indices]
+    if bool(valid.all()):
+        if error.size < 2:
+            return np.empty(0, dtype=np.int64)
+        values = error
+        indices: np.ndarray | None = None
+    else:
+        indices = np.flatnonzero(valid)
+        if indices.size < 2:
+            return np.empty(0, dtype=np.int64)
+        values = error[indices]
     scale = float(np.max(np.abs(values)))
     if scale <= 0.0:
-        return []
+        return np.empty(0, dtype=np.int64)
     threshold = 1e-4 * scale
-    changes: list[int] = []
-    previous = float(values[0])
-    for position in range(1, values.size):
-        current = float(values[position])
-        if abs(current - previous) > threshold:
-            changes.append(int(indices[position]))
-        previous = current
-    return changes
+    mask = np.abs(np.diff(values)) > threshold
+    if indices is None:
+        return np.flatnonzero(mask) + 1
+    return indices[1:][mask]
 
 
 def _classify_boundary(
@@ -343,7 +354,7 @@ def _classify_boundary(
 
 
 def _evaluate_group_changes(
-    changes: list[int],
+    changes: np.ndarray,
     *,
     group_size: int,
     last_dim: int | None,
@@ -351,45 +362,74 @@ def _evaluate_group_changes(
     source: str,
     mismatch_count: int,
     element_count: int,
-    ratios: list[float] | None,
-    error_range: tuple[float, float] | None,
+    ratios: np.ndarray | None,
+    error_range: tuple[float, float] | None = None,
+    error: np.ndarray | None = None,
 ) -> dict[str, Any] | None:
-    if len(changes) < 3:
+    change_array = np.asarray(changes, dtype=np.int64)
+    change_count = int(change_array.size)
+    if change_count < 3:
         return None
-    aligned: list[int] = []
-    kinds: list[str] = []
-    unaligned: list[int] = []
-    for index in changes:
-        kind = _classify_boundary(index, group_size, last_dim, ndim)
-        if kind is None:
-            unaligned.append(index)
-        else:
-            aligned.append(index)
-            kinds.append(kind)
-    if len(aligned) < 2:
+    flat_boundary = _is_divisible(change_array, group_size)
+    if (
+        ndim >= 2
+        and last_dim is not None
+        and last_dim > 0
+        and last_dim % group_size != 0
+    ):
+        columns = change_array % last_dim
+        aligned_mask = (
+            flat_boundary | (columns == 0) | _is_divisible(columns, group_size)
+        )
+    else:
+        aligned_mask = flat_boundary
+    aligned_count = int(np.count_nonzero(aligned_mask))
+    if aligned_count < 2:
         return None
-    fraction = len(aligned) / len(changes)
+    fraction = aligned_count / change_count
     if fraction < _GROUP_CHANGE_ALIGNED_FRACTION:
         return None
+    aligned_indices_arr = change_array[aligned_mask]
+    unaligned_indices_arr = change_array[~aligned_mask]
+    aligned_sample = [
+        int(index) for index in aligned_indices_arr[:_MAX_EVIDENCE_SLICES]
+    ]
+    kinds = [
+        kind
+        for index in aligned_sample
+        if (kind := _classify_boundary(index, group_size, last_dim, ndim)) is not None
+    ]
     evidence: dict[str, Any] = {
         "group_size": int(group_size),
         "signal": "boundary_change",
         "source": source,
         "basis": "flattened",
-        "change_count": len(changes),
-        "change_indices": [int(index) for index in changes[:_MAX_EVIDENCE_SLICES]],
-        "aligned_count": len(aligned),
-        "aligned_indices": [int(index) for index in aligned[:_MAX_EVIDENCE_SLICES]],
-        "boundary_kinds": kinds[:_MAX_EVIDENCE_SLICES],
-        "unaligned_count": len(unaligned),
-        "unaligned_indices": [int(index) for index in unaligned[:_MAX_EVIDENCE_SLICES]],
+        "change_count": change_count,
+        "change_indices": [
+            int(index) for index in change_array[:_MAX_EVIDENCE_SLICES]
+        ],
+        "aligned_count": aligned_count,
+        "aligned_indices": aligned_sample,
+        "boundary_kinds": kinds,
+        "unaligned_count": change_count - aligned_count,
+        "unaligned_indices": [
+            int(index) for index in unaligned_indices_arr[:_MAX_EVIDENCE_SLICES]
+        ],
         "aligned_fraction": _round(fraction),
         "mismatch_count": int(mismatch_count),
         "element_count": int(element_count),
     }
     if ratios is not None:
-        distinct = sorted({_round(value) for value in ratios})
-        evidence["distinct_ratios"] = distinct[:32]
+        rounded = np.round(np.asarray(ratios, dtype=np.float64), 6)
+        rounded = np.where(rounded == 0.0, 0.0, rounded)
+        distinct = np.unique(rounded)
+        evidence["distinct_ratios"] = [
+            _round(float(value)) for value in distinct[:_MAX_EVIDENCE_SLICES]
+        ]
+    if error_range is None and error is not None:
+        finite_error = error[np.isfinite(error)]
+        if finite_error.size:
+            error_range = (float(finite_error.min()), float(finite_error.max()))
     if error_range is not None:
         evidence["error_range"] = [_round(error_range[0]), _round(error_range[1])]
     return _entry(
@@ -399,7 +439,7 @@ def _evaluate_group_changes(
 
 def _evaluate_group_residues(
     error: np.ndarray,
-    residues: np.ndarray,
+    residues: np.ndarray | None,
     *,
     group_size: int,
     basis: str,
@@ -410,13 +450,28 @@ def _evaluate_group_residues(
     valid = np.isfinite(magnitude)
     if not valid.any():
         return None
-    values = magnitude[valid]
-    residue_values = residues[valid]
-    total = float(values.sum())
+    if residues is None and bool(valid.all()) and magnitude.size % group_size == 0:
+        reshaped = magnitude.reshape(-1, group_size)
+        sums = reshaped.sum(axis=0)
+        counts = np.full(group_size, reshaped.shape[0], dtype=np.int64)
+        total = float(sums.sum())
+    else:
+        if residues is None:
+            flat_indices = np.arange(magnitude.size, dtype=np.int64)
+            residues = (
+                flat_indices & (group_size - 1)
+                if group_size & (group_size - 1) == 0
+                else flat_indices % group_size
+            )
+        values = magnitude[valid]
+        residue_values = residues[valid]
+        total = float(values.sum())
+        if total <= 0.0:
+            return None
+        sums = np.bincount(residue_values, weights=values, minlength=group_size)
+        counts = np.bincount(residue_values, minlength=group_size)
     if total <= 0.0:
         return None
-    sums = np.bincount(residue_values, weights=values, minlength=group_size)
-    counts = np.bincount(residue_values, minlength=group_size)
     means = np.divide(
         sums, counts, out=np.zeros(group_size, dtype=np.float64), where=counts > 0
     )
@@ -487,18 +542,10 @@ def _detect_group_boundary(
         float(np.max(np.abs(finite_reference))) if finite_reference.size else 0.0
     )
     scale_epsilon = max(atol, 1e-6 * max_abs_reference, 1e-12)
+    last_dim = int(reference.shape[-1]) if reference.ndim >= 1 else None
     ratio_changes, ratios = _ratio_change_indices(
         flat_reference, flat_actual, scale_epsilon
     )
-    error_changes = _error_change_indices(flat_reference, flat_actual)
-    error = flat_actual - flat_reference
-    finite_error = error[np.isfinite(error)]
-    error_range = (
-        (float(finite_error.min()), float(finite_error.max()))
-        if finite_error.size
-        else None
-    )
-    last_dim = int(reference.shape[-1]) if reference.ndim >= 1 else None
     candidate = _evaluate_group_changes(
         ratio_changes,
         group_size=group_size,
@@ -512,6 +559,8 @@ def _detect_group_boundary(
     )
     if candidate is not None:
         return candidate
+    error = flat_actual - flat_reference
+    error_changes = _error_change_indices(error)
     candidate = _evaluate_group_changes(
         error_changes,
         group_size=group_size,
@@ -521,14 +570,13 @@ def _detect_group_boundary(
         mismatch_count=mismatch_count,
         element_count=numel,
         ratios=None,
-        error_range=error_range,
+        error=error,
     )
     if candidate is not None:
         return candidate
-    flat_indices = np.arange(numel, dtype=np.int64)
     candidate = _evaluate_group_residues(
         error,
-        flat_indices % group_size,
+        None,
         group_size=group_size,
         basis="flat",
         mismatch_count=mismatch_count,
@@ -540,11 +588,15 @@ def _detect_group_boundary(
         reference.ndim >= 2
         and last_dim is not None
         and group_size < last_dim
+        and last_dim % group_size != 0
     ):
-        columns = flat_indices % last_dim
+        row_residues = np.broadcast_to(
+            np.arange(last_dim, dtype=np.int64) % group_size,
+            reference.shape,
+        ).reshape(-1)
         candidate = _evaluate_group_residues(
             error,
-            columns % group_size,
+            row_residues,
             group_size=group_size,
             basis="row_local",
             mismatch_count=mismatch_count,

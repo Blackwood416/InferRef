@@ -371,3 +371,377 @@ def test_status_only_evaluation_data_omits_diagnostics() -> None:
     assert "sign_inversion" not in encoded
     # Full mode keeps the response untouched.
     assert sanitize_evaluation_response(response, "full") is response
+
+
+def _baseline_detect_group_boundary(
+    reference: np.ndarray,
+    actual: np.ndarray,
+    group_size: int | None,
+    *,
+    atol: float,
+    tail_only: bool,
+    mismatch_count: int,
+) -> dict[str, object] | None:
+    """Reference Python-loop implementation matching the pre-vectorization logic."""
+    from inferref.compare import diagnostics as diag
+
+    if group_size is None:
+        return None
+    if (
+        isinstance(group_size, bool)
+        or not isinstance(group_size, int)
+        or group_size < 1
+    ):
+        raise ValueError("group_size must be a positive integer")
+    numel = int(reference.size)
+    if group_size < 2 or group_size >= numel or tail_only:
+        return None
+    flat_reference = reference.reshape(-1)
+    flat_actual = actual.reshape(-1)
+    finite_reference = flat_reference[np.isfinite(flat_reference)]
+    max_abs_reference = (
+        float(np.max(np.abs(finite_reference))) if finite_reference.size else 0.0
+    )
+    scale_epsilon = max(atol, 1e-6 * max_abs_reference, 1e-12)
+
+    valid_ratio = (
+        np.isfinite(flat_reference)
+        & np.isfinite(flat_actual)
+        & (np.abs(flat_reference) > scale_epsilon)
+    )
+    ratio_indices = np.flatnonzero(valid_ratio)
+    ratio_changes: list[int] = []
+    ratios_list: list[float] = []
+    if ratio_indices.size >= 2:
+        ratios_arr = flat_actual[ratio_indices] / flat_reference[ratio_indices]
+        previous = float(ratios_arr[0])
+        for position in range(1, ratios_arr.size):
+            current = float(ratios_arr[position])
+            if abs(current - previous) > diag._CHANGE_RELATIVE_THRESHOLD * max(
+                1.0, abs(previous), abs(current)
+            ):
+                ratio_changes.append(int(ratio_indices[position]))
+            previous = current
+        ratios_list = [float(value) for value in ratios_arr]
+
+    error = flat_actual - flat_reference
+    valid_error = np.isfinite(error)
+    error_indices = np.flatnonzero(valid_error)
+    error_changes: list[int] = []
+    if error_indices.size >= 2:
+        values = error[error_indices]
+        scale = float(np.max(np.abs(values)))
+        if scale > 0.0:
+            threshold = 1e-4 * scale
+            previous = float(values[0])
+            for position in range(1, values.size):
+                current = float(values[position])
+                if abs(current - previous) > threshold:
+                    error_changes.append(int(error_indices[position]))
+                previous = current
+
+    finite_error = error[np.isfinite(error)]
+    error_range = (
+        (float(finite_error.min()), float(finite_error.max()))
+        if finite_error.size
+        else None
+    )
+    last_dim = int(reference.shape[-1]) if reference.ndim >= 1 else None
+
+    def _eval_changes(
+        changes: list[int],
+        *,
+        source: str,
+        ratios: list[float] | None,
+        err_range: tuple[float, float] | None,
+    ) -> dict[str, object] | None:
+        if len(changes) < 3:
+            return None
+        aligned: list[int] = []
+        kinds: list[str] = []
+        unaligned: list[int] = []
+        for index in changes:
+            kind = diag._classify_boundary(index, group_size, last_dim, reference.ndim)
+            if kind is None:
+                unaligned.append(index)
+            else:
+                aligned.append(index)
+                kinds.append(kind)
+        if len(aligned) < 2:
+            return None
+        fraction = len(aligned) / len(changes)
+        if fraction < diag._GROUP_CHANGE_ALIGNED_FRACTION:
+            return None
+        evidence: dict[str, object] = {
+            "group_size": int(group_size),
+            "signal": "boundary_change",
+            "source": source,
+            "basis": "flattened",
+            "change_count": len(changes),
+            "change_indices": [
+                int(index) for index in changes[: diag._MAX_EVIDENCE_SLICES]
+            ],
+            "aligned_count": len(aligned),
+            "aligned_indices": [
+                int(index) for index in aligned[: diag._MAX_EVIDENCE_SLICES]
+            ],
+            "boundary_kinds": kinds[: diag._MAX_EVIDENCE_SLICES],
+            "unaligned_count": len(unaligned),
+            "unaligned_indices": [
+                int(index) for index in unaligned[: diag._MAX_EVIDENCE_SLICES]
+            ],
+            "aligned_fraction": diag._round(fraction),
+            "mismatch_count": int(mismatch_count),
+            "element_count": int(numel),
+        }
+        if ratios is not None:
+            distinct = sorted({diag._round(value) for value in ratios})
+            evidence["distinct_ratios"] = distinct[:32]
+        if err_range is not None:
+            evidence["error_range"] = [
+                diag._round(err_range[0]),
+                diag._round(err_range[1]),
+            ]
+        return diag._entry("group_boundary_periodic", 0.5 + 0.5 * fraction, evidence)
+
+    candidate = _eval_changes(
+        ratio_changes, source="ratio", ratios=ratios_list, err_range=None
+    )
+    if candidate is not None:
+        return candidate
+    candidate = _eval_changes(
+        error_changes, source="error", ratios=None, err_range=error_range
+    )
+    if candidate is not None:
+        return candidate
+    flat_indices = np.arange(numel, dtype=np.int64)
+    candidate = diag._evaluate_group_residues(
+        error,
+        flat_indices % group_size,
+        group_size=group_size,
+        basis="flat",
+        mismatch_count=mismatch_count,
+        element_count=numel,
+    )
+    if candidate is not None:
+        return candidate
+    if reference.ndim >= 2 and last_dim is not None and group_size < last_dim:
+        columns = flat_indices % last_dim
+        candidate = diag._evaluate_group_residues(
+            error,
+            columns % group_size,
+            group_size=group_size,
+            basis="row_local",
+            mismatch_count=mismatch_count,
+            element_count=numel,
+        )
+        if candidate is not None:
+            return candidate
+    return None
+
+
+def test_detect_group_boundary_vectorized_equivalence() -> None:
+    import math
+
+    from inferref.compare import diagnostics as diag
+
+    rng = np.random.default_rng(12345)
+    cases: list[tuple[str, np.ndarray, np.ndarray, int, bool]] = []
+
+    # 1D periodic ratio failure (power-of-two and non-power-of-two group sizes)
+    ref_1d = np.arange(1, 161, dtype=np.float64)
+    mult_1d = np.where((np.arange(160) // 4) % 2 == 0, 2.0, 0.5)
+    cases.append(("1d_periodic_pow2", ref_1d, ref_1d * mult_1d, 4, False))
+    mult_1d_g3 = np.where((np.arange(160) // 3) % 2 == 0, 1.5, 0.75)
+    cases.append(("1d_periodic_non_pow2", ref_1d, ref_1d * mult_1d_g3, 3, False))
+
+    # 2D periodic ratio failure (last_dim divisible by group_size)
+    ref_2d = rng.uniform(0.5, 2.0, size=(8, 16)).astype(np.float64)
+    mult_2d = np.where((np.arange(ref_2d.size) // 4) % 2 == 0, 2.0, 0.5).reshape(
+        ref_2d.shape
+    )
+    cases.append(("2d_periodic_divisible", ref_2d, ref_2d * mult_2d, 4, False))
+
+    # 2D row-local boundaries (last_dim=10 not divisible by group_size=4)
+    # Mixes flat_group_boundary, row_boundary, and row_group_boundary.
+    ref_row = np.ones((6, 10), dtype=np.float64) * 2.0
+    actual_row = ref_row.copy()
+    for r in range(6):
+        for c in range(10):
+            block = c // 4
+            actual_row[r, c] = ref_row[r, c] * (1.5 if (r + block) % 2 == 0 else 0.5)
+    cases.append(("2d_row_local_boundaries", ref_row, actual_row, 4, False))
+
+    # 3D periodic failure with non-divisible last_dim
+    ref_3d = rng.uniform(1.0, 3.0, size=(2, 4, 10)).astype(np.float64)
+    actual_3d = ref_3d.copy()
+    for idx in range(ref_3d.size):
+        col = idx % 10
+        actual_3d.reshape(-1)[idx] *= 2.0 if (col // 4) % 2 == 0 else 0.5
+    cases.append(("3d_row_local", ref_3d, actual_3d, 4, False))
+
+    # Error-only periodic failure (ratio changes every element, error steps per group)
+    ref_err = np.linspace(1.0, 100.0, 128, dtype=np.float64)
+    step = np.where((np.arange(128) // 8) % 2 == 0, 5.0, -5.0)
+    cases.append(("1d_error_only", ref_err, ref_err + step, 8, False))
+
+    # Dense noise (1D and 2D)
+    ref_noise = rng.uniform(0.5, 2.0, size=(16, 16)).astype(np.float64)
+    act_noise = ref_noise + rng.normal(0.0, 0.2, size=(16, 16))
+    cases.append(("2d_dense_noise", ref_noise, act_noise, 4, False))
+    cases.append(("1d_dense_noise_g3", ref_noise.reshape(-1), act_noise.reshape(-1), 3, False))
+
+    # Non-finite values in periodic and noise tensors
+    ref_nf = ref_1d.copy()
+    act_nf = (ref_1d * mult_1d).copy()
+    ref_nf[5] = np.nan
+    act_nf[17] = np.inf
+    act_nf[29] = -np.inf
+    cases.append(("1d_periodic_nonfinite", ref_nf, act_nf, 4, False))
+
+    ref_nf_noise = ref_noise.copy()
+    act_nf_noise = act_noise.copy()
+    act_nf_noise[0, 1] = np.nan
+    ref_nf_noise[3, 5] = np.inf
+    cases.append(("2d_noise_nonfinite", ref_nf_noise, act_nf_noise, 4, False))
+
+    # Negative-zero ratio normalization and >32 distinct ratios cap
+    ref_neg0 = np.ones(160, dtype=np.float64)
+    act_neg0 = np.empty(160, dtype=np.float64)
+    for g in range(40):
+        val = -1e-9 if g == 0 else (g + 1) * 0.25
+        act_neg0[g * 4 : (g + 1) * 4] = val
+    cases.append(("1d_neg_zero_and_cap", ref_neg0, act_neg0, 4, False))
+
+    # Row-local residue concentration (last_dim=11 coprime to group_size=4)
+    ref_res_row = np.ones((8, 11), dtype=np.float64)
+    act_res_row = ref_res_row.copy()
+    act_res_row[:, 1::4] += 10.0
+    cases.append(("2d_row_local_residue", ref_res_row, act_res_row, 4, False))
+
+    # Flat residue concentration with numel not divisible by group_size
+    ref_res_flat = np.ones(35, dtype=np.float64)
+    act_res_flat = ref_res_flat.copy()
+    act_res_flat[::4] += 5.0
+    cases.append(("1d_flat_residue_nondiv", ref_res_flat, act_res_flat, 4, False))
+
+    # tail_only=True
+    cases.append(("tail_only_skip", ref_1d, ref_1d * mult_1d, 4, True))
+
+    for name, ref, act, group_size, tail_only in cases:
+        mismatch_count = int(diag._mismatch_mask(ref, act, 1e-6, 1e-5).sum())
+        expected = _baseline_detect_group_boundary(
+            ref,
+            act,
+            group_size,
+            atol=1e-6,
+            tail_only=tail_only,
+            mismatch_count=mismatch_count,
+        )
+        got = diag._detect_group_boundary(
+            ref,
+            act,
+            group_size,
+            atol=1e-6,
+            tail_only=tail_only,
+            mismatch_count=mismatch_count,
+        )
+        assert got == expected, f"Mismatch on case {name}: {got} != {expected}"
+        if name == "1d_neg_zero_and_cap":
+            assert got is not None
+            distinct = got["evidence"]["distinct_ratios"]
+            assert len(distinct) == 32
+            assert distinct[0] == 0.0
+            assert math.copysign(1.0, distinct[0]) == 1.0
+        if name == "2d_row_local_boundaries":
+            assert got is not None
+            kinds = set(got["evidence"]["boundary_kinds"])
+            assert "flat_group_boundary" in kinds
+            assert "row_boundary" in kinds
+            assert "row_group_boundary" in kinds
+        if name == "1d_error_only":
+            assert got is not None
+            assert got["evidence"]["source"] == "error"
+            assert "error_range" in got["evidence"]
+        if name == "2d_row_local_residue":
+            assert got is not None
+            assert got["evidence"]["signal"] == "residue_concentration"
+            assert got["evidence"]["basis"] == "row_local"
+
+
+def test_detect_group_boundary_short_circuits_error_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inferref.compare import diagnostics as diag
+
+    def _fail_if_called(error: np.ndarray) -> np.ndarray:
+        raise AssertionError("_error_change_indices should not run on ratio match")
+
+    monkeypatch.setattr(diag, "_error_change_indices", _fail_if_called)
+    reference = np.arange(1, 65, dtype=np.float64)
+    actual = reference * np.where((np.arange(64) // 4) % 2 == 0, 2.0, 0.5)
+    result = diag._detect_group_boundary(
+        reference,
+        actual,
+        4,
+        atol=1e-6,
+        tail_only=False,
+        mismatch_count=64,
+    )
+    assert result is not None
+    assert result["pattern_id"] == "group_boundary_periodic"
+    assert result["evidence"]["source"] == "ratio"
+
+
+def test_group_boundary_large_tensor_performance_regression() -> None:
+    import time
+
+    from inferref.compare import diagnostics as diag
+
+    rng = np.random.default_rng(7)
+    shape = (512, 512)
+    reference = rng.uniform(0.5, 2.0, size=shape).astype(np.float32)
+    mult = (
+        np.where((np.arange(reference.size) // 32) % 2 == 0, 2.0, 0.5)
+        .astype(np.float32)
+        .reshape(shape)
+    )
+    actual_periodic = reference * mult
+    actual_noise = reference + rng.normal(0.0, 0.1, size=shape).astype(np.float32)
+
+    ref64 = reference.astype(np.float64)
+    per64 = actual_periodic.astype(np.float64)
+    noi64 = actual_noise.astype(np.float64)
+
+    # Warmup
+    diag._detect_group_boundary(
+        ref64, per64, 32, atol=1e-6, tail_only=False, mismatch_count=ref64.size
+    )
+    diag._detect_group_boundary(
+        ref64, noi64, 32, atol=1e-6, tail_only=False, mismatch_count=ref64.size
+    )
+
+    t0 = time.perf_counter()
+    periodic_result = diag._detect_group_boundary(
+        ref64, per64, 32, atol=1e-6, tail_only=False, mismatch_count=ref64.size
+    )
+    periodic_elapsed = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    noise_result = diag._detect_group_boundary(
+        ref64, noi64, 32, atol=1e-6, tail_only=False, mismatch_count=ref64.size
+    )
+    noise_elapsed = time.perf_counter() - t1
+
+    assert periodic_result is not None
+    assert periodic_result["pattern_id"] == "group_boundary_periodic"
+    assert noise_result is None
+    # Python element loops take >500 ms on 512x512; vectorized path takes <25 ms.
+    assert periodic_elapsed < 0.25, f"periodic group check too slow: {periodic_elapsed:.3f}s"
+    assert noise_elapsed < 0.25, f"noise group check too slow: {noise_elapsed:.3f}s"
+
+    # End-to-end classify_failure sanity check with group_size=32
+    results = classify_failure(reference, actual_periodic, group_size=32)
+    assert any(item["pattern_id"] == "group_boundary_periodic" for item in results)
+    assert classify_failure(reference, actual_noise, group_size=32) == []
+
