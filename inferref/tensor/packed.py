@@ -58,17 +58,21 @@ def unpack_subbyte(payload: bytes, dtype: str, numel: int) -> np.ndarray:
         raise ValueError(_tail_error(dtype))
     bits = PACKED_DTYPE_BITS[dtype]
     per_byte = 8 // bits
-    code_mask = (1 << bits) - 1
     packed = np.frombuffer(payload, dtype=np.uint8)
-    unpacked = np.empty((packed.size, per_byte), dtype=np.uint8)
-    for slot in range(per_byte):
-        unpacked[:, slot] = (packed >> (bits * slot)) & code_mask
-    values = unpacked.reshape(-1)[:numel].copy()
     if dtype in ("int2", "int4"):
-        signed = values.astype(np.int8)
-        signed[signed >= (1 << (bits - 1))] -= 1 << bits
-        return signed
-    return values
+        unpacked = np.empty((packed.size, per_byte), dtype=np.int8)
+        right_shift = np.int8(8 - bits)
+        for slot in range(per_byte):
+            left_shift = 8 - bits * (slot + 1)
+            shifted = (packed << np.uint8(left_shift)) if left_shift else packed
+            unpacked[:, slot] = shifted.view(np.int8) >> right_shift
+    else:
+        code_mask = np.uint8((1 << bits) - 1)
+        unpacked = np.empty((packed.size, per_byte), dtype=np.uint8)
+        for slot in range(per_byte):
+            unpacked[:, slot] = (packed >> np.uint8(bits * slot)) & code_mask
+    flat = unpacked.reshape(-1)
+    return flat if numel == flat.size else flat[:numel].copy()
 
 
 def pack_nibbles(values: np.ndarray, dtype: str) -> bytes:

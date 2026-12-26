@@ -47,6 +47,65 @@ def test_all_byte_pairs(dtype, carrier, tmp_path):
         dtype_itemsize(dtype)
 
 
+@pytest.mark.parametrize("dtype,carrier", [("int2", "int8"), ("uint2", "uint8")])
+def test_all_two_bit_bytes(dtype, carrier, tmp_path):
+    expected = [
+        (byte >> (2 * slot)) & 0x3
+        for byte in range(256)
+        for slot in range(4)
+    ]
+    if dtype == "int2":
+        expected = [value if value < 2 else value - 4 for value in expected]
+    codes = np.array(expected, dtype=carrier).reshape(16, 64)
+    payload = bytes(range(256))
+    assert pack_subbyte(codes, dtype) == payload
+    unpacked = unpack_subbyte(payload, dtype, 1024)
+    assert unpacked.dtype == np.dtype(carrier)
+    assert unpacked.flags.c_contiguous
+    assert unpacked.flags.writeable
+    assert unpacked.nbytes == 1024
+    assert unpacked.tolist() == expected
+    path = codec.write_array(tmp_path / f"packed-{dtype}.irtensor", codes, dtype=dtype)
+    tensor = codec.read(path)
+    assert tensor.tensor_format_version == 2
+    assert tensor.nbytes == 256
+    assert tensor.data.dtype == np.dtype(carrier)
+    assert tensor.data.tolist() == codes.tolist()
+    assert tensor.as_float32().tolist() == codes.tolist()
+    assert tensor.payload_bytes() == payload
+    assert codec.read_header(path).payload_nbytes == 256
+    assert tensor.dtype == dtype
+
+
+@pytest.mark.parametrize(
+    ("dtype", "carrier", "numels"),
+    [
+        ("int4", "int8", [0, 1, 2, 3, 8, 9]),
+        ("uint4", "uint8", [0, 1, 2, 3, 8, 9]),
+        ("int2", "int8", [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        ("uint2", "uint8", [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+    ],
+)
+def test_unpack_subbyte_carrier_layout_and_memory_bounds(dtype, carrier, numels):
+    low, high = {"int4": (-8, 8), "uint4": (0, 16), "int2": (-2, 2), "uint2": (0, 4)}[dtype]
+    rng = np.random.default_rng(123)
+    for numel in numels:
+        values = rng.integers(low, high, size=numel, dtype=carrier)
+        payload = pack_subbyte(values, dtype)
+        unpacked = unpack_subbyte(payload, dtype, numel)
+        assert unpacked.shape == (numel,)
+        assert unpacked.dtype == np.dtype(carrier)
+        assert unpacked.flags.c_contiguous
+        assert unpacked.flags.writeable
+        assert unpacked.nbytes == numel
+        if unpacked.base is not None:
+            assert unpacked.base.nbytes == numel
+        assert np.array_equal(unpacked, values)
+        # Verify mutating the returned array succeeds and does not raise.
+        if numel:
+            unpacked[0] = unpacked[0]
+
+
 @pytest.mark.parametrize("shape", [(), (0,), (2, 0, 3), (1,), (3,), (3, 3)])
 @pytest.mark.parametrize("dtype", ["int4", "uint4"])
 def test_scalar_empty_odd_shapes(dtype, shape, tmp_path):
