@@ -36,6 +36,7 @@
 #ifndef INFERREF_IRTENSOR_HPP
 #define INFERREF_IRTENSOR_HPP
 
+#include <array>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
@@ -245,11 +246,11 @@ public:
     explicit IRTensorError(const std::string &what) : std::runtime_error(what) {}
 };
 
-// Native FP8 decoding only: no scale/zero-point or FNUZ reinterpretation.
-inline float DecodeFloat8(std::uint8_t bits, DataType dtype)
+namespace detail
 {
-    if (dtype != DataType::kFloat8E4M3FN && dtype != DataType::kFloat8E5M2)
-        throw IRTensorError("DecodeFloat8 requires a supported FP8 dtype");
+
+inline float ComputeFloat8Value(std::uint8_t bits, DataType dtype)
+{
     const int mantissa_bits = dtype == DataType::kFloat8E4M3FN ? 3 : 2;
     const int bias = dtype == DataType::kFloat8E4M3FN ? 7 : 15;
     const int magnitude = bits & 0x7f;
@@ -267,6 +268,35 @@ inline float DecodeFloat8(std::uint8_t bits, DataType dtype)
         value = std::ldexp(static_cast<float>((1 << mantissa_bits) + mantissa),
                            exponent - bias - mantissa_bits);
     return std::copysign(value, bits & 0x80 ? -1.0f : 1.0f);
+}
+
+template <DataType Dtype>
+inline const std::array<float, 256> &Float8LookupTable()
+{
+    static const std::array<float, 256> table = []() {
+        std::array<float, 256> entries{};
+        for (std::size_t i = 0; i < 256; ++i)
+            entries[i] = ComputeFloat8Value(static_cast<std::uint8_t>(i), Dtype);
+        return entries;
+    }();
+    return table;
+}
+
+inline const std::array<float, 256> &Float8LookupTable(DataType dtype)
+{
+    if (dtype == DataType::kFloat8E4M3FN)
+        return Float8LookupTable<DataType::kFloat8E4M3FN>();
+    if (dtype == DataType::kFloat8E5M2)
+        return Float8LookupTable<DataType::kFloat8E5M2>();
+    throw IRTensorError("DecodeFloat8 requires a supported FP8 dtype");
+}
+
+} // namespace detail
+
+// Native FP8 decoding only: no scale/zero-point or FNUZ reinterpretation.
+inline float DecodeFloat8(std::uint8_t bits, DataType dtype)
+{
+    return detail::Float8LookupTable(dtype)[bits];
 }
 
 // One decoded .irtensor. Owns its payload bytes.

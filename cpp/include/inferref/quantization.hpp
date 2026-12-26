@@ -32,6 +32,7 @@
 #include <inferref/irtensor.hpp>
 #include <inferref/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cctype>
 #include <cstdint>
@@ -971,41 +972,13 @@ inline void RequireAllFinite(const std::vector<float> &values,
     }
 }
 
-// Row-major coordinate for one logical flat index.
-inline void CoordinatesForFlatIndex(std::int64_t flat,
-                                    const std::vector<std::int64_t> &shape,
-                                    std::vector<std::int64_t> &coordinates)
-{
-    coordinates.assign(shape.size(), 0);
-    for (std::size_t i = shape.size(); i-- > 0;)
-    {
-        if (shape[i] == 0)
-        {
-            coordinates[i] = 0;
-        }
-        else
-        {
-            coordinates[i] = flat % shape[i];
-            flat /= shape[i];
-        }
-    }
-}
-
-inline std::int64_t FlatIndex(const std::vector<std::int64_t> &coordinates,
-                              const std::vector<std::int64_t> &shape)
-{
-    std::int64_t flat = 0;
-    for (std::size_t i = 0; i < shape.size(); ++i)
-    {
-        flat = flat * shape[i] + coordinates[i];
-    }
-    return flat;
-}
-
-inline std::size_t ParameterIndexForFlatIndex(
-    const QuantizationSpec &spec, std::int64_t flat,
-    const std::vector<std::int64_t> &parameter_shape,
-    std::vector<std::int64_t> &coordinates)
+// Dispatch on quantization granularity once per tensor and visit contiguous
+// flat spans [flat_begin, flat_end) that share a single parameter index, in
+// strictly increasing row-major flat order.
+template <typename Fn>
+inline void ForEachQuantizedSpan(
+    const QuantizationSpec &spec, std::int64_t count,
+    const std::vector<std::int64_t> &parameter_shape, Fn &&fn)
 {
     if (spec.granularity == "per_block")
     {
@@ -1015,26 +988,128 @@ inline std::size_t ParameterIndexForFlatIndex(
             throw QuantizationError(
                 "per_block requires rank 2 and a two-element block_shape");
         }
-        CoordinatesForFlatIndex(flat, spec.logical_shape, coordinates);
-        const std::int64_t row = coordinates[0] / spec.block_shape[0];
-        const std::int64_t col = coordinates[1] / spec.block_shape[1];
-        return static_cast<std::size_t>(row * parameter_shape[1] + col);
+        if (count == 0)
+            return;
+        const std::int64_t rows = spec.logical_shape[0];
+        const std::int64_t cols = spec.logical_shape[1];
+        const std::int64_t block_rows = spec.block_shape[0];
+        const std::int64_t block_cols = spec.block_shape[1];
+        const std::int64_t param_cols = parameter_shape[1];
+        for (std::int64_t r0 = 0, pr = 0; r0 < rows; r0 += block_rows, ++pr)
+        {
+            const std::int64_t r1 = std::min(r0 + block_rows, rows);
+            const std::size_t param_row_base =
+                static_cast<std::size_t>(pr * param_cols);
+            for (std::int64_t r = r0; r < r1; ++r)
+            {
+                const std::size_t row_flat_base =
+                    static_cast<std::size_t>(r * cols);
+                for (std::int64_t c0 = 0, pc = 0; c0 < cols;
+                     c0 += block_cols, ++pc)
+                {
+                    const std::int64_t c1 = std::min(c0 + block_cols, cols);
+                    const std::size_t param_index =
+                        param_row_base + static_cast<std::size_t>(pc);
+                    fn(row_flat_base + static_cast<std::size_t>(c0),
+                       row_flat_base + static_cast<std::size_t>(c1),
+                       param_index);
+                }
+            }
+        }
+        return;
     }
+
     if (spec.granularity == "per_axis")
     {
-        CoordinatesForFlatIndex(flat, spec.logical_shape, coordinates);
-        return static_cast<std::size_t>(
-            coordinates[static_cast<std::size_t>(spec.axis)]);
+        if (count == 0)
+            return;
+        const std::size_t axis = static_cast<std::size_t>(spec.axis);
+        std::int64_t outer_size = 1;
+        for (std::size_t d = 0; d < axis; ++d)
+            outer_size *= spec.logical_shape[d];
+        const std::int64_t axis_dim = spec.logical_shape[axis];
+        std::int64_t inner_size = 1;
+        for (std::size_t d = axis + 1; d < spec.logical_shape.size(); ++d)
+            inner_size *= spec.logical_shape[d];
+
+        const std::size_t span = static_cast<std::size_t>(inner_size);
+        std::size_t flat = 0;
+        for (std::int64_t outer = 0; outer < outer_size; ++outer)
+        {
+            for (std::int64_t a = 0; a < axis_dim; ++a)
+            {
+                fn(flat, flat + span, static_cast<std::size_t>(a));
+                flat += span;
+            }
+        }
+        return;
     }
+
     if (spec.granularity == "per_group")
     {
-        CoordinatesForFlatIndex(flat, spec.logical_shape, coordinates);
+        if (count == 0)
+            return;
         const std::size_t axis = static_cast<std::size_t>(spec.axis);
-        coordinates[axis] /= spec.group_size;
-        return static_cast<std::size_t>(
-            FlatIndex(coordinates, parameter_shape));
+        std::int64_t outer_size = 1;
+        for (std::size_t d = 0; d < axis; ++d)
+            outer_size *= spec.logical_shape[d];
+        const std::int64_t axis_dim = spec.logical_shape[axis];
+        const std::int64_t num_groups = parameter_shape[axis];
+        const std::int64_t group_size = spec.group_size;
+        std::int64_t inner_size = 1;
+        for (std::size_t d = axis + 1; d < spec.logical_shape.size(); ++d)
+            inner_size *= spec.logical_shape[d];
+
+        if (inner_size == 1)
+        {
+            std::size_t flat = 0;
+            std::size_t param_index = 0;
+            for (std::int64_t outer = 0; outer < outer_size; ++outer)
+            {
+                for (std::int64_t g = 0; g < num_groups; ++g, ++param_index)
+                {
+                    const std::int64_t group_start = g * group_size;
+                    const std::int64_t group_end =
+                        std::min(group_start + group_size, axis_dim);
+                    const std::size_t span =
+                        static_cast<std::size_t>(group_end - group_start);
+                    fn(flat, flat + span, param_index);
+                    flat += span;
+                }
+            }
+        }
+        else
+        {
+            std::size_t flat = 0;
+            for (std::int64_t outer = 0; outer < outer_size; ++outer)
+            {
+                for (std::int64_t g = 0; g < num_groups; ++g)
+                {
+                    const std::int64_t group_start = g * group_size;
+                    const std::int64_t group_end =
+                        std::min(group_start + group_size, axis_dim);
+                    const std::size_t param_base = static_cast<std::size_t>(
+                        (outer * num_groups + g) * inner_size);
+                    for (std::int64_t a = group_start; a < group_end; ++a)
+                    {
+                        for (std::int64_t inner = 0; inner < inner_size;
+                             ++inner, ++flat)
+                        {
+                            fn(flat, flat + 1,
+                               param_base + static_cast<std::size_t>(inner));
+                        }
+                    }
+                }
+            }
+        }
+        return;
     }
-    return 0;
+
+    if (count > 0)
+    {
+        fn(static_cast<std::size_t>(0), static_cast<std::size_t>(count),
+           static_cast<std::size_t>(0));
+    }
 }
 
 inline void RequireFiniteResult(float value)
@@ -1069,7 +1144,9 @@ inline std::vector<float> DequantizeQuantizationFloat32(
         const std::vector<std::int32_t> raw = detail::DecodeCodes(codes);
         // CodeRange() is scheme-aware for MLX affine, so uint8 storage for
         // 3/5/6-bit schemes still rejects codes above 2**bits - 1 here.
-        const auto [low, high] = spec.CodeRange();
+        const auto code_range = spec.CodeRange();
+        const std::int64_t low = code_range.first;
+        const std::int64_t high = code_range.second;
         const std::vector<std::int64_t> parameter_shape = spec.ParameterShape();
         const IRTensor &scale_tensor = detail::Parameter(
             parameters, spec.scale_value_id, "scale");
@@ -1083,22 +1160,29 @@ inline std::vector<float> DequantizeQuantizationFloat32(
         const std::vector<float> bias = bias_tensor.AsFloat32();
         detail::RequireAllFinite(bias,
                                  "MLX affine bias values must be finite");
-        std::vector<std::int64_t> coordinates;
         std::vector<float> out(static_cast<std::size_t>(count));
-        for (std::int64_t i = 0; i < count; ++i)
-        {
-            const std::int32_t code = raw[static_cast<std::size_t>(i)];
-            if (code < low || code > high)
-                throw QuantizationError("codes outside storage range");
-            const std::size_t parameter_index =
-                detail::ParameterIndexForFlatIndex(spec, i, parameter_shape,
-                                                   coordinates);
-            const float product =
-                static_cast<float>(code) * scale[parameter_index];
-            const float value = product + bias[parameter_index];
-            detail::RequireFiniteResult(value);
-            out[static_cast<std::size_t>(i)] = value;
-        }
+        const std::int32_t *raw_ptr = raw.data();
+        const float *scale_ptr = scale.data();
+        const float *bias_ptr = bias.data();
+        float *out_ptr = out.data();
+        detail::ForEachQuantizedSpan(
+            spec, count, parameter_shape,
+            [raw_ptr, scale_ptr, bias_ptr, out_ptr, low, high](
+                std::size_t begin, std::size_t end,
+                std::size_t parameter_index) {
+                const float s = scale_ptr[parameter_index];
+                const float b = bias_ptr[parameter_index];
+                for (std::size_t i = begin; i < end; ++i)
+                {
+                    const std::int32_t code = raw_ptr[i];
+                    if (code < low || code > high)
+                        throw QuantizationError("codes outside storage range");
+                    const float product = static_cast<float>(code) * s;
+                    const float value = product + b;
+                    detail::RequireFiniteResult(value);
+                    out_ptr[i] = value;
+                }
+            });
         return out;
     }
 
@@ -1116,24 +1200,32 @@ inline std::vector<float> DequantizeQuantizationFloat32(
         const std::vector<float> scale = scale_tensor.AsFloat32();
         detail::RequireFinitePositiveScale(scale, false);
         const std::vector<std::int64_t> scale_shape = spec.ParameterShape();
-        std::vector<std::int64_t> coordinates;
         std::vector<float> out(static_cast<std::size_t>(count));
-        for (std::int64_t i = 0; i < count; ++i)
-        {
-            const auto bits = static_cast<std::uint8_t>(
-                codes.data[static_cast<std::size_t>(i)]);
-            const float decoded = DecodeFloat8(bits, expected_codes_dtype);
-            if (!std::isfinite(decoded))
-                throw QuantizationError(
-                    "FP8 codes must decode to finite values");
-            const std::size_t parameter_index = detail::ParameterIndexForFlatIndex(
-                spec, i, scale_shape, coordinates);
-            const float value = decoded * scale[parameter_index];
-            if (!std::isfinite(value))
-                throw QuantizationError(
-                    "FP8 dequantization overflow in float32");
-            out[static_cast<std::size_t>(i)] = value;
-        }
+        const float *fp8_lut =
+            detail::Float8LookupTable(expected_codes_dtype).data();
+        const std::byte *codes_ptr = codes.data.data();
+        const float *scale_ptr = scale.data();
+        float *out_ptr = out.data();
+        detail::ForEachQuantizedSpan(
+            spec, count, scale_shape,
+            [fp8_lut, codes_ptr, scale_ptr, out_ptr](
+                std::size_t begin, std::size_t end,
+                std::size_t parameter_index) {
+                const float s = scale_ptr[parameter_index];
+                for (std::size_t i = begin; i < end; ++i)
+                {
+                    const auto bits = static_cast<std::uint8_t>(codes_ptr[i]);
+                    const float decoded = fp8_lut[bits];
+                    if (!std::isfinite(decoded))
+                        throw QuantizationError(
+                            "FP8 codes must decode to finite values");
+                    const float value = decoded * s;
+                    if (!std::isfinite(value))
+                        throw QuantizationError(
+                            "FP8 dequantization overflow in float32");
+                    out_ptr[i] = value;
+                }
+            });
         return out;
     }
 
@@ -1205,60 +1297,71 @@ inline std::vector<float> DequantizeQuantizationFloat32(
                     static_cast<std::uint8_t>(scale_tensor.data[i]));
             }
         }
-        std::vector<std::int64_t> coordinates;
         std::vector<float> out(static_cast<std::size_t>(count));
+        const float *scale_ptr = scale_values.data();
+        float *out_ptr = out.data();
         if (spec.scheme == "mlx-mxfp8/v1")
         {
             if (codes.data.size() != static_cast<std::size_t>(count))
                 throw QuantizationError("FP8 codes payload size mismatch");
-            for (std::int64_t i = 0; i < count; ++i)
-            {
-                const auto bits = static_cast<std::uint8_t>(
-                    codes.data[static_cast<std::size_t>(i)]);
-                const float decoded =
-                    DecodeFloat8(bits, DataType::kFloat8E4M3FN);
-                if (!std::isfinite(decoded))
-                    throw QuantizationError(
-                        "FP8 E4M3 codes must decode to finite values");
-                const std::size_t parameter_index =
-                    detail::ParameterIndexForFlatIndex(
-                        spec, i, parameter_shape, coordinates);
-                const float value = decoded * scale_values[parameter_index];
-                detail::RequireFiniteResult(value);
-                out[static_cast<std::size_t>(i)] = value;
-            }
+            const float *fp8_lut =
+                detail::Float8LookupTable<DataType::kFloat8E4M3FN>().data();
+            const std::byte *codes_ptr = codes.data.data();
+            detail::ForEachQuantizedSpan(
+                spec, count, parameter_shape,
+                [fp8_lut, codes_ptr, scale_ptr, out_ptr](
+                    std::size_t begin, std::size_t end,
+                    std::size_t parameter_index) {
+                    const float s = scale_ptr[parameter_index];
+                    for (std::size_t i = begin; i < end; ++i)
+                    {
+                        const auto bits =
+                            static_cast<std::uint8_t>(codes_ptr[i]);
+                        const float decoded = fp8_lut[bits];
+                        if (!std::isfinite(decoded))
+                            throw QuantizationError(
+                                "FP8 E4M3 codes must decode to finite values");
+                        const float value = decoded * s;
+                        detail::RequireFiniteResult(value);
+                        out_ptr[i] = value;
+                    }
+                });
         }
         else
         {
             const std::vector<std::int32_t> raw = detail::DecodeCodes(codes);
-            for (std::int64_t i = 0; i < count; ++i)
-            {
-                const std::int32_t code = raw[static_cast<std::size_t>(i)];
-                if (code < 0 || code > 15)
-                    throw QuantizationError("FP4 codes outside storage range");
-                const float fp4 = FP4_E2M1_TABLE[static_cast<std::size_t>(code)];
-                const std::size_t parameter_index =
-                    detail::ParameterIndexForFlatIndex(
-                        spec, i, parameter_shape, coordinates);
-                float value;
-                if (spec.scheme == "mlx-nvfp4/v1" && spec.has_global_scale)
-                {
-                    const float scaled = scale_values[parameter_index] * inv;
-                    value = fp4 * scaled;
-                }
-                else
-                {
-                    value = fp4 * scale_values[parameter_index];
-                }
-                detail::RequireFiniteResult(value);
-                out[static_cast<std::size_t>(i)] = value;
-            }
+            const std::int32_t *raw_ptr = raw.data();
+            const bool use_global_scale =
+                spec.scheme == "mlx-nvfp4/v1" && spec.has_global_scale;
+            detail::ForEachQuantizedSpan(
+                spec, count, parameter_shape,
+                [raw_ptr, scale_ptr, out_ptr, use_global_scale, inv](
+                    std::size_t begin, std::size_t end,
+                    std::size_t parameter_index) {
+                    const float s = use_global_scale
+                        ? scale_ptr[parameter_index] * inv
+                        : scale_ptr[parameter_index];
+                    for (std::size_t i = begin; i < end; ++i)
+                    {
+                        const std::int32_t code = raw_ptr[i];
+                        if (code < 0 || code > 15)
+                            throw QuantizationError(
+                                "FP4 codes outside storage range");
+                        const float fp4 =
+                            FP4_E2M1_TABLE[static_cast<std::size_t>(code)];
+                        const float value = fp4 * s;
+                        detail::RequireFiniteResult(value);
+                        out_ptr[i] = value;
+                    }
+                });
         }
         return out;
     }
 
     const std::vector<std::int32_t> raw = detail::DecodeCodes(codes);
-    const auto [low, high] = spec.CodeRange();
+    const auto code_range = spec.CodeRange();
+    const std::int64_t low = code_range.first;
+    const std::int64_t high = code_range.second;
 
     if (spec.IsNf4())
     {
@@ -1356,20 +1459,28 @@ inline std::vector<float> DequantizeQuantizationFloat32(
     }
 
     const std::vector<std::int64_t> scale_shape = spec.ParameterShape();
-    std::vector<std::int64_t> coordinates;
     std::vector<float> out(static_cast<std::size_t>(count));
-    for (std::int64_t i = 0; i < count; ++i)
-    {
-        const std::int32_t code = raw[static_cast<std::size_t>(i)];
-        if (code < low || code > high)
-            throw QuantizationError("codes outside storage range");
-        const std::size_t parameter_index = detail::ParameterIndexForFlatIndex(
-            spec, i, scale_shape, coordinates);
-        const float value = (static_cast<float>(code) -
-                             zero[parameter_index]) * scale[parameter_index];
-        detail::RequireFiniteResult(value);
-        out[static_cast<std::size_t>(i)] = value;
-    }
+    const std::int32_t *raw_ptr = raw.data();
+    const float *scale_ptr = scale.data();
+    const float *zero_ptr = zero.data();
+    float *out_ptr = out.data();
+    detail::ForEachQuantizedSpan(
+        spec, count, scale_shape,
+        [raw_ptr, scale_ptr, zero_ptr, out_ptr, low, high](
+            std::size_t begin, std::size_t end,
+            std::size_t parameter_index) {
+            const float s = scale_ptr[parameter_index];
+            const float z = zero_ptr[parameter_index];
+            for (std::size_t i = begin; i < end; ++i)
+            {
+                const std::int32_t code = raw_ptr[i];
+                if (code < low || code > high)
+                    throw QuantizationError("codes outside storage range");
+                const float value = (static_cast<float>(code) - z) * s;
+                detail::RequireFiniteResult(value);
+                out_ptr[i] = value;
+            }
+        });
     return out;
 }
 
