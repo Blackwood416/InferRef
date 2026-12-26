@@ -12,7 +12,6 @@ C++ toolchain is available.
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -21,7 +20,7 @@ import pytest
 
 from inferref.tensor import codec
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+pytestmark = pytest.mark.cpp
 
 KV_REGION = "kv-cache/append/v1"
 UNSUPPORTED_REGION = "unsupported/region/v1"
@@ -36,84 +35,6 @@ def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
         errors="replace",
         check=False,
     )
-
-
-def _toolchain_unavailable(output: str) -> bool:
-    lowered = output.lower()
-    return any(
-        marker in lowered
-        for marker in (
-            "no cmake_cxx_compiler",
-            "the c++ compiler",
-            "is not able to compile a simple test program",
-            "compiler not found",
-            "c1083",
-            "cannot open include file",
-            "no such file or directory",
-        )
-    )
-
-
-def _locate(build_dir: Path, name: str) -> Path | None:
-    for candidate in (
-        build_dir / f"{name}.exe",
-        build_dir / name,
-        build_dir / "Release" / f"{name}.exe",
-        build_dir / "Release" / name,
-        build_dir / "Debug" / f"{name}.exe",
-        build_dir / "Debug" / name,
-    ):
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-@pytest.fixture(scope="module")
-def bridge_binaries(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
-    cmake = shutil.which("cmake")
-    if not cmake:
-        pytest.skip("CMake is not available on PATH")
-
-    build_dir = tmp_path_factory.mktemp("bridge-batch-build")
-    configure = _run(
-        [
-            cmake,
-            "-S",
-            str(REPO_ROOT / "cpp"),
-            "-B",
-            str(build_dir),
-            "-DCMAKE_BUILD_TYPE=Release",
-        ]
-    )
-    if configure.returncode != 0:
-        combined = f"{configure.stdout}\n{configure.stderr}"
-        if _toolchain_unavailable(combined):
-            pytest.skip(f"No C++ compiler available for CMake:\n{combined}")
-        pytest.fail(f"CMake configure failed:\n{combined}")
-
-    build = _run(
-        [
-            cmake,
-            "--build",
-            str(build_dir),
-            "--config",
-            "Release",
-            "--target",
-            "inferref_bridge",
-            "inferref_bridge_selftest",
-        ]
-    )
-    if build.returncode != 0:
-        combined = f"{build.stdout}\n{build.stderr}"
-        if _toolchain_unavailable(combined):
-            pytest.skip(f"C++ build environment not configured:\n{combined}")
-        pytest.fail(f"CMake build failed:\n{combined}")
-
-    bridge = _locate(build_dir, "inferref_bridge")
-    selftest = _locate(build_dir, "inferref_bridge_selftest")
-    if bridge is None or selftest is None:
-        pytest.skip(f"built bridge binaries not found in {build_dir}")
-    return bridge, selftest
 
 
 def _write_testcase(root: Path, region: str = KV_REGION) -> Path:

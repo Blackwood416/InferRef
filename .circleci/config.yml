@@ -505,6 +505,12 @@ jobs:
               exit 1
             fi
             echo "C++ and Python comparators agree for every output and both failure directions"
+      - run:
+          name: Run C++ pytest integration suites
+          environment:
+            INFERREF_REQUIRE_CPP_TESTS: "1"
+            INFERREF_CPP_BUILD_DIR: "cpp/build"
+          command: python -m pytest tests/core -m cpp -q
 
   cpp-windows:
     executor:
@@ -568,6 +574,27 @@ jobs:
               exit 1
             fi
             echo "Python writer -> C++ reader agreement verified without PyTorch"
+      - run:
+          name: Run C++ pytest integration suites
+          shell: powershell.exe
+          command: |
+            $ErrorActionPreference = "Stop"
+            $Vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+            if (-not (Test-Path -LiteralPath $Vswhere)) {
+                $Vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+            }
+            $VsPath = & $Vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if (-not $VsPath) {
+                throw "Visual Studio C++ tools were not found by vswhere"
+            }
+            $VsDevCmd = Join-Path $VsPath "Common7\Tools\VsDevCmd.bat"
+            $env:INFERREF_REQUIRE_CPP_TESTS = "1"
+            $env:INFERREF_CPP_BUILD_DIR = "cpp/build"
+            $env:PATH = "C:\Program Files\CMake\bin;" + $env:PATH
+            cmd /c "call `"$VsDevCmd`" -arch=x64 -host_arch=x64 >nul && .\.venv\Scripts\python.exe -m pytest tests/core -m cpp -q"
+            if ($LASTEXITCODE -ne 0) {
+                throw "C++ pytest integration suites failed"
+            }
 
 workflows:
   ci:

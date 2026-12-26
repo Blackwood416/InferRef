@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-import shutil
-import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -235,79 +234,30 @@ def test_scaffold_cli_rejects_unsupported_language(tmp_path: Path) -> None:
         main(["adapter", "scaffold", str(case), "--language", "rust"])
 
 
-def _build_scaffolded_project(proj_dir: Path) -> Path:
-    """Configure and build one scaffolded project; skips without a toolchain."""
-
-    cmake_exe = shutil.which("cmake")
-    if not cmake_exe:
-        pytest.skip("CMake is not available on PATH")
+def _build_scaffolded_project(
+    proj_dir: Path, cmake_build_project: Callable[..., Path]
+) -> Path:
+    """Configure and build one scaffolded project from scratch."""
 
     cpp_include = REPO_ROOT / "cpp" / "include"
     if not (cpp_include / "inferref" / "testcase.hpp").is_file():
-        pytest.skip(f"InferRef C++ include directory not found: {cpp_include}")
+        pytest.fail(f"InferRef C++ include directory not found: {cpp_include}")
 
     build_dir = proj_dir / "build"
-    configure_cmd = [
-        cmake_exe,
-        "-S",
-        str(proj_dir),
-        "-B",
-        str(build_dir),
-        f"-DINFERREF_CPP_INCLUDE={cpp_include.as_posix()}",
-    ]
-    configure_res = subprocess.run(
-        configure_cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
+    return cmake_build_project(
+        proj_dir,
+        build_dir,
+        configure_args=(f"-DINFERREF_CPP_INCLUDE={cpp_include.as_posix()}",),
     )
-    if configure_res.returncode != 0:
-        combined = f"{configure_res.stdout}\n{configure_res.stderr}"
-        if (
-            "No CMAKE_CXX_COMPILER could be found" in combined
-            or "The C++ compiler" in combined
-            or "is not able to compile a simple test program" in combined
-            or "compiler not found" in combined.lower()
-            or "c1083" in combined.lower()
-        ):
-            pytest.skip(f"No C++ compiler available for CMake:\n{combined}")
-        pytest.fail(
-            f"CMake configure failed with returncode {configure_res.returncode}:\n"
-            f"STDOUT:\n{configure_res.stdout}\nSTDERR:\n{configure_res.stderr}"
-        )
-
-    build_cmd = [cmake_exe, "--build", str(build_dir)]
-    build_res = subprocess.run(
-        build_cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if build_res.returncode != 0:
-        combined = f"{build_res.stdout}\n{build_res.stderr}"
-        if (
-            "cannot open include file" in combined.lower()
-            or "c1083" in combined.lower()
-            or "no such file or directory" in combined.lower()
-        ):
-            pytest.skip(
-                f"C++ standard libraries / build environment not configured:\n{combined}"
-            )
-        assert build_res.returncode == 0, (
-            f"CMake build failed with returncode {build_res.returncode}:\n"
-            f"STDOUT:\n{build_res.stdout}\nSTDERR:\n{build_res.stderr}"
-        )
-    return build_dir
 
 
 @pytest.mark.slow
+@pytest.mark.cpp
 @pytest.mark.parametrize("bridge_mode", [False, True])
 def test_scaffolded_project_compiles_with_cmake(
-    tmp_path: Path, bridge_mode: bool
+    tmp_path: Path,
+    bridge_mode: bool,
+    cmake_build_project: Callable[..., Path],
 ) -> None:
     """Acceptance F2: end-to-end CMake configure and build of scaffolded project."""
 
@@ -315,7 +265,7 @@ def test_scaffolded_project_compiles_with_cmake(
     proj_dir = tmp_path / ("bridge_proj" if bridge_mode else "standard_proj")
     scaffold_adapter(case, proj_dir, runtime_bridge=bridge_mode)
 
-    build_dir = _build_scaffolded_project(proj_dir)
+    build_dir = _build_scaffolded_project(proj_dir, cmake_build_project)
 
     target_name = "inferref_bridge" if bridge_mode else "inferref_adapter"
     matches = list(build_dir.glob(f"**/{target_name}*"))
@@ -330,9 +280,13 @@ def test_scaffolded_project_compiles_with_cmake(
     )
 
 
+@pytest.mark.slow
+@pytest.mark.cpp
 @pytest.mark.parametrize("bridge_mode", [False, True])
 def test_quantized_scaffold_compiles_with_cmake(
-    tmp_path: Path, bridge_mode: bool
+    tmp_path: Path,
+    bridge_mode: bool,
+    cmake_build_project: Callable[..., Path],
 ) -> None:
     """The generated 0.4 quantization queries are compilable in both modes."""
 
@@ -340,7 +294,7 @@ def test_quantized_scaffold_compiles_with_cmake(
     proj_dir = tmp_path / ("bridge_proj" if bridge_mode else "standard_proj")
     scaffold_adapter(QUANTIZED_CASE, proj_dir, runtime_bridge=bridge_mode)
 
-    build_dir = _build_scaffolded_project(proj_dir)
+    build_dir = _build_scaffolded_project(proj_dir, cmake_build_project)
     target_name = "inferref_bridge" if bridge_mode else "inferref_adapter"
     assert list(build_dir.glob(f"**/{target_name}*")), (
         f"No compiled artifact found for {target_name} in {build_dir}"
