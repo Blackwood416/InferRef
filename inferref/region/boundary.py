@@ -16,7 +16,6 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 
 from inferref.ir.graph import Graph
-from inferref.ir.values import walk_tensor_refs
 
 
 def derive_boundary(
@@ -32,51 +31,45 @@ def derive_boundary(
     if not inside:
         return [], []
 
-    ops_inside = sorted(
-        (graph.op(n) for n in inside), key=lambda o: o.execution_index
-    )
+    if len(inside) == 1:
+        (single_id,) = inside
+        ops_inside = (graph.op(single_id),)
+    else:
+        ops_inside = tuple(
+            sorted((graph.op(n) for n in inside), key=lambda o: o.execution_index)
+        )
 
-    # Values produced within the region.
+    # Values produced within the region (cached per-op tuples, queried once per op).
+    produced_per_op = [graph.produced_value_ids_cached(op) for op in ops_inside]
     produced_inside: set[int] = set()
-    for op in ops_inside:
-        produced_inside.update(graph.produced_value_ids(op))
+    for vids in produced_per_op:
+        produced_inside.update(vids)
 
     # Inputs: consumed inside, not produced inside.
     inputs: list[int] = []
     seen_inputs: set[int] = set()
     for op in ops_inside:
-        for vid in graph.op_input_value_ids(op):
+        for vid in graph.op_input_value_ids_cached(op):
             if vid not in produced_inside and vid not in seen_inputs:
                 seen_inputs.add(vid)
                 inputs.append(vid)
 
     # Outputs: produced inside, and consumed outside (or a graph output, or
     # never consumed at all — a dangling result is still the region's product).
-    consumed_outside: set[int] = set()
-    for op in graph.operators:
-        if op.id in inside:
-            continue
-        consumed_outside.update(graph.op_input_value_ids(op))
-
-    graph_output_ids: set[int] = set()
-    for io in graph.outputs:
-        for ref in walk_tensor_refs(io.value):
-            graph_output_ids.add(ref.value_id)
-
-    consumed_inside: set[int] = set()
-    for op in ops_inside:
-        consumed_inside.update(graph.op_input_value_ids(op))
+    consumers_by_value = graph.value_consumers_index()
+    graph_output_ids = graph.graph_output_value_ids()
 
     outputs: list[int] = []
     seen_outputs: set[int] = set()
-    for op in ops_inside:
-        for vid in graph.produced_value_ids(op):
+    for vids in produced_per_op:
+        for vid in vids:
             if vid in seen_outputs:
                 continue
+            consumers = consumers_by_value.get(vid)
             escapes = (
-                vid in consumed_outside
+                not consumers
                 or vid in graph_output_ids
-                or vid not in consumed_inside
+                or any(cid not in inside for cid in consumers)
             )
             if escapes:
                 seen_outputs.add(vid)
@@ -105,9 +98,17 @@ def nodes_between(graph: Graph, from_op: int, to_op: int) -> list[int]:
 
 def nodes_for_module(graph: Graph, module_ids: Sequence[int]) -> list[int]:
     """Return operator ids whose ``module_stack`` contains any of ``module_ids``."""
-    wanted = set(module_ids)
-    return [
-        op.id
-        for op in graph.ops_in_execution_order()
-        if wanted.intersection(op.module_stack)
-    ]
+    if not module_ids:
+        return []
+    if len(module_ids) == 1:
+        return list(graph.module_op_ids(module_ids[0]))
+    unique_ids = list(dict.fromkeys(module_ids))
+    if len(unique_ids) == 1:
+        return list(graph.module_op_ids(unique_ids[0]))
+    matched: set[int] = set()
+    for mid in unique_ids:
+        matched.update(graph.module_op_ids(mid))
+    if not matched:
+        return []
+    exec_rank = graph.op_execution_rank_index()
+    return sorted(matched, key=exec_rank.__getitem__)

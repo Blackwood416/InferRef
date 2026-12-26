@@ -33,7 +33,7 @@ from inferref.ir.values import (
     value_from_dict,
 )
 from inferref.ir.version import check_format_version
-from inferref.region.boundary import derive_boundary
+from inferref.region.boundary import derive_boundary, nodes_for_module
 
 
 def _tensor(value_id: int, shape=(2, 2), **kwargs) -> TensorValueRecord:
@@ -607,3 +607,258 @@ def test_device_parsing() -> None:
 )
 def test_path_matches(path: str, pattern: str, expected: bool) -> None:
     assert path_matches(path, pattern) is expected
+
+
+# -- lazy Graph indices & boundary derivation ------------------------------
+
+
+def test_graph_lazy_indices_invalidate_on_reindex_and_recompute_links() -> None:
+    """Mutating operators, values, or outputs and reindexing yields fresh results."""
+    package = _package()
+    graph = package.graph
+    graph.operators[0].module_stack = (10,)
+    graph.operators[1].module_stack = (10, 20)
+    graph.reindex()
+
+    # Warm all lazy indices.
+    assert graph.produced_value_ids(graph.op(1)) == [3]
+    assert derive_boundary(graph, [1]) == ([1, 2], [3])
+    assert derive_boundary(graph, [1, 2]) == ([1, 2], [4])
+    assert nodes_for_module(graph, [10]) == [1, 2]
+    assert nodes_for_module(graph, [20]) == [2]
+
+    # Mutate operators (add op 3 consuming value 4, update module_stack),
+    # values (add value 5 produced by op 3 and storage-effect alias value 6),
+    # and external graph outputs.
+    graph.values.append(_tensor(5, storage_id=5, storage_version=0))
+    graph.values.append(_tensor(6, storage_id=1, storage_version=1))
+    graph.operators[0].effects = Effects(
+        mutated_storages=(StorageMutation(storage_id=1, version_before=0, version_after=1),)
+    )
+    graph.operators[1].module_stack = (10,)
+    graph.operators.append(
+        OperatorRecord(
+            id=3,
+            execution_index=2,
+            namespace="aten",
+            op="relu",
+            overload="default",
+            positional_args=(TensorRef(4),),
+            result=TensorRef(5),
+            module_stack=(10, 30),
+        )
+    )
+    graph.outputs = [GraphIO("out", TensorRef(5))]
+
+    graph.reindex()
+    graph.recompute_links()
+
+    # Producer index reflects storage mutation effect (value 6) on op 1 and new op 3.
+    assert graph.produced_value_ids(graph.op(1)) == [3, 6]
+    assert graph.produced_value_ids(graph.op(3)) == [5]
+    # Value 4 is now consumed outside {1, 2} by op 3; value 6 is dangling so it escapes.
+    assert derive_boundary(graph, [1, 2]) == ([1, 2], [6, 4])
+    # Full graph boundary now outputs dangling value 6 and external output value 5.
+    assert derive_boundary(graph, [1, 2, 3]) == ([1, 2], [6, 5])
+    # Module index reflects removed module 20 and newly added module 30.
+    assert nodes_for_module(graph, [10]) == [1, 2, 3]
+    assert nodes_for_module(graph, [20]) == []
+    assert nodes_for_module(graph, [30]) == [3]
+
+
+def test_graph_lazy_indices_guard_against_unindexed_list_mutations() -> None:
+    """In-place list length changes or list replacements invalidate lazy caches."""
+    package = _package()
+    graph = package.graph
+    graph.operators[0].module_stack = (10,)
+    graph.operators[1].module_stack = (20,)
+    graph.reindex()
+
+    # Warm caches: value 3 is only consumed inside {1, 2} and not a graph output.
+    assert derive_boundary(graph, [1, 2]) == ([1, 2], [4])
+    assert nodes_for_module(graph, [10]) == [1]
+
+    # Mutate graph.outputs in place without calling reindex(): value 3 now escapes.
+    graph.outputs.append(GraphIO("mid", TensorRef(3)))
+    assert derive_boundary(graph, [1, 2]) == ([1, 2], [3, 4])
+
+    # Replace graph.outputs with a new list of the same length.
+    graph.outputs = [GraphIO("out", TensorRef(4)), GraphIO("a", TensorRef(1))]
+    assert derive_boundary(graph, [1, 2]) == ([1, 2], [4])
+
+    # Append a value with producer=1 without calling reindex().
+    effect_val = _tensor(9, storage_id=9, storage_version=0, producer=1)
+    graph.values.append(effect_val)
+    assert graph.produced_value_ids(graph.op(1)) == [3, 9]
+
+    # Append an operator without calling reindex().
+    graph.operators.append(
+        OperatorRecord(
+            id=3,
+            execution_index=2,
+            namespace="aten",
+            op="neg",
+            overload="default",
+            positional_args=(TensorRef(4),),
+            result=TensorRef(9),
+            module_stack=(10,),
+        )
+    )
+    assert nodes_for_module(graph, [10]) == [1, 3]
+
+
+def test_derive_boundary_escape_rules_and_nodes_for_module_ordering() -> None:
+    """Verify exact escape rules and deterministic ordering for multi-module queries."""
+    values = [_tensor(i) for i in range(1, 7)]
+    ops = [
+        OperatorRecord(
+            id=10,
+            execution_index=2,
+            namespace="aten",
+            op="add",
+            overload="Tensor",
+            positional_args=(TensorRef(3), TensorRef(4)),
+            result=TensorRef(5),
+            module_stack=(1, 3),
+        ),
+        OperatorRecord(
+            id=20,
+            execution_index=0,
+            namespace="aten",
+            op="mm",
+            overload="default",
+            positional_args=(TensorRef(1), TensorRef(2)),
+            result=TensorRef(3),
+            module_stack=(1, 2),
+        ),
+        OperatorRecord(
+            id=30,
+            execution_index=1,
+            namespace="aten",
+            op="relu",
+            overload="default",
+            positional_args=(TensorRef(3),),
+            result=TensorRef(4),
+            module_stack=(1, 2, 2),  # duplicate module id in stack
+        ),
+        OperatorRecord(
+            id=40,
+            execution_index=3,
+            namespace="aten",
+            op="neg",
+            overload="default",
+            positional_args=(TensorRef(5),),
+            result=TensorRef(6),
+            module_stack=(4,),
+        ),
+    ]
+    graph = Graph(
+        operators=ops,
+        values=values,
+        inputs=[GraphIO("a", TensorRef(1)), GraphIO("b", TensorRef(2))],
+        outputs=[GraphIO("mid", TensorRef(4)), GraphIO("final", TensorRef(6))],
+    )
+    graph.recompute_links()
+
+    # For {20, 30, 10}:
+    # - value 3 is consumed only inside (by 30 and 10) and is NOT a graph output -> does not escape.
+    # - value 4 is consumed inside (by 10) AND is a graph output -> escapes.
+    # - value 5 is consumed outside (by 40) -> escapes.
+    assert derive_boundary(graph, [10, 20, 30]) == ([1, 2], [4, 5])
+    # Single-op region for op 40: value 6 has no consumers and is a graph output -> escapes.
+    assert derive_boundary(graph, [40]) == ([5], [6])
+
+    # Execution order is 20 (idx 0), 30 (idx 1), 10 (idx 2), 40 (idx 3).
+    assert nodes_for_module(graph, []) == []
+    assert nodes_for_module(graph, [2]) == [20, 30]
+    assert nodes_for_module(graph, [2, 2]) == [20, 30]
+    assert nodes_for_module(graph, [4, 2]) == [20, 30, 40]
+    assert nodes_for_module(graph, [999]) == []
+
+
+def test_lazy_indices_do_not_mutate_graph_records() -> None:
+    """Building lazy indices must not mutate Graph record lists or serialized output."""
+    from inferref.alignment.boundaries import inventory_boundaries
+
+    package = _package()
+    package.modules = [ModuleRecord(id=1, path="block", type="Block")]
+    package.graph.operators[0].module_stack = (1,)
+    package.graph.operators[1].module_stack = (1,)
+    package.graph.reindex()
+
+    before_dict = package.graph.to_dict()
+    _ = inventory_boundaries(package)
+    assert package.graph.to_dict() == before_dict
+
+
+def test_boundary_and_produced_value_ids_avoid_full_graph_rescans() -> None:
+    """Regression test: produced_value_ids, derive_boundary, and nodes_for_module
+    must not rescan graph.operators or graph.values on every call."""
+
+    class _CountingList(list):
+        def __init__(self, items):
+            super().__init__(items)
+            self.iter_count = 0
+
+        def __iter__(self):
+            self.iter_count += 1
+            return super().__iter__()
+
+    num_ops = 128
+    values = [_tensor(1)]
+    ops = []
+    next_vid = 2
+    prev_vid = 1
+    for idx in range(num_ops):
+        out_vid = next_vid
+        next_vid += 1
+        values.append(_tensor(out_vid))
+        ops.append(
+            OperatorRecord(
+                id=idx + 1,
+                execution_index=idx,
+                namespace="aten",
+                op="relu",
+                overload="default",
+                positional_args=(TensorRef(prev_vid),),
+                result=TensorRef(out_vid),
+                module_stack=(1, 2 + (idx // 8)),
+            )
+        )
+        prev_vid = out_vid
+
+    graph = Graph(
+        operators=_CountingList(ops),
+        values=_CountingList(values),
+        inputs=[GraphIO("x", TensorRef(1))],
+        outputs=[GraphIO("y", TensorRef(prev_vid))],
+    )
+    graph.recompute_links()
+
+    ops_list: _CountingList = graph.operators  # type: ignore[assignment]
+    vals_list: _CountingList = graph.values  # type: ignore[assignment]
+
+    # 1. Calling produced_value_ids for every op should build the index once (O(1) scans).
+    ops_list.iter_count = 0
+    vals_list.iter_count = 0
+    for op in ops:
+        assert graph.produced_value_ids(op) == [op.id + 1]
+    assert vals_list.iter_count == 1
+    assert ops_list.iter_count == 1
+
+    # 2. Calling derive_boundary for every op should build adjacency once (no per-call scans).
+    ops_list.iter_count = 0
+    vals_list.iter_count = 0
+    for op in ops:
+        in_ids, out_ids = derive_boundary(graph, [op.id])
+        assert in_ids == [op.id]
+        assert out_ids == [op.id + 1]
+    assert ops_list.iter_count == 1
+    assert vals_list.iter_count == 0
+
+    # 3. Calling nodes_for_module for every module should build the module index once.
+    ops_list.iter_count = 0
+    for mid in range(2, 2 + num_ops // 8):
+        assert len(nodes_for_module(graph, [mid])) == 8
+    assert ops_list.iter_count == 1
+
