@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -932,6 +933,29 @@ def test_binary_paths_fingerprint_caches_unchanged_and_invalidates_on_change(
     assert third["fingerprint"] != first["fingerprint"]
     assert third["files"]["build/engine.bin"] == orig_sha256_file(binary)
     assert hash_calls == 2
+
+
+def test_binary_paths_fingerprint_invalidates_same_size_same_mtime_rewrite(
+    tmp_path: Path,
+) -> None:
+    from inferref.alignment import hashing
+
+    hashing._BINARY_HASH_CACHE.clear()
+    adapter_root = tmp_path / "adapter-root"
+    binary = adapter_root / "build" / "engine.bin"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_bytes(b"engine-v1")
+    adapter = _write_adapter(adapter_root, binary_paths=["build/engine.bin"])
+
+    first = binary_paths_fingerprint(adapter)
+    stat = binary.stat()
+    # Simulate Windows' coarse timestamp tick: same size and exact same mtime.
+    binary.write_bytes(b"engine-v2")
+    os.utime(binary, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    second = binary_paths_fingerprint(adapter)
+
+    assert second["fingerprint"] != first["fingerprint"]
+    assert second["files"]["build/engine.bin"] == sha256_file(binary)
 
 
 def test_binary_paths_fingerprint_rejects_symlink_introduced_after_cache(

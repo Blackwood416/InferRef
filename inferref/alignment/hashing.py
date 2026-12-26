@@ -33,7 +33,8 @@ if TYPE_CHECKING:
 
 BINARY_FINGERPRINT_FORMAT = "inferref-binary-fingerprint/v1"
 _BINARY_HASH_CACHE_MAX_ENTRIES = 1024
-_BINARY_HASH_CACHE: OrderedDict[tuple[str, int, int, int], str] = OrderedDict()
+_BINARY_HASH_SAMPLE_BYTES = 64 * 1024
+_BINARY_HASH_CACHE: OrderedDict[tuple[str, int, int, int, str], str] = OrderedDict()
 _BINARY_HASH_CACHE_LOCK = threading.Lock()
 
 
@@ -580,8 +581,40 @@ def _regular_binary_file(candidate: Path, configured: str) -> Path:
     return resolved
 
 
+def _binary_sample_digest(path: Path, size: int) -> str:
+    """Hash a bounded content sample so same-tick rewrites invalidate the cache.
+
+    Windows file timestamps are quantised to the system clock tick, so two
+    same-size writes can share ``st_mtime_ns``. Reading a bounded sample keeps
+    cache hits cheap while detecting changed content in that case.
+    """
+
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            if size <= _BINARY_HASH_SAMPLE_BYTES * 3:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            else:
+                digest.update(stream.read(_BINARY_HASH_SAMPLE_BYTES))
+                stream.seek(size // 2)
+                digest.update(stream.read(_BINARY_HASH_SAMPLE_BYTES))
+                stream.seek(max(0, size - _BINARY_HASH_SAMPLE_BYTES))
+                digest.update(stream.read(_BINARY_HASH_SAMPLE_BYTES))
+    except OSError as exc:
+        raise HashingError(f"cannot read file {path}: {exc}") from exc
+    return digest.hexdigest()
+
+
 def _cached_binary_sha256(resolved: Path, stat: os.stat_result) -> str:
-    key = (str(resolved), stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    sample = _binary_sample_digest(resolved, stat.st_size)
+    key = (
+        str(resolved),
+        stat.st_mtime_ns,
+        stat.st_size,
+        stat.st_ino,
+        sample,
+    )
     with _BINARY_HASH_CACHE_LOCK:
         cached = _BINARY_HASH_CACHE.get(key)
         if cached is not None:
