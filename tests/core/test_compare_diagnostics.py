@@ -745,3 +745,320 @@ def test_group_boundary_large_tensor_performance_regression() -> None:
     assert any(item["pattern_id"] == "group_boundary_periodic" for item in results)
     assert classify_failure(reference, actual_noise, group_size=32) == []
 
+
+def _baseline_correlation(first: np.ndarray, second: np.ndarray) -> float | None:
+    if first.size < 2 or second.size < 2:
+        return None
+    x = first.astype(np.float64, copy=False).reshape(-1)
+    y = second.astype(np.float64, copy=False).reshape(-1)
+    mask = np.isfinite(x) & np.isfinite(y)
+    if int(mask.sum()) < 2:
+        return None
+    x = x[mask]
+    y = y[mask]
+    x_centered = x - x.mean()
+    y_centered = y - y.mean()
+    x_norm = float(np.linalg.norm(x_centered))
+    y_norm = float(np.linalg.norm(y_centered))
+    if x_norm <= 1e-15 or y_norm <= 1e-15:
+        return None
+    value = float(np.dot(x_centered, y_centered) / (x_norm * y_norm))
+    return max(-1.0, min(1.0, value))
+
+
+def _baseline_detect_sign_inversion(
+    reference: np.ndarray, actual: np.ndarray
+) -> dict[str, object] | None:
+    """Reference implementation matching the pre-optimization logic."""
+    from inferref.compare import diagnostics as diag
+
+    finite = np.isfinite(reference) & np.isfinite(actual)
+    finite_count = int(finite.sum())
+    if finite_count < 2:
+        return None
+    plain = _baseline_correlation(actual[finite], reference[finite])
+    if plain is not None and plain <= -diag._SIGN_CORRELATION_THRESHOLD:
+        return diag._entry(
+            "sign_inversion",
+            abs(plain),
+            {
+                "signal": "negative_correlation",
+                "correlation": diag._round(plain),
+                "element_count": finite_count,
+            },
+        )
+    if reference.ndim < 1:
+        return None
+    last = int(reference.shape[-1])
+    if last < 2:
+        return None
+    shape = (1,) * (reference.ndim - 1) + (last,)
+    if last % 2 == 0:
+        half = last // 2
+        half_pattern = np.ones(last, dtype=np.float64)
+        half_pattern[half:] = -1.0
+        signed_reference = reference * half_pattern.reshape(shape)
+        plus = _baseline_correlation(actual[finite], signed_reference[finite])
+        minus = _baseline_correlation(actual[finite], -signed_reference[finite])
+        best: float | None = None
+        description = ""
+        if plus is not None and plus >= diag._SIGN_CORRELATION_THRESHOLD:
+            best = plus
+            description = "first_half_positive_second_half_negative"
+        if (
+            minus is not None
+            and minus >= diag._SIGN_CORRELATION_THRESHOLD
+            and (best is None or minus > best)
+        ):
+            best = minus
+            description = "first_half_negative_second_half_positive"
+        if best is not None and (plain is None or best > plain + 0.05):
+            return diag._entry(
+                "sign_inversion",
+                abs(best),
+                {
+                    "signal": "half_sign_flip",
+                    "correlation": diag._round(best),
+                    "pattern": description,
+                    "last_axis_half": half,
+                    "element_count": finite_count,
+                },
+            )
+
+        alternating = np.where(np.arange(last) % 2 == 0, 1.0, -1.0)
+        signed_alternating = reference * alternating.reshape(shape)
+        plus = _baseline_correlation(actual[finite], signed_alternating[finite])
+        minus = _baseline_correlation(actual[finite], -signed_alternating[finite])
+        best = None
+        description = ""
+        if plus is not None and plus >= diag._SIGN_CORRELATION_THRESHOLD:
+            best = plus
+            description = "even_positive_odd_negative"
+        if (
+            minus is not None
+            and minus >= diag._SIGN_CORRELATION_THRESHOLD
+            and (best is None or minus > best)
+        ):
+            best = minus
+            description = "even_negative_odd_positive"
+        if best is not None and (plain is None or best > plain + 0.05):
+            return diag._entry(
+                "sign_inversion",
+                abs(best),
+                {
+                    "signal": "alternating_sign_flip",
+                    "correlation": diag._round(best),
+                    "pattern": description,
+                    "element_count": finite_count,
+                },
+            )
+
+        first_reference = reference[..., :half]
+        second_reference = reference[..., half:]
+        first_actual = actual[..., :half]
+        second_actual = actual[..., half:]
+        cross_mask = finite[..., :half] & finite[..., half:]
+        cross_first = _baseline_correlation(
+            first_actual[cross_mask], second_reference[cross_mask]
+        )
+        cross_second = _baseline_correlation(
+            second_actual[cross_mask], first_reference[cross_mask]
+        )
+        if cross_first is not None and cross_second is not None:
+            opposite = (
+                cross_first >= diag._HALF_SWAP_CORRELATION_THRESHOLD
+                and cross_second <= -diag._HALF_SWAP_CORRELATION_THRESHOLD
+            ) or (
+                cross_first <= -diag._HALF_SWAP_CORRELATION_THRESHOLD
+                and cross_second >= diag._HALF_SWAP_CORRELATION_THRESHOLD
+            )
+            if opposite:
+                confidence = (abs(cross_first) + abs(cross_second)) / 2.0
+                return diag._entry(
+                    "sign_inversion",
+                    confidence,
+                    {
+                        "signal": "half_swap_sign",
+                        "actual_first_vs_reference_second": diag._round(cross_first),
+                        "actual_second_vs_reference_first": diag._round(cross_second),
+                        "mean_abs_correlation": diag._round(confidence),
+                        "last_axis_half": half,
+                        "element_count": finite_count,
+                    },
+                )
+    return None
+
+
+def test_sign_inversion_all_patterns_and_polarities() -> None:
+    rng = np.random.default_rng(2026)
+    ref = rng.uniform(0.5, 5.0, size=(4, 8)).astype(np.float32)
+
+    # negative_correlation
+    neg = classify_failure(ref, -ref)
+    assert neg[0]["pattern_id"] == "sign_inversion"
+    assert neg[0]["evidence"]["signal"] == "negative_correlation"
+    assert neg[0]["confidence"] == 1.0
+
+    # half_sign_flip: both polarities
+    half_pos_neg = np.array([1, 1, 1, 1, -1, -1, -1, -1], dtype=np.float32)
+    res_h1 = classify_failure(ref, ref * half_pos_neg)
+    assert res_h1[0]["pattern_id"] == "sign_inversion"
+    assert res_h1[0]["evidence"]["signal"] == "half_sign_flip"
+    assert res_h1[0]["evidence"]["pattern"] == "first_half_positive_second_half_negative"
+    assert res_h1[0]["evidence"]["last_axis_half"] == 4
+
+    res_h2 = classify_failure(ref, ref * (-half_pos_neg))
+    assert res_h2[0]["pattern_id"] == "sign_inversion"
+    assert res_h2[0]["evidence"]["signal"] == "half_sign_flip"
+    assert res_h2[0]["evidence"]["pattern"] == "first_half_negative_second_half_positive"
+    assert res_h2[0]["evidence"]["last_axis_half"] == 4
+
+    # alternating_sign_flip: both polarities
+    alt_pos_neg = np.array([1, -1, 1, -1, 1, -1, 1, -1], dtype=np.float32)
+    res_a1 = classify_failure(ref, ref * alt_pos_neg)
+    assert res_a1[0]["pattern_id"] == "sign_inversion"
+    assert res_a1[0]["evidence"]["signal"] == "alternating_sign_flip"
+    assert res_a1[0]["evidence"]["pattern"] == "even_positive_odd_negative"
+
+    res_a2 = classify_failure(ref, ref * (-alt_pos_neg))
+    assert res_a2[0]["pattern_id"] == "sign_inversion"
+    assert res_a2[0]["evidence"]["signal"] == "alternating_sign_flip"
+    assert res_a2[0]["evidence"]["pattern"] == "even_negative_odd_positive"
+
+    # half_swap_sign: both polarities (zero-mean so half_sign_flip does not fire first)
+    ref_swap = rng.normal(0.0, 1.0, size=(4, 8)).astype(np.float32)
+    swap_1 = np.concatenate([ref_swap[:, 4:], -ref_swap[:, :4]], axis=-1)
+    res_s1 = classify_failure(ref_swap, swap_1)
+    assert res_s1[0]["pattern_id"] == "sign_inversion"
+    assert res_s1[0]["evidence"]["signal"] == "half_swap_sign"
+    assert res_s1[0]["evidence"]["actual_first_vs_reference_second"] == 1.0
+    assert res_s1[0]["evidence"]["actual_second_vs_reference_first"] == -1.0
+
+    swap_2 = np.concatenate([-ref_swap[:, 4:], ref_swap[:, :4]], axis=-1)
+    res_s2 = classify_failure(ref_swap, swap_2)
+    assert res_s2[0]["pattern_id"] == "sign_inversion"
+    assert res_s2[0]["evidence"]["signal"] == "half_swap_sign"
+    assert res_s2[0]["evidence"]["actual_first_vs_reference_second"] == -1.0
+    assert res_s2[0]["evidence"]["actual_second_vs_reference_first"] == 1.0
+
+
+def test_sign_inversion_edge_cases_and_nonfinite() -> None:
+    from inferref.compare import diagnostics as diag
+
+    # Constant actual tensor (all-finite and with NaN/Inf)
+    ref = np.arange(1.0, 9.0, dtype=np.float64)
+    assert diag._detect_sign_inversion(ref, np.full_like(ref, 3.0)) is None
+    const_nf = np.full_like(ref, 3.0)
+    const_nf[0] = np.nan
+    const_nf[5] = np.inf
+    assert diag._detect_sign_inversion(ref, const_nf) is None
+
+    # 0D and 1D small tensors
+    assert diag._detect_sign_inversion(np.array(1.0), np.array(-1.0)) is None
+    assert diag._detect_sign_inversion(np.array([1.0]), np.array([-1.0])) is None
+    # 1D length 2 where half=1 so cross halves have size 1 < 2
+    assert diag._detect_sign_inversion(np.array([1.0, 2.0]), np.array([1.0, 2.0])) is None
+    res_len2 = diag._detect_sign_inversion(np.array([1.0, 2.0]), np.array([-1.0, -2.0]))
+    assert res_len2 is not None
+    assert res_len2["evidence"]["signal"] == "negative_correlation"
+
+    # Odd last dimension: negative correlation fires, even-last patterns skip cleanly
+    ref_odd = np.arange(1.0, 16.0, dtype=np.float64).reshape(3, 5)
+    assert diag._detect_sign_inversion(ref_odd, ref_odd + 0.5) is None
+    res_odd = diag._detect_sign_inversion(ref_odd, -ref_odd)
+    assert res_odd is not None
+    assert res_odd["evidence"]["signal"] == "negative_correlation"
+
+    # Fewer than 2 finite pairs
+    assert (
+        diag._detect_sign_inversion(
+            np.array([np.nan, np.inf, 1.0, 2.0]),
+            np.array([1.0, 2.0, np.nan, -2.0]),
+        )
+        is None
+    )
+
+    # Sparse NaN/Inf where finite_count >= 2 but cross_mask reduces valid pairs below 2
+    ref_cross = np.array([1.0, -2.0, 3.0, -4.0, 5.0, -6.0], dtype=np.float64)
+    act_cross = np.array([1.0, np.nan, 3.0, -4.0, 5.0, np.inf], dtype=np.float64)
+    assert diag._detect_sign_inversion(ref_cross, act_cross) is None
+
+    # Mixed NaN/Inf with valid sign-inversion patterns
+    rng = np.random.default_rng(99)
+    ref_2d = rng.uniform(1.0, 5.0, size=(4, 8)).astype(np.float64)
+    alt = np.where(np.arange(8) % 2 == 0, 1.0, -1.0)
+    act_alt_nf = ref_2d * (-alt)
+    act_alt_nf[0, 1] = np.nan
+    ref_2d_nf = ref_2d.copy()
+    ref_2d_nf[2, 6] = np.inf
+    res_alt_nf = diag._detect_sign_inversion(ref_2d_nf, act_alt_nf)
+    assert res_alt_nf is not None
+    assert res_alt_nf["evidence"]["signal"] == "alternating_sign_flip"
+    assert res_alt_nf["evidence"]["pattern"] == "even_negative_odd_positive"
+    assert res_alt_nf["evidence"]["element_count"] == 30
+
+    # Shifted large-magnitude tensors: two-pass mean subtraction avoids cancellation
+    base = 1e9
+    small = rng.normal(0.0, 1.0, size=(8, 8)).astype(np.float64)
+    ref_shifted = base + small
+    act_shifted_neg = base - small
+    res_shift_neg = diag._detect_sign_inversion(ref_shifted, act_shifted_neg)
+    assert res_shift_neg is not None
+    assert res_shift_neg["evidence"]["signal"] == "negative_correlation"
+    assert res_shift_neg["evidence"]["correlation"] == -1.0
+
+    half_sign = np.array([1, 1, 1, 1, -1, -1, -1, -1], dtype=np.float64)
+    ref_half_shifted = (base + small) * half_sign
+    act_half_shifted = base + small
+    res_shift_half = diag._detect_sign_inversion(ref_half_shifted, act_half_shifted)
+    assert res_shift_half is not None
+    assert res_shift_half["evidence"]["signal"] == "half_sign_flip"
+    assert res_shift_half["evidence"]["correlation"] == 1.0
+
+
+def test_detect_sign_inversion_equivalence_against_baseline() -> None:
+    from inferref.compare import diagnostics as diag
+
+    rng = np.random.default_rng(777)
+    ref_2d = rng.uniform(0.5, 4.0, size=(6, 8)).astype(np.float64)
+    ref_2d_zm = rng.normal(0.0, 1.0, size=(6, 8)).astype(np.float64)
+    ref_3d = rng.uniform(0.5, 4.0, size=(2, 3, 6)).astype(np.float64)
+    ref_3d_zm = rng.normal(0.0, 1.0, size=(2, 3, 6)).astype(np.float64)
+    half_8 = np.array([1, 1, 1, 1, -1, -1, -1, -1], dtype=np.float64)
+    alt_8 = np.where(np.arange(8) % 2 == 0, 1.0, -1.0)
+    half_6 = np.array([1, 1, 1, -1, -1, -1], dtype=np.float64)
+    alt_6 = np.where(np.arange(6) % 2 == 0, 1.0, -1.0)
+
+    cases: list[tuple[str, np.ndarray, np.ndarray]] = [
+        ("2d_neg", ref_2d, -ref_2d),
+        ("2d_half_pos_neg", ref_2d, ref_2d * half_8),
+        ("2d_half_neg_pos", ref_2d, ref_2d * (-half_8)),
+        ("2d_alt_pos_neg", ref_2d, ref_2d * alt_8),
+        ("2d_alt_neg_pos", ref_2d, ref_2d * (-alt_8)),
+        ("2d_swap_pos_neg", ref_2d_zm, np.concatenate([ref_2d_zm[:, 4:], -ref_2d_zm[:, :4]], axis=-1)),
+        ("2d_swap_neg_pos", ref_2d_zm, np.concatenate([-ref_2d_zm[:, 4:], ref_2d_zm[:, :4]], axis=-1)),
+        ("2d_noise", ref_2d, ref_2d + rng.normal(0.0, 0.3, size=ref_2d.shape)),
+        ("2d_const_actual", ref_2d, np.ones_like(ref_2d) * 2.0),
+        ("2d_const_ref", np.ones_like(ref_2d) * 2.0, ref_2d),
+        ("3d_half", ref_3d, ref_3d * (-half_6)),
+        ("3d_alt", ref_3d, ref_3d * alt_6),
+        ("3d_swap", ref_3d_zm, np.concatenate([ref_3d_zm[..., 3:], -ref_3d_zm[..., :3]], axis=-1)),
+        ("1d_odd", np.arange(1.0, 10.0), np.arange(1.0, 10.0) * 1.5),
+        ("2d_non_contiguous", ref_2d.T, (-ref_2d).T),
+    ]
+
+    # Add non-finite variants for all 2D pattern cases
+    for label, ref, act in list(cases[:8]):
+        ref_nf = ref.copy()
+        act_nf = act.copy()
+        ref_nf[0, 0] = np.nan
+        act_nf[1, 3] = np.inf
+        act_nf[4, 7] = -np.inf
+        cases.append((f"{label}_nonfinite", ref_nf, act_nf))
+
+    for name, ref, act in cases:
+        expected = _baseline_detect_sign_inversion(ref, act)
+        got = diag._detect_sign_inversion(ref, act)
+        assert got == expected, f"Mismatch on case {name}: {got} != {expected}"
+
+
