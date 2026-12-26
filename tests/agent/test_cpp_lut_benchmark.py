@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 import numpy as np
 import pytest
@@ -53,15 +55,29 @@ def _apply_repair(source: str) -> str:
     raise AssertionError("engine source does not match the LUT-Q2 benchmark baseline")
 
 
+def _require_cpp_tests() -> bool:
+    return os.environ.get("INFERREF_REQUIRE_CPP_TESTS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def _skip_or_fail_cpp(reason: str) -> NoReturn:
+    if _require_cpp_tests():
+        pytest.fail(f"{reason}\n(INFERREF_REQUIRE_CPP_TESTS is enabled)")
+    pytest.skip(reason)
+
+
 @pytest.fixture(scope="module")
 def cpp_toolchain():
     try:
         include_dir = prepare.find_cpp_include()
     except prepare.PrepareError as exc:
-        pytest.skip(f"C++ include directory unavailable: {exc}")
+        _skip_or_fail_cpp(f"C++ include directory unavailable: {exc}")
     compiler = prepare.find_compiler(include_dir)
     if compiler is None:
-        pytest.skip("no usable C++17 compiler found")
+        _skip_or_fail_cpp("no usable C++17 compiler found")
     return compiler, include_dir
 
 
@@ -305,6 +321,7 @@ def test_manifest_adapter_contract_and_anti_spoiler(tmp_path: Path) -> None:
     assert "flat / group_size" not in shipped_prepare
 
 
+@pytest.mark.cpp
 def test_baseline_fails_repaired_passes_and_fingerprint_changes(
     tmp_path: Path, cpp_toolchain, built_engines
 ) -> None:
@@ -367,6 +384,7 @@ def test_baseline_fails_repaired_passes_and_fingerprint_changes(
         assert outcome["max_abs_error"] == 0.0
 
 
+@pytest.mark.cpp
 def test_verify_patch_detects_stale_binary_and_rebuilds(
     tmp_path: Path, cpp_toolchain, built_engines, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -461,3 +479,15 @@ print("ok")
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "ok"
+
+
+def test_skip_or_fail_cpp_respects_require_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("INFERREF_REQUIRE_CPP_TESTS", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="no usable C\\+\\+17 compiler"):
+        _skip_or_fail_cpp("no usable C++17 compiler found")
+
+    monkeypatch.setenv("INFERREF_REQUIRE_CPP_TESTS", "1")
+    with pytest.raises(pytest.fail.Exception, match="INFERREF_REQUIRE_CPP_TESTS"):
+        _skip_or_fail_cpp("no usable C++17 compiler found")

@@ -31,13 +31,22 @@ jobs:
         run: python .circleci/check_ci.py frontend
 
       - name: Core suite must be unaffected
-        run: python -m pytest tests/core -q
+        run: |
+          set -euo pipefail
+          python -m pytest tests/core -q --junitxml=test-results/core/results.xml
+          python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 2 --label nightly-core
 
       - name: Slow contract acceptance gate
-        run: python -m pytest tests/core -m slow -q
+        run: |
+          set -euo pipefail
+          python -m pytest tests/core -m "slow and not cpp" -q --junitxml=test-results/core-slow/results.xml
+          python .circleci/check_ci.py junit-results test-results/core-slow/results.xml --min-tests 1 --max-skips 0 --label nightly-core-slow
 
       - name: Frontend suite
-        run: python -m pytest tests/frontend -q
+        run: |
+          set -euo pipefail
+          python -m pytest tests/frontend -q --junitxml=test-results/frontend/results.xml
+          python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips 16 --label nightly-frontend
 
       - name: Run documented end-to-end loop
         run: |

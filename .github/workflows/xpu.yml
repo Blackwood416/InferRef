@@ -36,6 +36,10 @@ jobs:
         run: |
           & $env:INFERREF_XPU_PYTHON -m pytest tests/frontend/test_accelerator_contract.py `
             -q -rs --junitxml=xpu-junit.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:INFERREF_XPU_PYTHON .circleci/check_ci.py junit-results xpu-junit.xml `
+            --min-tests 3 --max-skips 2 --label xpu-accelerator
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run required tiny Transformers models
         shell: pwsh
@@ -45,6 +49,10 @@ jobs:
         run: |
           & $env:INFERREF_XPU_PYTHON -m pytest tests/frontend/test_xpu_transformers.py `
             -q -rs --junitxml=xpu-transformers-junit.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:INFERREF_XPU_PYTHON .circleci/check_ci.py junit-results xpu-transformers-junit.xml `
+            --min-tests 2 --max-skips 0 --label xpu-transformers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build and run native SYCL engine gate
         shell: pwsh
