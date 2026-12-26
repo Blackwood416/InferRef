@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import time
 from dataclasses import dataclass, replace
@@ -517,7 +518,14 @@ def qualify_generation(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, default=Path("E:/RiderProjects/Aila/models/qwen3-0.6B-bnb-nf4-offline"))
+    env_model = os.environ.get("INFERREF_MODEL_DIR")
+    parser.add_argument(
+        "--model",
+        type=Path,
+        default=Path(env_model) if env_model else None,
+        required=env_model is None,
+        help="Path to local model checkpoint (or set INFERREF_MODEL_DIR)",
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--adapter", type=Path, default=None)
     parser.add_argument("--tokens", type=int, default=4)

@@ -5,15 +5,24 @@ build/
 dist/
 .venv/
 .pytest_cache/
+.ruff_cache/
 
 # InferRef artifacts
 *.irtrace/
 trace/
 repro/
+golden/
 engine-out/
 engine-output/
+engine-bad/
 .scratch/
 xpu-sycl-evidence/
+
+# CI and qualification outputs
+release-assets/
+bnb-qualification/
+test-results/
+xpu-junit.xml
 
 # C++
 cpp/build/

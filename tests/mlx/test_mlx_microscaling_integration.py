@@ -1,9 +1,8 @@
 """Real-MLX integration coverage for microscaling and MoE switch-linear leaves.
 
 Marked ``@pytest.mark.mlx`` and skipped cleanly when ``mlx.core`` is absent.
-Run with the local MLX venv, e.g.
-``E:/RiderProjects/InferRef/.scratch/mlx-venv/Scripts/python.exe -m pytest
-tests/mlx/test_mlx_microscaling_integration.py -q``.
+Run with an environment that has ``mlx`` installed, e.g.
+``python -m pytest tests/mlx/test_mlx_microscaling_integration.py -q``.
 """
 
 from __future__ import annotations
