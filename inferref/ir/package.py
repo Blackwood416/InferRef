@@ -82,30 +82,169 @@ class TracePackage:
     _quantization_closure: DependencyClosure | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _module_index_cache: dict[int, ModuleRecord] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _module_index_stamp: tuple[list[ModuleRecord], int] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _source_index_cache: dict[int, SourceRecord] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _source_index_stamp: tuple[list[SourceRecord], int] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _region_id_index_cache: dict[int, RegionRecord] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _region_name_index_cache: dict[str, RegionRecord] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _region_index_stamp: tuple[list[RegionRecord], int] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _regions_by_op_cache: dict[int, tuple[RegionRecord, ...]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _innermost_region_by_op_cache: dict[int, RegionRecord] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _region_op_index_stamp: tuple[list[RegionRecord], int] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    # -- indexing ---------------------------------------------------------
+
+    def _invalidate_region_indices(self) -> None:
+        """Clear lazily constructed region lookup and operator-to-region caches."""
+        self._region_id_index_cache = None
+        self._region_name_index_cache = None
+        self._region_index_stamp = None
+        self._regions_by_op_cache = None
+        self._innermost_region_by_op_cache = None
+        self._region_op_index_stamp = None
+
+    def _invalidate_lazy_indices(self) -> None:
+        """Clear all lazily constructed metadata and region lookup caches."""
+        self._module_index_cache = None
+        self._module_index_stamp = None
+        self._source_index_cache = None
+        self._source_index_stamp = None
+        self._invalidate_region_indices()
+
+    def reindex(self) -> None:
+        """Invalidate lazy lookup tables after mutating record lists or records."""
+        self._invalidate_lazy_indices()
+
+    def _ensure_module_index(self) -> dict[int, ModuleRecord]:
+        stamp = self._module_index_stamp
+        if (
+            self._module_index_cache is not None
+            and stamp is not None
+            and stamp[0] is self.modules
+            and stamp[1] == len(self.modules)
+        ):
+            return self._module_index_cache
+        index: dict[int, ModuleRecord] = {}
+        for m in self.modules:
+            index.setdefault(m.id, m)
+        self._module_index_cache = index
+        self._module_index_stamp = (self.modules, len(self.modules))
+        return index
+
+    def _ensure_source_index(self) -> dict[int, SourceRecord]:
+        stamp = self._source_index_stamp
+        if (
+            self._source_index_cache is not None
+            and stamp is not None
+            and stamp[0] is self.sources
+            and stamp[1] == len(self.sources)
+        ):
+            return self._source_index_cache
+        index: dict[int, SourceRecord] = {}
+        for s in self.sources:
+            index.setdefault(s.id, s)
+        self._source_index_cache = index
+        self._source_index_stamp = (self.sources, len(self.sources))
+        return index
+
+    def _ensure_region_index(
+        self,
+    ) -> tuple[dict[int, RegionRecord], dict[str, RegionRecord]]:
+        stamp = self._region_index_stamp
+        if (
+            self._region_id_index_cache is not None
+            and self._region_name_index_cache is not None
+            and stamp is not None
+            and stamp[0] is self.regions
+            and stamp[1] == len(self.regions)
+        ):
+            return self._region_id_index_cache, self._region_name_index_cache
+        by_id: dict[int, RegionRecord] = {}
+        by_name: dict[str, RegionRecord] = {}
+        for r in self.regions:
+            by_id.setdefault(r.id, r)
+            by_name.setdefault(r.name, r)
+        self._region_id_index_cache = by_id
+        self._region_name_index_cache = by_name
+        self._region_index_stamp = (self.regions, len(self.regions))
+        return by_id, by_name
+
+    def _ensure_region_op_index(
+        self,
+    ) -> tuple[dict[int, tuple[RegionRecord, ...]], dict[int, RegionRecord]]:
+        stamp = self._region_op_index_stamp
+        if (
+            self._regions_by_op_cache is not None
+            and self._innermost_region_by_op_cache is not None
+            and stamp is not None
+            and stamp[0] is self.regions
+            and stamp[1] == len(self.regions)
+        ):
+            return self._regions_by_op_cache, self._innermost_region_by_op_cache
+        by_op_lists: dict[int, list[RegionRecord]] = {}
+        innermost_by_op: dict[int, RegionRecord] = {}
+        for r in self.regions:
+            region_size = len(r.node_ids)
+            for op_id in dict.fromkeys(r.node_ids):
+                by_op_lists.setdefault(op_id, []).append(r)
+                current = innermost_by_op.get(op_id)
+                if current is None or region_size < len(current.node_ids):
+                    innermost_by_op[op_id] = r
+        by_op = {op_id: tuple(regs) for op_id, regs in by_op_lists.items()}
+        self._regions_by_op_cache = by_op
+        self._innermost_region_by_op_cache = innermost_by_op
+        self._region_op_index_stamp = (self.regions, len(self.regions))
+        return by_op, innermost_by_op
 
     # -- lookup -----------------------------------------------------------
 
     def module(self, module_id: int) -> ModuleRecord | None:
-        for m in self.modules:
-            if m.id == module_id:
-                return m
-        return None
+        return self._ensure_module_index().get(module_id)
 
     def source(self, source_id: int | None) -> SourceRecord | None:
         if source_id is None:
             return None
-        for s in self.sources:
-            if s.id == source_id:
-                return s
-        return None
+        return self._ensure_source_index().get(source_id)
 
     def region(self, name_or_id: str | int) -> RegionRecord | None:
-        for r in self.regions:
-            if r.id == name_or_id or r.name == name_or_id:
-                return r
-        if isinstance(name_or_id, str) and name_or_id.isdigit():
-            return self.region(int(name_or_id))
-        return None
+        by_id, by_name = self._ensure_region_index()
+        if isinstance(name_or_id, str):
+            found = by_name.get(name_or_id)
+            if found is not None:
+                return found
+            if name_or_id.isdigit():
+                return by_id.get(int(name_or_id))
+            return None
+        return by_id.get(name_or_id)
+
+    def regions_for_op(self, op_id: int) -> tuple[RegionRecord, ...]:
+        """Regions containing ``op_id``, preserving ``self.regions`` order."""
+        return self._ensure_region_op_index()[0].get(op_id, ())
+
+    def innermost_region_for_op(self, op_id: int) -> RegionRecord | None:
+        """Smallest region containing ``op_id`` (ties break by ``self.regions`` order)."""
+        return self._ensure_region_op_index()[1].get(op_id)
 
     def module_path(self, op_module_stack: tuple[int, ...]) -> str:
         """Full module path for an operator's module stack (innermost wins)."""

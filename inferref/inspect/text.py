@@ -181,9 +181,8 @@ def render_trace(
             )
             lines.append(f"        semantic: {labels}")
 
-        for region in package.regions:
-            if op.id in region.node_ids:
-                lines.append(f"        region: {region.name}")
+        for region in package.regions_for_op(op.id):
+            lines.append(f"        region: {region.name}")
 
     if truncated:
         lines.append("")

@@ -949,4 +949,266 @@ def test_execution_span_query_parity_edge_cases_and_invalidation() -> None:
     assert graph.op_ids_in_execution_span(2, 25) == (101, 102, 103)
     assert nodes_between(graph, 101, 102) == [101, 102]
 
+def test_trace_package_lookup_semantics_duplicates_numeric_names_and_tie_breaking() -> None:
+    """TracePackage lookups preserve first-match precedence, numeric fallback, and tie-breaking."""
+    package = _package()
+
+    first_mod = ModuleRecord(id=1, path="layers.0.first", type="Linear")
+    dup_mod = ModuleRecord(id=1, path="layers.0.second", type="Linear")
+    package.modules = [first_mod, dup_mod]
+
+    first_src = SourceRecord(id=7, primary=SourceFrame("a.py", 10, "f"))
+    dup_src = SourceRecord(id=7, primary=SourceFrame("b.py", 20, "g"))
+    package.sources = [first_src, dup_src]
+
+    r_id1 = RegionRecord(id=1, name="first_id_1", node_ids=(1, 2))
+    r_dup_id1 = RegionRecord(id=1, name="dup_id_1", node_ids=(1,))
+    r_numeric_name = RegionRecord(id=2, name="1", node_ids=(1, 2))
+    r_dup_name = RegionRecord(id=3, name="shared", node_ids=(1, 2))
+    r_dup_name_2 = RegionRecord(id=4, name="shared", node_ids=(2,))
+    r_tie_a = RegionRecord(id=5, name="tie_a", node_ids=(2,))
+    r_tie_b = RegionRecord(id=6, name="tie_b", node_ids=(2,))
+    r_dup_op = RegionRecord(id=7, name="dup_op", node_ids=(1, 1, 2))
+    package.regions = [
+        r_id1,
+        r_dup_id1,
+        r_numeric_name,
+        r_dup_name,
+        r_dup_name_2,
+        r_tie_a,
+        r_tie_b,
+        r_dup_op,
+    ]
+
+    # First-match precedence for duplicate IDs and names.
+    assert package.module(1) is first_mod
+    assert package.module(999) is None
+    assert package.module_path(()) == ""
+    assert package.module_path((999, 1)) == "layers.0.first"
+    assert package.source(None) is None
+    assert package.source(7) is first_src
+    assert package.source(999) is None
+
+    assert package.region(1) is r_id1
+    assert package.region("shared") is r_dup_name
+    # Exact string name "1" beats numeric ID fallback to id=1.
+    assert package.region("1") is r_numeric_name
+    # Numeric string fallback works when no region has that exact name.
+    assert package.region("5") is r_tie_a
+    assert package.region("05") is r_tie_a
+    assert package.region("999") is None
+    assert package.region("missing") is None
+
+    # regions_for_op preserves self.regions order and deduplicates repeated op_ids per region.
+    assert package.regions_for_op(1) == (
+        r_id1,
+        r_dup_id1,
+        r_numeric_name,
+        r_dup_name,
+        r_dup_op,
+    )
+    assert package.regions_for_op(999) == ()
+
+    # innermost_region_for_op picks smallest len(node_ids) and breaks ties by earliest region.
+    assert package.innermost_region_for_op(1) is r_dup_id1
+    assert package.innermost_region_for_op(2) is r_dup_name_2
+    assert package.innermost_region_for_op(999) is None
+
+    # Lazy index caches are excluded from equality and repr.
+    package_copy = _package()
+    package_copy.modules = list(package.modules)
+    package_copy.sources = list(package.sources)
+    package_copy.regions = list(package.regions)
+    assert package == package_copy
+    assert "_module_index_cache" not in repr(package)
+    assert "_regions_by_op_cache" not in repr(package)
+
+
+def test_trace_package_lazy_indices_invalidate_on_mutations_and_reindex() -> None:
+    """List replacements, in-place append/remove, region manager ops, and reindex() refresh caches."""
+    from inferref.region.manager import create_region, delete_region
+
+    package = _package()
+    m1 = ModuleRecord(id=1, path="a")
+    s1 = SourceRecord(id=1, primary=SourceFrame("a.py", 1, "f"))
+    r1 = RegionRecord(id=1, name="r1", node_ids=(1, 2))
+    package.modules = [m1]
+    package.sources = [s1]
+    package.regions = [r1]
+
+    # Warm all lazy caches.
+    assert package.module(1) is m1
+    assert package.source(1) is s1
+    assert package.region("r1") is r1
+    assert package.regions_for_op(1) == (r1,)
+    assert package.innermost_region_for_op(1) is r1
+
+    # In-place append invalidates caches automatically.
+    m2 = ModuleRecord(id=2, path="b")
+    s2 = SourceRecord(id=2, primary=SourceFrame("b.py", 2, "g"))
+    r2 = RegionRecord(id=2, name="r2", node_ids=(1,))
+    package.modules.append(m2)
+    package.sources.append(s2)
+    package.regions.append(r2)
+    assert package.module(2) is m2
+    assert package.source(2) is s2
+    assert package.region("r2") is r2
+    assert package.regions_for_op(1) == (r1, r2)
+    assert package.innermost_region_for_op(1) is r2
+
+    # In-place remove invalidates caches automatically.
+    package.modules.remove(m2)
+    package.sources.remove(s2)
+    package.regions.remove(r2)
+    assert package.module(2) is None
+    assert package.source(2) is None
+    assert package.region("r2") is None
+    assert package.regions_for_op(1) == (r1,)
+    assert package.innermost_region_for_op(1) is r1
+
+    # List replacement (including same length) invalidates caches automatically.
+    m1_new = ModuleRecord(id=1, path="a_new")
+    s1_new = SourceRecord(id=1, primary=SourceFrame("new.py", 9, "h"))
+    r1_new = RegionRecord(id=1, name="r1_new", node_ids=(2,))
+    package.modules = [m1_new]
+    package.sources = [s1_new]
+    package.regions = [r1_new]
+    assert package.module(1) is m1_new
+    assert package.source(1) is s1_new
+    assert package.region("r1") is None
+    assert package.region("r1_new") is r1_new
+    assert package.regions_for_op(1) == ()
+    assert package.innermost_region_for_op(2) is r1_new
+
+    # create_region() and delete_region() refresh region indices.
+    created = create_region(package, "created", [1])
+    assert package.region("created") is created
+    assert package.regions_for_op(1) == (created,)
+    assert package.innermost_region_for_op(1) is created
+    delete_region(package, "created")
+    assert package.region("created") is None
+    assert package.regions_for_op(1) == ()
+
+    # In-place record mutation with same list identity and length requires explicit reindex().
+    package.modules[0].id = 42
+    package.sources[0].id = 42
+    package.regions[0].name = "renamed"
+    package.regions[0].node_ids = (1,)
+    package.reindex()
+    assert package.module(42) is m1_new
+    assert package.source(42) is s1_new
+    assert package.region("renamed") is r1_new
+    assert package.regions_for_op(1) == (r1_new,)
+    assert package.innermost_region_for_op(1) is r1_new
+    assert package.regions_for_op(2) == ()
+
+
+def test_trace_package_lookups_and_callers_avoid_linear_rescans() -> None:
+    """Regression test: TracePackage lookups and callers must not linearly scan per operator."""
+    from inferref.compare.compare import TensorComparison, _annotate_from_trace
+    from inferref.inspect.text import render_trace
+    from inferref.testcase.extract import _provenance
+
+    class _CountingList(list):
+        def __init__(self, items):
+            super().__init__(items)
+            self.iter_count = 0
+
+        def __iter__(self):
+            self.iter_count += 1
+            return super().__iter__()
+
+    num_ops = 64
+    values = [_tensor(1)]
+    ops = []
+    modules = []
+    sources = []
+    for i in range(num_ops):
+        op_id = i + 1
+        out_vid = i + 2
+        values.append(_tensor(out_vid, producer=op_id))
+        modules.append(ModuleRecord(id=op_id, path=f"layers.{i // 8}.op_{i % 8}"))
+        frame = SourceFrame("model.py", 10 + i, f"fn_{i}")
+        sources.append(SourceRecord(id=op_id, primary=frame, stack=(frame,)))
+        ops.append(
+            OperatorRecord(
+                id=op_id,
+                execution_index=i,
+                namespace="aten",
+                op="relu",
+                overload="default",
+                positional_args=(TensorRef(i + 1),),
+                result=TensorRef(out_vid),
+                module_stack=(op_id,),
+                source_id=op_id,
+            )
+        )
+    regions = [
+        RegionRecord(id=1, name="outer", node_ids=tuple(range(1, num_ops + 1))),
+        *[
+            RegionRecord(
+                id=2 + i,
+                name=f"inner_{i}",
+                node_ids=tuple(range(i * 4 + 1, i * 4 + 5)),
+            )
+            for i in range(num_ops // 4)
+        ],
+    ]
+
+    graph = Graph(
+        operators=ops,
+        values=values,
+        inputs=[GraphIO("x", TensorRef(1))],
+        outputs=[GraphIO("y", TensorRef(num_ops + 1))],
+    )
+    graph.recompute_links()
+
+    modules_list = _CountingList(modules)
+    sources_list = _CountingList(sources)
+    regions_list = _CountingList(regions)
+    package = TracePackage(
+        manifest=Manifest(),
+        graph=graph,
+        modules=modules_list,
+        sources=sources_list,
+        regions=regions_list,
+    )
+
+    # Direct lookups build each index exactly once across all operators.
+    for op in ops:
+        assert package.module(op.id) is not None
+        assert package.module_path(op.module_stack) == f"layers.{(op.id - 1) // 8}.op_{(op.id - 1) % 8}"
+        assert package.source(op.source_id) is not None
+        assert package.region(1) is regions[0]
+        assert len(package.regions_for_op(op.id)) == 2
+        innermost = package.innermost_region_for_op(op.id)
+        assert innermost is not None
+        assert innermost.name == f"inner_{(op.id - 1) // 4}"
+
+    assert modules_list.iter_count == 1
+    assert sources_list.iter_count == 1
+    # 1 scan for region() id/name index + 1 scan for op-to-region index.
+    assert regions_list.iter_count == 2
+
+    # Subsequent render_trace(), _provenance(), and _annotate_from_trace() reuse cached indices.
+    modules_list.iter_count = 0
+    sources_list.iter_count = 0
+    regions_list.iter_count = 0
+
+    rendered = render_trace(package)
+    assert "region: outer" in rendered
+    assert "region: inner_0" in rendered
+
+    for value in values[1:]:
+        prov = _provenance(package, value)
+        assert prov["producer"]["region"] == f"inner_{(value.producer - 1) // 4}"
+        comp = TensorComparison(name=f"v{value.id}", status="pass")
+        _annotate_from_trace(comp, package, value.id)
+        assert comp.region == f"inner_{(value.producer - 1) // 4}"
+
+    assert modules_list.iter_count == 0
+    assert sources_list.iter_count == 0
+    # Only the single summary footer loop in render_trace() iterates package.regions.
+    assert regions_list.iter_count == 1
+
 
