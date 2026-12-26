@@ -7,6 +7,10 @@ from pathlib import Path
 from typing import Any
 
 
+def _escape_html(value: Any) -> str:
+    return html.escape(str(value), quote=True)
+
+
 def _load_run(run: str | Path | dict[str, Any]) -> dict[str, Any]:
     data = (
         run
@@ -142,9 +146,9 @@ def render_suite_report(
     )
 
     headings = "".join(
-        f"<th>{html.escape(item['name'])}"
+        f"<th>{_escape_html(item['name'])}"
         + (
-            f"<small>{html.escape(item['id'])}</small>"
+            f"<small>{_escape_html(item['id'])}</small>"
             if item["id"] != item["name"]
             else ""
         )
@@ -156,8 +160,8 @@ def render_suite_report(
         cells = []
         for adapter in adapters:
             cell = row["engines"].get(adapter["id"], {"status": "missing"})
-            status = str(cell["status"])
-            details = []
+            status = str(cell.get("status", "missing"))
+            details: list[str] = []
             if cell.get("kind") == "scenario":
                 counts = cell.get("step_counts") or {}
                 if counts:
@@ -168,10 +172,8 @@ def render_suite_report(
                             for status_name, count in counts.items()
                         )
                     )
-                if cell.get("first_failed_step"):
-                    details.append(
-                        "first failed step: " + str(cell["first_failed_step"])
-                    )
+                if cell.get("first_failed_step") not in (None, ""):
+                    details.append(f"first failed step: {cell['first_failed_step']}")
             if cell.get("max_abs_error") is not None:
                 details.append(f"max |error| {cell['max_abs_error']:.6g}")
             if cell.get("duration_ms") is not None:
@@ -179,26 +181,27 @@ def render_suite_report(
             if cell.get("first_divergence"):
                 details.append(
                     "first divergence "
-                    + html.escape(
-                        json.dumps(cell["first_divergence"], separators=(",", ":"))
-                    )
+                    + json.dumps(cell["first_divergence"], separators=(",", ":"))
                 )
             if cell.get("unsupported_reasons"):
-                details.extend(
-                    html.escape(str(reason)) for reason in cell["unsupported_reasons"]
-                )
+                details.extend(str(reason) for reason in cell["unsupported_reasons"])
+            escaped_details = "<br>".join(_escape_html(detail) for detail in details)
             cells.append(
-                f'<td class="{html.escape(status)}"><strong>{html.escape(status.upper())}</strong><small>{"<br>".join(details)}</small></td>'
+                f'<td class="{_escape_html(status)}"><strong>{_escape_html(status.upper())}</strong><small>{escaped_details}</small></td>'
             )
+        tags = ", ".join(str(tag) for tag in (row.get("tags") or []))
         body.append(
-            f"<tr><th>{html.escape(str(row['id']))}<small>{html.escape(', '.join(row['tags']))}</small></th>{''.join(cells)}</tr>"
+            f"<tr><th>{_escape_html(row['id'])}<small>{_escape_html(tags)}</small></th>{''.join(cells)}</tr>"
         )
 
+    summary_counts = report["counts"] if isinstance(report["counts"], dict) else {}
+    passed_count = _escape_html(summary_counts.get("pass", 0))
+    total_count = _escape_html(summary_counts.get("total", 0))
     document = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>InferRef suite report — {html.escape(str(report["suite"]))}</title>
+<title>InferRef suite report — {_escape_html(report["suite"])}</title>
 <style>body{{font:14px system-ui,sans-serif;margin:2rem;color:#17202a;background:#f7f8fa}}h1{{margin-bottom:.25rem}}p{{color:#566573}}table{{border-collapse:collapse;width:100%;background:white;box-shadow:0 1px 4px #ccd}}th,td{{padding:.75rem;border:1px solid #d5d8dc;text-align:left;vertical-align:top}}thead th{{background:#273746;color:white}}td.pass{{background:#eafaf1}}td.fail,td.mismatch,td.error,td.infrastructure_error{{background:#fdedec}}td.unsupported{{background:#fef9e7}}small{{display:block;color:#566573;margin-top:.3rem;font-weight:400}}</style></head>
-<body><h1>{html.escape(str(report["suite"]))}</h1><p>Status: <strong>{html.escape(str(report["status"]).upper())}</strong> · {report["counts"].get("pass", 0)}/{report["counts"].get("total", 0)} cells passed</p>
+<body><h1>{_escape_html(report["suite"])}</h1><p>Status: <strong>{_escape_html(str(report["status"]).upper())}</strong> · {passed_count}/{total_count} cells passed</p>
 <table><thead><tr><th>Case</th>{headings}</tr></thead><tbody>{"".join(body)}</tbody></table></body></html>"""
     output_path.write_text(document, encoding="utf-8")
     report["html"] = str(output_path)
