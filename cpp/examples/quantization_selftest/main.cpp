@@ -3631,6 +3631,224 @@ void TestGoldenDirectory(const std::string &directory)
     }
 }
 
+void TestHoistedGranularityLayouts()
+{
+    std::printf("TestHoistedGranularityLayouts:\n");
+
+    // 1. per_tensor on a 3D tensor (affine-int8/v1)
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "affine-int8/v1";
+        spec.storage_dtype = "int8";
+        spec.logical_shape = {2, 3, 4};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = true;
+        spec.zero_point_value_id = 11;
+        spec.granularity = "per_tensor";
+
+        std::vector<int> code_vals(24);
+        for (int i = 0; i < 24; ++i)
+            code_vals[static_cast<std::size_t>(i)] = (i * 7 - 80);
+        const inferref::IRTensor codes = MakeInt8({2, 3, 4}, code_vals);
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({}, {0.125f});
+        params[11] = MakeInt8({}, {-3});
+
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        std::vector<std::uint32_t> expected(24);
+        for (std::size_t i = 0; i < 24; ++i)
+        {
+            const float v = (static_cast<float>(code_vals[i]) - (-3.0f)) * 0.125f;
+            expected[i] = FloatBits(v);
+        }
+        Check(BitsEqual(actual, expected),
+              "hoisted per_tensor 3D affine-int8/v1 bit parity");
+    }
+
+    // 2. per_axis on a non-last axis: shape {2, 3, 4}, axis=1
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "affine-int8/v1";
+        spec.storage_dtype = "int8";
+        spec.logical_shape = {2, 3, 4};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = true;
+        spec.zero_point_value_id = 11;
+        spec.granularity = "per_axis";
+        spec.has_axis = true;
+        spec.axis = 1;
+
+        std::vector<int> code_vals(24);
+        for (int i = 0; i < 24; ++i)
+            code_vals[static_cast<std::size_t>(i)] = (i * 7 - 80);
+        const inferref::IRTensor codes = MakeInt8({2, 3, 4}, code_vals);
+        const std::vector<float> scales = {0.25f, 0.5f, 1.5f};
+        const std::vector<int> zeros = {-2, 0, 5};
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({3}, scales);
+        params[11] = MakeInt8({3}, zeros);
+
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        std::vector<std::uint32_t> expected(24);
+        for (int o = 0; o < 2; ++o)
+        {
+            for (int a = 0; a < 3; ++a)
+            {
+                for (int inn = 0; inn < 4; ++inn)
+                {
+                    const std::size_t flat = static_cast<std::size_t>((o * 3 + a) * 4 + inn);
+                    const float v = (static_cast<float>(code_vals[flat]) -
+                                     static_cast<float>(zeros[static_cast<std::size_t>(a)])) *
+                                    scales[static_cast<std::size_t>(a)];
+                    expected[flat] = FloatBits(v);
+                }
+            }
+        }
+        Check(BitsEqual(actual, expected),
+              "hoisted per_axis 3D non-last axis bit parity");
+    }
+
+    // 3. per_group with non-divisible innermost axis: shape {2, 5}, axis=1, group_size=2
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "affine-int4/v1";
+        spec.storage_dtype = "int4";
+        spec.logical_shape = {2, 5};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = true;
+        spec.zero_point_value_id = 11;
+        spec.granularity = "per_group";
+        spec.has_axis = true;
+        spec.axis = 1;
+        spec.has_group_size = true;
+        spec.group_size = 2;
+
+        const std::vector<int> code_vals = {-8, -3, 0, 4, 7, -5, -1, 2, 6, -4};
+        const inferref::IRTensor codes =
+            MakePacked4(inferref::DataType::kInt4, {2, 5}, code_vals);
+        const std::vector<float> scales = {0.25f, 0.5f, 0.75f, 1.25f, 1.5f, 2.0f};
+        const std::vector<int> zeros = {-1, 0, 2, -2, 1, 3};
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({2, 3}, scales);
+        params[11] = MakeInt8({2, 3}, zeros);
+
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        std::vector<std::uint32_t> expected(10);
+        for (int r = 0; r < 2; ++r)
+        {
+            for (int c = 0; c < 5; ++c)
+            {
+                const std::size_t flat = static_cast<std::size_t>(r * 5 + c);
+                const std::size_t pidx = static_cast<std::size_t>(r * 3 + (c / 2));
+                const float v = (static_cast<float>(code_vals[flat]) -
+                                 static_cast<float>(zeros[pidx])) *
+                                scales[pidx];
+                expected[flat] = FloatBits(v);
+            }
+        }
+        Check(BitsEqual(actual, expected),
+              "hoisted per_group non-divisible innermost axis bit parity");
+    }
+
+    // 4. per_group with non-innermost axis AND non-divisible dimension:
+    //    shape {2, 5, 3}, axis=1, group_size=2 -> parameter_shape {2, 3, 3}
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "scaled-fp8-e5m2/v1";
+        spec.storage_dtype = "float8_e5m2";
+        spec.logical_shape = {2, 5, 3};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = false;
+        spec.granularity = "per_group";
+        spec.has_axis = true;
+        spec.axis = 1;
+        spec.has_group_size = true;
+        spec.group_size = 2;
+
+        std::vector<int> fp8_bits(30);
+        for (int i = 0; i < 30; ++i)
+            fp8_bits[static_cast<std::size_t>(i)] = (i * 7 + 4) & 0x73;
+        const inferref::IRTensor codes = MakeFloat8E5M2({2, 5, 3}, fp8_bits);
+        std::vector<float> scales(18);
+        for (int i = 0; i < 18; ++i)
+            scales[static_cast<std::size_t>(i)] = 0.25f * static_cast<float>(i + 1);
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({2, 3, 3}, scales);
+
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        std::vector<std::uint32_t> expected(30);
+        for (int o = 0; o < 2; ++o)
+        {
+            for (int a = 0; a < 5; ++a)
+            {
+                for (int inn = 0; inn < 3; ++inn)
+                {
+                    const std::size_t flat = static_cast<std::size_t>((o * 5 + a) * 3 + inn);
+                    const std::size_t pidx = static_cast<std::size_t>((o * 3 + (a / 2)) * 3 + inn);
+                    const float decoded = inferref::DecodeFloat8(
+                        static_cast<std::uint8_t>(fp8_bits[flat]),
+                        inferref::DataType::kFloat8E5M2);
+                    expected[flat] = FloatBits(decoded * scales[pidx]);
+                }
+            }
+        }
+        Check(BitsEqual(actual, expected),
+              "hoisted per_group non-innermost non-divisible axis bit parity");
+    }
+
+    // 5. per_block with non-divisible 2D tiles: shape {5, 7}, block_shape {2, 3}
+    //    -> parameter_shape {3, 3}
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "scaled-fp8-e4m3fn/v1";
+        spec.storage_dtype = "float8_e4m3fn";
+        spec.logical_shape = {5, 7};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = false;
+        spec.granularity = "per_block";
+        spec.block_shape = {2, 3};
+
+        std::vector<int> fp8_bits(35);
+        for (int i = 0; i < 35; ++i)
+        {
+            int b = (i * 13 + 5) & 0xFF;
+            if ((b & 0x7F) == 0x7F)
+                b = 0x38;
+            fp8_bits[static_cast<std::size_t>(i)] = b;
+        }
+        const inferref::IRTensor codes = MakeFloat8E4M3({5, 7}, fp8_bits);
+        const std::vector<float> scales = {
+            0.125f, 0.25f, 0.5f,
+            0.75f,  1.0f,  1.25f,
+            1.5f,   2.0f,  2.5f,
+        };
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({3, 3}, scales);
+
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        std::vector<std::uint32_t> expected(35);
+        for (int r = 0; r < 5; ++r)
+        {
+            for (int c = 0; c < 7; ++c)
+            {
+                const std::size_t flat = static_cast<std::size_t>(r * 7 + c);
+                const std::size_t pidx = static_cast<std::size_t>((r / 2) * 3 + (c / 3));
+                const float decoded = inferref::DecodeFloat8(
+                    static_cast<std::uint8_t>(fp8_bits[flat]),
+                    inferref::DataType::kFloat8E4M3FN);
+                expected[flat] = FloatBits(decoded * scales[pidx]);
+            }
+        }
+        Check(BitsEqual(actual, expected),
+              "hoisted per_block non-divisible 2D tiles bit parity");
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -3656,6 +3874,7 @@ int main(int argc, char **argv)
         TestMlxMicroscaling(base);
         TestMlxMicroscalingFailClosed(base);
         TestFailClosedRules(base);
+        TestHoistedGranularityLayouts();
         if (argc > 1)
             TestGoldenDirectory(argv[1]);
     }
