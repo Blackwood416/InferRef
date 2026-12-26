@@ -63,6 +63,11 @@ class SourceMapper:
 
     _records: dict[tuple, SourceRecord] = field(default_factory=dict)
     _next_id: int = 1
+    _framework_cache: dict[str, bool] = field(default_factory=dict, init=False, repr=False)
+    _path_cache: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _raw_key_cache: dict[tuple[tuple[str, int, str], ...], int] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def capture(self, skip: int = 0) -> int | None:
         """Capture the current model-level stack; returns a source record id.
@@ -70,50 +75,101 @@ class SourceMapper:
         ``skip`` drops that many innermost frames before filtering, letting the
         caller exclude its own plumbing.
         """
-        raw = traceback.extract_stack()
-        if skip:
-            raw = raw[: len(raw) - skip]
+        raw_frames: list[tuple[str, int, str]] = []
+        framework_cache = self._framework_cache
+        max_frames = self.max_frames
 
-        frames: list[SourceFrame] = []
-        # Innermost first — the location a human reads is the deepest model frame.
-        for summary in reversed(raw):
-            if _is_framework_frame(summary.filename):
-                continue
-            frames.append(
-                SourceFrame(
-                    file=self._format_path(summary.filename),
-                    line=summary.lineno or 0,
-                    function=summary.name,
-                    source_text=self._source_text(summary.filename, summary.lineno),
-                )
-            )
-            if len(frames) >= self.max_frames:
-                break
+        getframe = getattr(sys, "_getframe", None)
+        if getframe is not None:
+            try:
+                frame = getframe(skip)
+            except ValueError:
+                return None
 
-        if not frames:
+            raw_append = raw_frames.append
+            fw_get = framework_cache.get
+            # Innermost first — the location a human reads is the deepest model frame.
+            while frame is not None:
+                code = frame.f_code
+                filename = code.co_filename
+                is_fw = fw_get(filename)
+                if is_fw is None:
+                    is_fw = _is_framework_frame(filename)
+                    framework_cache[filename] = is_fw
+                if not is_fw:
+                    raw_append((filename, frame.f_lineno or 0, code.co_name))
+                    if len(raw_frames) >= max_frames:
+                        break
+                frame = frame.f_back
+            # Drop the live frame reference immediately so locals cannot be retained.
+            frame = None
+        else:
+            raw = traceback.extract_stack()
+            if skip:
+                if skip < 0 or skip >= len(raw):
+                    return None
+                raw = raw[: len(raw) - skip]
+
+            # Innermost first — the location a human reads is the deepest model frame.
+            for summary in reversed(raw):
+                filename = summary.filename
+                is_fw = framework_cache.get(filename)
+                if is_fw is None:
+                    is_fw = _is_framework_frame(filename)
+                    framework_cache[filename] = is_fw
+                if not is_fw:
+                    raw_frames.append((filename, summary.lineno or 0, summary.name))
+                    if len(raw_frames) >= max_frames:
+                        break
+
+        if not raw_frames:
             return None
+
+        raw_key = tuple(raw_frames)
+        cached_id = self._raw_key_cache.get(raw_key)
+        if cached_id is not None:
+            return cached_id
+
+        frames = tuple(
+            SourceFrame(
+                file=self._format_path(filename),
+                line=lineno,
+                function=func_name,
+                source_text=self._source_text(filename, lineno),
+            )
+            for filename, lineno, func_name in raw_frames
+        )
 
         key = tuple((f.file, f.line, f.function) for f in frames)
         existing = self._records.get(key)
         if existing is not None:
+            self._raw_key_cache[raw_key] = existing.id
             return existing.id
 
-        record = SourceRecord(id=self._next_id, primary=frames[0], stack=tuple(frames))
+        record = SourceRecord(id=self._next_id, primary=frames[0], stack=frames)
         self._next_id += 1
         self._records[key] = record
+        self._raw_key_cache[raw_key] = record.id
         return record.id
 
     def _format_path(self, filename: str) -> str:
+        cached = self._path_cache.get(filename)
+        if cached is not None:
+            return cached
         if self.path_mode == "redacted":
-            return os.path.basename(filename)
-        absolute = os.path.abspath(filename)
-        if self.path_mode == "absolute":
-            return absolute
-        try:
-            return os.path.relpath(absolute, self.base_dir).replace(os.sep, "/")
-        except ValueError:
-            # Different drive on Windows — fall back to the absolute path.
-            return absolute.replace(os.sep, "/")
+            formatted = os.path.basename(filename)
+        else:
+            absolute = os.path.abspath(filename)
+            if self.path_mode == "absolute":
+                formatted = absolute
+            else:
+                try:
+                    formatted = os.path.relpath(absolute, self.base_dir).replace(os.sep, "/")
+                except ValueError:
+                    # Different drive on Windows — fall back to the absolute path.
+                    formatted = absolute.replace(os.sep, "/")
+        self._path_cache[filename] = formatted
+        return formatted
 
     def _source_text(self, filename: str, lineno: int | None) -> str | None:
         if not self.embed_source_text or not lineno:
