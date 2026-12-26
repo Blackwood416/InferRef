@@ -661,3 +661,331 @@ def test_quantization_features_register_mlx_affine_tokens_and_parameters() -> No
             validate_registry([*records[:2], {"id": 13, "dtype": "int8", "shape": [2, 2]}])
         with pytest.raises(QuantizationError, match="expected shape"):
             validate_registry([*records[:2], {"id": 13, "dtype": "bfloat16", "shape": [2, 4]}])
+
+
+def _make_multi_output_uint4_testcase(
+    tmp_path: Path,
+    *,
+    num_outputs: int = 4,
+    share_last_with_first: bool = False,
+    shape: tuple[int, int] = (4, 64),
+    group_size: int = 32,
+) -> tuple[Path, Path, dict[str, np.ndarray]]:
+    """Build a valid multi-output affine-uint4/v1 testcase and matching float32 engine dir."""
+    from inferref.quantization.reference import dequantize
+    from inferref.quantization.spec import QuantizationSpec
+
+    tc_dir = tmp_path / "tc"
+    eng_dir = tmp_path / "eng"
+    (tc_dir / "reference").mkdir(parents=True, exist_ok=True)
+    (tc_dir / "quantization_parameters").mkdir(parents=True, exist_ok=True)
+    eng_dir.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(42)
+    param_shape = (shape[0], shape[1] // group_size)
+    outputs_manifest = []
+    qparams_manifest = []
+    values_manifest = []
+    nodes_manifest = []
+    expected_dequantized: dict[str, np.ndarray] = {}
+    param_views: dict[int, codec.TensorView] = {}
+    param_stride = list(codec.contiguous_stride(param_shape))
+    out_stride = list(codec.contiguous_stride(shape))
+
+    next_param_id = 1000
+    first_scale_id = None
+    first_zp_id = None
+
+    for idx in range(num_outputs):
+        out_vid = idx + 1
+        name = f"out_{idx}"
+        if share_last_with_first and idx == num_outputs - 1 and first_scale_id is not None:
+            scale_id = first_scale_id
+            zp_id = first_zp_id
+        else:
+            scale_id = next_param_id
+            zp_id = next_param_id + 1
+            next_param_id += 2
+            if first_scale_id is None:
+                first_scale_id = scale_id
+                first_zp_id = zp_id
+
+            scale_arr = rng.uniform(0.05, 0.5, size=param_shape).astype(np.float32)
+            zp_arr = rng.integers(0, 16, size=param_shape, dtype=np.uint8)
+            scale_rel = f"quantization_parameters/v{scale_id}.irtensor"
+            zp_rel = f"quantization_parameters/v{zp_id}.irtensor"
+            codec.write_array(tc_dir / scale_rel, scale_arr)
+            codec.write_array(tc_dir / zp_rel, zp_arr)
+            param_views[scale_id] = codec.read(tc_dir / scale_rel)
+            param_views[zp_id] = codec.read(tc_dir / zp_rel)
+
+            for pid, dtype_str, rel in (
+                (scale_id, "float32", scale_rel),
+                (zp_id, "uint8", zp_rel),
+            ):
+                qparams_manifest.append(
+                    {
+                        "name": f"param_{pid}",
+                        "value_id": pid,
+                        "dtype": dtype_str,
+                        "shape": list(param_shape),
+                        "stride": param_stride,
+                        "storage_offset": 0,
+                        "payload": rel,
+                    }
+                )
+                values_manifest.append(
+                    {
+                        "id": pid,
+                        "dtype": dtype_str,
+                        "shape": list(param_shape),
+                        "stride": param_stride,
+                        "storage_offset": 0,
+                    }
+                )
+
+        spec = QuantizationSpec(
+            scheme="affine-uint4/v1",
+            storage_dtype="uint4",
+            logical_shape=shape,
+            scale_value_id=scale_id,
+            zero_point_value_id=zp_id,
+            granularity="per_group",
+            axis=1,
+            group_size=group_size,
+        )
+        codes = rng.integers(0, 16, size=shape, dtype=np.uint8)
+        packed = codec.pack_subbyte(codes, "uint4")
+        ref_rel = f"reference/{name}.irtensor"
+        (tc_dir / ref_rel).write_bytes(
+            codec.encode(
+                dtype="uint4",
+                shape=shape,
+                stride=codec.contiguous_stride(shape),
+                payload=packed,
+            )
+        )
+        ref_view = codec.read(tc_dir / ref_rel)
+        deq = dequantize(ref_view, spec, values={scale_id: param_views[scale_id], zp_id: param_views[zp_id]})
+        expected_dequantized[name] = deq
+        codec.write_array(eng_dir / f"{name}.irtensor", deq)
+
+        spec_dict = spec.to_dict()
+        outputs_manifest.append(
+            {
+                "name": name,
+                "value_id": out_vid,
+                "dtype": "uint4",
+                "shape": list(shape),
+                "stride": out_stride,
+                "storage_offset": 0,
+                "payload": ref_rel,
+                "quantization": spec_dict,
+                "producer": {
+                    "op_id": idx,
+                    "execution_index": idx,
+                    "canonical_name": "inferref.test_quant.default",
+                },
+            }
+        )
+        nodes_manifest.append(
+            {
+                "id": idx,
+                "execution_index": idx,
+                "canonical_name": "inferref.test_quant.default",
+                "inputs": [],
+                "outputs": [out_vid],
+            }
+        )
+        values_manifest.append(
+            {
+                "id": out_vid,
+                "dtype": "uint4",
+                "shape": list(shape),
+                "stride": out_stride,
+                "storage_offset": 0,
+                "quantization": spec_dict,
+            }
+        )
+
+    features = ["quantization/affine-uint4/v1/per_group"]
+    if num_outputs > 1:
+        features.insert(0, "multiple_outputs")
+    manifest = {
+        "format": "inferref-testcase",
+        "format_version": "0.4",
+        "name": "multi_quant_test",
+        "inputs": [],
+        "outputs": outputs_manifest,
+        "quantization_parameters": qparams_manifest,
+        "values": values_manifest,
+        "nodes": nodes_manifest,
+        "requirements": {
+            "dtypes": ["float32", "uint4", "uint8"],
+            "max_rank": len(shape),
+            "features": features,
+        },
+    }
+    (tc_dir / "testcase.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert validate_testcase(tc_dir).valid, validate_testcase(tc_dir).to_dict()
+    return tc_dir, eng_dir, expected_dequantized
+
+
+def test_compare_testcase_quantized_single_read_and_lazy_parameter_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inferref.compare.compare as compare_mod
+
+    tc_dir, eng_dir, _ = _make_multi_output_uint4_testcase(
+        tmp_path, num_outputs=5, share_last_with_first=True
+    )
+    # Q = 5 quantized outputs; outputs 0..3 have distinct (scale, zp) pairs and
+    # output 4 shares output 0's parameters -> P = 8 unique parameter files.
+    in_validation = False
+    orig_validate = compare_mod.require_valid_testcase
+    orig_read = codec.read
+    orig_unpack = codec.unpack_subbyte
+    orig_compare_tensors = compare_mod.compare_tensors
+
+    compare_reads: list[Path] = []
+    unpack_calls = 0
+    compare_calls = 0
+
+    def tracked_validate(*args, **kwargs):
+        nonlocal in_validation
+        in_validation = True
+        try:
+            return orig_validate(*args, **kwargs)
+        finally:
+            in_validation = False
+
+    def tracked_read(path):
+        if not in_validation:
+            compare_reads.append(Path(path))
+        return orig_read(path)
+
+    def tracked_unpack(*args, **kwargs):
+        nonlocal unpack_calls
+        unpack_calls += 1
+        return orig_unpack(*args, **kwargs)
+
+    def tracked_compare_tensors(*args, **kwargs):
+        nonlocal compare_calls
+        compare_calls += 1
+        return orig_compare_tensors(*args, **kwargs)
+
+    monkeypatch.setattr(compare_mod, "require_valid_testcase", tracked_validate)
+    monkeypatch.setattr(codec, "read", tracked_read)
+    monkeypatch.setattr(codec, "unpack_subbyte", tracked_unpack)
+    monkeypatch.setattr(compare_mod, "compare_tensors", tracked_compare_tensors)
+
+    report = compare_testcase(tc_dir, eng_dir)
+
+    assert report.status == "pass", report.to_dict()
+    assert len(report.comparisons) == 5
+    for idx, comp in enumerate(report.comparisons):
+        assert comp.status == "pass"
+        assert comp.comparison_domain == "dequantized_reference_vs_float32_output"
+        assert comp.operator == "inferref.test_quant.default"
+        assert comp.execution_index == idx
+
+    # Linear I/O: 5 references + 5 actuals + 8 unique cached parameters = 18 reads.
+    assert len(compare_reads) == 5 + 5 + 8
+    assert unpack_calls == 5
+    assert compare_calls == 5
+
+
+def test_compare_testcase_quantized_first_failure_stops_early_and_loads_lazily(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inferref.compare.compare as compare_mod
+
+    tc_dir, eng_dir, expected = _make_multi_output_uint4_testcase(
+        tmp_path, num_outputs=4, share_last_with_first=False
+    )
+    # Corrupt output 0 so it fails comparison.
+    codec.write_array(eng_dir / "out_0.irtensor", expected["out_0"] + 10.0)
+
+    in_validation = False
+    orig_validate = compare_mod.require_valid_testcase
+    orig_read = codec.read
+    compare_reads: list[Path] = []
+
+    def tracked_validate(*args, **kwargs):
+        nonlocal in_validation
+        in_validation = True
+        try:
+            return orig_validate(*args, **kwargs)
+        finally:
+            in_validation = False
+
+    def tracked_read(path):
+        if not in_validation:
+            compare_reads.append(Path(path))
+        return orig_read(path)
+
+    monkeypatch.setattr(compare_mod, "require_valid_testcase", tracked_validate)
+    monkeypatch.setattr(codec, "read", tracked_read)
+
+    report = compare_testcase(tc_dir, eng_dir, first_failure=True)
+    assert report.status == "fail"
+    assert report.stopped_early is True
+    assert len(report.comparisons) == 1
+    assert report.comparisons[0].name == "out_0"
+    assert report.comparisons[0].comparison_domain == "dequantized_reference_vs_float32_output"
+    # Only out_0's 2 parameters + 1 reference + 1 actual should be read.
+    assert len(compare_reads) == 4
+
+
+@pytest.mark.parametrize(
+    "case_kind",
+    [
+        "corrupt_reference",
+        "corrupt_actual",
+        "missing_param_dep",
+        "invalid_descriptor",
+        "missing_engine_output",
+    ],
+)
+def test_compare_testcase_quantized_error_and_missing_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_kind: str
+) -> None:
+    import inferref.compare.compare as compare_mod
+
+    tc_dir, eng_dir, _ = _make_multi_output_uint4_testcase(tmp_path, num_outputs=1)
+
+    if case_kind == "missing_engine_output":
+        (eng_dir / "out_0.irtensor").unlink()
+        report = compare_testcase(tc_dir, eng_dir)
+        assert report.status == "fail"
+        assert report.comparisons[0].status == "missing"
+        return
+
+    if case_kind == "corrupt_actual":
+        (eng_dir / "out_0.irtensor").write_bytes(b"not-a-valid-irtensor")
+        report = compare_testcase(tc_dir, eng_dir)
+        assert report.status == "error"
+        assert report.comparisons[0].status == "error"
+        assert report.comparisons[0].comparison_domain == "dequantized_reference_vs_float32_output"
+        return
+
+    # For cases that violate testcase validation, bypass require_valid_testcase
+    # to directly verify compare_testcase's defensive STATUS_ERROR handling.
+    validation = validate_testcase(tc_dir)
+    manifest = json.loads(json.dumps(validation.manifest))
+
+    if case_kind == "corrupt_reference":
+        (tc_dir / "reference/out_0.irtensor").write_bytes(b"corrupt-payload")
+    elif case_kind == "missing_param_dep":
+        manifest["quantization_parameters"] = []
+    elif case_kind == "invalid_descriptor":
+        manifest["outputs"][0]["quantization"] = {"scheme": "unknown-scheme/v99"}
+
+    validation.manifest = manifest
+    monkeypatch.setattr(compare_mod, "require_valid_testcase", lambda _dir: validation)
+
+    report = compare_testcase(tc_dir, eng_dir)
+    assert report.status == "error"
+    assert report.comparisons[0].status == "error"
+    assert report.comparisons[0].comparison_domain == "dequantized_reference_vs_float32_output"
+
