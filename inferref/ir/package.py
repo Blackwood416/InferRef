@@ -82,6 +82,9 @@ class TracePackage:
     _quantization_closure: DependencyClosure | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _metadata_validation_stamp: (
+        tuple[str, str, list[Any], int, tuple[str, str] | None] | None
+    ) = field(default=None, init=False, repr=False, compare=False)
     _module_index_cache: dict[int, ModuleRecord] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -132,9 +135,34 @@ class TracePackage:
         self._source_index_stamp = None
         self._invalidate_region_indices()
 
+    def _invalidate_region_index(self) -> None:
+        self._invalidate_region_indices()
+
     def reindex(self) -> None:
         """Invalidate lazy lookup tables after mutating record lists or records."""
         self._invalidate_lazy_indices()
+
+    def _has_valid_metadata_cache(self) -> bool:
+        stamp = self._metadata_validation_stamp
+        if stamp is None:
+            return False
+        return (
+            stamp[0] == self.manifest.format
+            and stamp[1] == self.manifest.format_version
+            and stamp[2] is self.graph.values
+            and stamp[3] == len(self.graph.values)
+            and stamp[4] == self._metadata_validation_digests
+        )
+
+    def _record_metadata_validation(self, closure: DependencyClosure | None) -> None:
+        self._quantization_closure = closure
+        self._metadata_validation_stamp = (
+            self.manifest.format,
+            self.manifest.format_version,
+            self.graph.values,
+            len(self.graph.values),
+            self._metadata_validation_digests,
+        )
 
     def _ensure_module_index(self) -> dict[int, ModuleRecord]:
         stamp = self._module_index_stamp
@@ -246,6 +274,11 @@ class TracePackage:
         """Smallest region containing ``op_id`` (ties break by ``self.regions`` order)."""
         return self._ensure_region_op_index()[1].get(op_id)
 
+    def smallest_region_for_op(self, op_id: int) -> str | None:
+        """Return the name of the smallest region containing ``op_id``, or None."""
+        region = self.innermost_region_for_op(op_id)
+        return region.name if region is not None else None
+
     def module_path(self, op_module_stack: tuple[int, ...]) -> str:
         """Full module path for an operator's module stack (innermost wins)."""
         if not op_module_stack:
@@ -313,17 +346,18 @@ class TracePackage:
         )
         (root / TENSORS_DIR).mkdir(exist_ok=True)
         self.root = root
-        self._quantization_closure = closure
         self._metadata_validation_digests = (
             hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
             hashlib.sha256(graph_path.read_bytes()).hexdigest(),
         )
+        self._record_metadata_validation(closure)
         return root
 
     def save_regions(self) -> None:
         """Rewrite only ``regions.json`` (used by ``inferref region create``)."""
         if self.root is None:
             raise ValueError("trace package has no root directory")
+        self._invalidate_region_index()
         _write_json(
             _metadata_path(self.root, REGIONS_FILE),
             {"regions": [r.to_dict() for r in self.regions]},
@@ -371,8 +405,8 @@ class TracePackage:
         )
         from inferref.quantization.artifacts import validate_trace_metadata
 
-        package._quantization_closure = validate_trace_metadata(package)
         package._metadata_validation_digests = (manifest_sha, graph_sha)
+        package._quantization_closure = validate_trace_metadata(package)
         return package
 
 

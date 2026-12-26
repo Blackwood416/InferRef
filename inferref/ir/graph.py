@@ -43,6 +43,8 @@ class Graph:
     def __post_init__(self) -> None:
         self._op_index: dict[int, OperatorRecord] = {}
         self._value_index: dict[int, TensorValueRecord] = {}
+        self._value_order_index: dict[int, int] = {}
+        self._value_index_stamp: tuple[list[TensorValueRecord], int] | None = None
         self._invalidate_lazy_indices()
         self.reindex()
 
@@ -76,7 +78,16 @@ class Graph:
         """Rebuild the id lookup tables after mutating the record lists."""
         self._op_index = {op.id: op for op in self.operators}
         self._value_index = {v.id: v for v in self.values}
+        self._value_order_index = {v.id: idx for idx, v in enumerate(self.values)}
+        self._value_index_stamp = (self.values, len(self.values))
         self._invalidate_lazy_indices()
+
+    def _ensure_value_index(self) -> None:
+        stamp = self._value_index_stamp
+        if stamp is None or stamp[0] is not self.values or stamp[1] != len(self.values):
+            self._value_index = {v.id: v for v in self.values}
+            self._value_order_index = {v.id: idx for idx, v in enumerate(self.values)}
+            self._value_index_stamp = (self.values, len(self.values))
 
     def op(self, op_id: int) -> OperatorRecord:
         """Return the operator with ``op_id`` (raises :class:`KeyError`)."""
@@ -382,3 +393,15 @@ class Graph:
     def values_for(self, value_ids: Iterable[int]) -> list[TensorValueRecord]:
         """Look up several values, skipping ids that are not present."""
         return [self._value_index[v] for v in value_ids if v in self._value_index]
+
+    def values_in_order(self, value_ids: Iterable[int]) -> list[TensorValueRecord]:
+        """Look up present ``value_ids`` in original ``self.values`` order."""
+        self._ensure_value_index()
+        seen: set[int] = set()
+        ordered_ids: list[int] = []
+        for vid in value_ids:
+            if vid in self._value_index and vid not in seen:
+                seen.add(vid)
+                ordered_ids.append(vid)
+        ordered_ids.sort(key=self._value_order_index.__getitem__)
+        return [self._value_index[vid] for vid in ordered_ids]
