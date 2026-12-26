@@ -48,20 +48,16 @@ def split_invocations(
         else:
             runs.append([node_id])
 
-    return [tuple(_fill_span(graph, run)) for run in runs]
+    return [_fill_span(graph, run) for run in runs]
 
 
-def _fill_span(graph: Graph, run: list[int]) -> list[int]:
+def _fill_span(graph: Graph, run: list[int]) -> tuple[int, ...]:
     """Return every operator executed between the first and last of ``run``."""
     first = graph.op(run[0]).execution_index
     last = graph.op(run[-1]).execution_index
     if first == last:
-        return list(run)
-    return [
-        op.id
-        for op in graph.ops_in_execution_order()
-        if first <= op.execution_index <= last
-    ]
+        return tuple(run)
+    return graph.op_ids_in_execution_span(first, last)
 
 
 def is_contiguous(graph: Graph, node_ids: Iterable[int]) -> bool:

@@ -33,7 +33,7 @@ from inferref.ir.values import (
     value_from_dict,
 )
 from inferref.ir.version import check_format_version
-from inferref.region.boundary import derive_boundary, nodes_for_module
+from inferref.region.boundary import derive_boundary, nodes_between, nodes_for_module
 
 
 def _tensor(value_id: int, shape=(2, 2), **kwargs) -> TensorValueRecord:
@@ -861,4 +861,92 @@ def test_boundary_and_produced_value_ids_avoid_full_graph_rescans() -> None:
     for mid in range(2, 2 + num_ops // 8):
         assert len(nodes_for_module(graph, [mid])) == 8
     assert ops_list.iter_count == 1
+
+    # 4. Calling op_ids_in_execution_span and nodes_between repeatedly must not rescan.
+    ops_list.iter_count = 0
+    for start_idx in range(0, num_ops, 4):
+        end_idx = min(start_idx + 7, num_ops - 1)
+        expected = tuple(range(start_idx + 1, end_idx + 2))
+        assert graph.op_ids_in_execution_span(start_idx, end_idx) == expected
+        assert nodes_between(graph, start_idx + 1, end_idx + 1) == list(expected)
+    assert ops_list.iter_count == 0
+
+
+def test_execution_span_query_parity_edge_cases_and_invalidation() -> None:
+    """Graph.op_ids_in_execution_span and nodes_between match linear filtering across
+    sparse gaps, duplicate execution indices, reversed endpoints, and mutations."""
+
+    def _reference_span(graph: Graph, lo: int, hi: int) -> tuple[int, ...]:
+        return tuple(
+            op.id
+            for op in graph.ops_in_execution_order()
+            if lo <= op.execution_index <= hi
+        )
+
+    # Empty graph
+    empty = Graph()
+    assert empty.op_ids_in_execution_span(0, 10) == ()
+
+    # Unvalidated graph with out-of-order operators, sparse gaps, and duplicate indices.
+    ops = [
+        OperatorRecord(id=10, execution_index=20, namespace="aten", op="add"),
+        OperatorRecord(id=20, execution_index=5, namespace="aten", op="mm"),
+        OperatorRecord(id=30, execution_index=5, namespace="aten", op="relu"),
+        OperatorRecord(id=40, execution_index=12, namespace="aten", op="mul"),
+        OperatorRecord(id=50, execution_index=20, namespace="aten", op="neg"),
+        OperatorRecord(id=60, execution_index=0, namespace="aten", op="t"),
+    ]
+    graph = Graph(operators=ops)
+
+    for lo, hi in [
+        (0, 0),
+        (5, 5),
+        (5, 12),
+        (5, 20),
+        (6, 11),   # gap containing no operators
+        (1, 19),   # non-exact bounds spanning sparse indices
+        (0, 100),  # full span
+        (20, 5),   # inverted bounds
+        (-5, -1),  # before all ops
+    ]:
+        assert graph.op_ids_in_execution_span(lo, hi) == _reference_span(graph, lo, hi)
+
+    # nodes_between handles reversed endpoints, duplicate execution indices, and KeyError.
+    assert nodes_between(graph, 20, 10) == list(_reference_span(graph, 5, 20))
+    assert nodes_between(graph, 10, 20) == list(_reference_span(graph, 5, 20))
+    assert nodes_between(graph, 20, 20) == [20, 30]
+    assert nodes_between(graph, 60, 60) == [60]
+    with pytest.raises(KeyError, match="no such operator id"):
+        nodes_between(graph, 999, 20)
+    with pytest.raises(KeyError, match="no such operator id"):
+        nodes_between(graph, 20, 999)
+
+    # Mutating the list returned by ops_in_execution_order() must not corrupt the cache.
+    ordered_copy = graph.ops_in_execution_order()
+    ordered_copy.clear()
+    assert graph.op_ids_in_execution_span(0, 20) == (60, 20, 30, 40, 10, 50)
+
+    # Appending an operator without reindex() invalidates via length stamp.
+    graph.operators.append(
+        OperatorRecord(id=70, execution_index=15, namespace="aten", op="sin")
+    )
+    assert graph.op_ids_in_execution_span(12, 20) == (40, 70, 10, 50)
+
+    # Replacing graph.operators with a new list of the same length invalidates via identity stamp.
+    graph.operators = [
+        OperatorRecord(id=101, execution_index=2, namespace="aten", op="a"),
+        OperatorRecord(id=102, execution_index=10, namespace="aten", op="b"),
+        OperatorRecord(id=103, execution_index=6, namespace="aten", op="c"),
+    ]
+    graph.reindex()
+    assert graph.op_ids_in_execution_span(2, 10) == (101, 103, 102)
+    assert nodes_between(graph, 101, 102) == [101, 103, 102]
+
+    # Mutating execution_index in place followed by reindex() invalidates the span cache.
+    graph.op(103).execution_index = 25
+    graph.reindex()
+    assert graph.op_ids_in_execution_span(2, 10) == (101, 102)
+    assert graph.op_ids_in_execution_span(2, 25) == (101, 102, 103)
+    assert nodes_between(graph, 101, 102) == [101, 102]
+
 
