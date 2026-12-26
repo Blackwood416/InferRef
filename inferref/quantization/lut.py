@@ -39,11 +39,18 @@ def dequantize_lut(codes, spec: QuantizationSpec, *, values) -> np.ndarray:
     low, high = spec.code_range
     if np.any(raw < low) or np.any(raw > high):
         raise QuantizationError("LUT codes outside storage range")
-    assert spec.group_size is not None
-    groups = np.arange(raw.size, dtype=np.int64) // spec.group_size
+    group_size = spec.group_size
+    assert group_size is not None
+    flat = np.asarray(book[raw.reshape(-1)], dtype=np.float32)
+    full_blocks, rem = divmod(flat.size, group_size)
+    split = full_blocks * group_size
     try:
         with np.errstate(over="raise", invalid="raise", under="ignore"):
-            result = book[raw.reshape(-1)] * scale[groups]
+            if full_blocks:
+                blocks = flat[:split].reshape(full_blocks, group_size)
+                blocks *= scale[:full_blocks, None]
+            if rem:
+                flat[split:] *= scale[full_blocks]
     except FloatingPointError:
         raise QuantizationError("LUT dequantization overflow in float32") from None
-    return np.asarray(result, dtype=np.float32).reshape(spec.logical_shape)
+    return flat.reshape(spec.logical_shape)
