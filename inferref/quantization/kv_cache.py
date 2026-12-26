@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -22,6 +22,7 @@ from inferref.tensor import codec
 from inferref.tensor.codec import TensorView
 from inferref.tensor.dtype_numpy import (
     bfloat16_bytes_to_float32,
+    float8_bytes_to_float32,
     float32_to_bfloat16_bytes,
     numpy_dtype_for,
 )
@@ -130,15 +131,136 @@ def _raw_parameters(
 
 
 def _tensor_from_array(array: np.ndarray, dtype: str, shape: tuple[int, ...]) -> TensorView:
-    contiguous = np.ascontiguousarray(array, dtype=numpy_dtype_for(dtype)).reshape(shape)
-    return codec.decode(
-        codec.encode(
-            dtype=dtype,
-            shape=shape,
-            stride=codec.contiguous_stride(shape),
-            payload=contiguous.tobytes(),
-        )
+    shape_tuple = tuple(int(d) for d in shape)
+    contiguous = np.ascontiguousarray(array, dtype=numpy_dtype_for(dtype)).reshape(shape_tuple)
+    return TensorView(
+        dtype=dtype,
+        shape=shape_tuple,
+        stride=codec.contiguous_stride(shape_tuple),
+        storage_offset=0,
+        data=contiguous,
+        flags=codec.FLAG_CANONICAL_CONTIGUOUS,
     )
+
+
+def _reduce_max_per_parameter(values: np.ndarray, spec: QuantizationSpec) -> np.ndarray:
+    if spec.granularity == "per_tensor":
+        return np.max(values)
+    if spec.granularity == "per_axis":
+        if spec.axis == 1:
+            return np.max(values, axis=(0, 2, 3))
+        return np.max(values, axis=(0, 1, 3))
+    assert spec.group_size is not None
+    batch, heads, seq_len, head_dim = values.shape
+    group_size = spec.group_size
+    full_groups, remainder = divmod(head_dim, group_size)
+    if remainder == 0:
+        return np.max(
+            values.reshape(batch, heads, seq_len, full_groups, group_size), axis=4
+        )
+    groups = full_groups + 1
+    out = np.empty((batch, heads, seq_len, groups), dtype=values.dtype)
+    if full_groups > 0:
+        full_end = full_groups * group_size
+        out[..., :full_groups] = np.max(
+            values[..., :full_end].reshape(
+                batch, heads, seq_len, full_groups, group_size
+            ),
+            axis=4,
+        )
+    out[..., full_groups] = np.max(values[..., full_groups * group_size :], axis=3)
+    return out
+
+
+def _validate_quantized_cache(
+    raw: np.ndarray,
+    spec: QuantizationSpec,
+    values: Mapping[int, TensorView],
+    label: str,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Validate input cache codes, parameters, and float32 dequantization bounds."""
+    if spec.scheme in FP8_SCHEMES and spec.codebook_value_id is not None:
+        raise QuantizationError("scaled FP8 supports only symmetric scale multiplication")
+    scale, zero = _raw_parameters(spec, values, label)
+    if spec.scheme in FP8_SCHEMES:
+        if np.any((raw & np.uint8(0x7F)) == np.uint8(0x7F)):
+            raise QuantizationError("FP8 codes must decode to finite values")
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            safe = bool(np.isfinite(_E4M3FN_MAX * np.float32(np.max(scale))))
+        if not safe:
+            max_mag = _reduce_max_per_parameter(raw & np.uint8(0x7F), spec)
+            max_decoded = float8_bytes_to_float32(max_mag, "float8_e4m3fn")
+            try:
+                with np.errstate(over="raise", invalid="raise", under="ignore"):
+                    bound = np.asarray(max_decoded * scale, dtype=np.float32)
+            except FloatingPointError:
+                raise QuantizationError("FP8 dequantization overflow in float32") from None
+            if not np.all(np.isfinite(bound)):
+                raise QuantizationError("FP8 dequantization overflow in float32")
+    else:
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            safe = bool(np.isfinite(np.float32(255.0) * np.float32(np.max(scale))))
+        if not safe:
+            raw_i16 = raw.astype(np.int16)
+            if zero is None:
+                abs_diff = np.abs(raw_i16)
+            else:
+                _batch, heads, capacity, head_dim = spec.logical_shape
+                if spec.granularity == "per_tensor":
+                    zero_b = zero.reshape(())
+                elif spec.granularity == "per_axis":
+                    if spec.axis == 1:
+                        zero_b = zero.reshape((1, heads, 1, 1))
+                    else:
+                        zero_b = zero.reshape((1, 1, capacity, 1))
+                else:
+                    assert spec.group_size is not None
+                    indices = np.arange(head_dim, dtype=np.int64) // spec.group_size
+                    zero_b = np.take(zero, indices, axis=3)
+                abs_diff = np.abs(raw_i16 - zero_b.astype(np.int16))
+            max_diff = _reduce_max_per_parameter(abs_diff, spec)
+            try:
+                with np.errstate(over="raise", invalid="raise", under="ignore"):
+                    bound = np.asarray(max_diff.astype(np.float32) * scale, dtype=np.float32)
+            except FloatingPointError:
+                raise QuantizationError("dequantization overflow in float32") from None
+            if not np.all(np.isfinite(bound)):
+                raise QuantizationError("dequantization overflow in float32")
+    return scale, zero
+
+
+def _validate_slice_overflow(
+    codes: np.ndarray,
+    spec: QuantizationSpec,
+    scale_new: np.ndarray,
+    zero_new: np.ndarray,
+) -> None:
+    """Ensure newly quantized slice cannot overflow float32 when dequantized."""
+    max_factor = _E4M3FN_MAX if spec.scheme in FP8_SCHEMES else np.float32(255.0)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        if bool(np.isfinite(max_factor * np.float32(np.max(scale_new)))):
+            return
+    if spec.scheme in FP8_SCHEMES:
+        decoded = float8_bytes_to_float32(codes, "float8_e4m3fn")
+        try:
+            with np.errstate(over="raise", invalid="raise", under="ignore"):
+                result = np.asarray(decoded * scale_new, dtype=np.float32)
+        except FloatingPointError:
+            raise QuantizationError("FP8 dequantization overflow in float32") from None
+        if not np.all(np.isfinite(result)):
+            raise QuantizationError("FP8 dequantization overflow in float32")
+    else:
+        try:
+            with np.errstate(over="raise", invalid="raise", under="ignore"):
+                result = np.asarray(
+                    (codes.astype(np.float32) - zero_new.astype(np.float32, copy=False))
+                    * scale_new,
+                    dtype=np.float32,
+                )
+        except FloatingPointError:
+            raise QuantizationError("dequantization overflow in float32") from None
+        if not np.all(np.isfinite(result)):
+            raise QuantizationError("dequantization overflow in float32")
 
 
 def _float_input(value: Any, label: str) -> tuple[np.ndarray, str]:
@@ -353,47 +475,66 @@ def _dynamic_slice(
     else:
         assert spec.granularity == "per_group" and spec.group_size is not None
         batch, heads, new_tokens, head_dim = source.shape
+        group_size = spec.group_size
+        full_groups, remainder = divmod(head_dim, group_size)
         groups = spec.parameter_shape[3]
-        scale = np.empty((batch, heads, new_tokens, groups), dtype=np.float32)
-        zero = (
-            np.empty((batch, heads, new_tokens, groups), dtype=np.int8)
-            if spec.scheme == "affine-int8/v1" and spec.zero_point_value_id is not None
-            else None
-        )
-        for group in range(groups):
-            start = group * spec.group_size
-            stop = min(head_dim, start + spec.group_size)
-            chunk = source[..., start:stop]
-            if spec.scheme in FP8_SCHEMES:
-                maximum = np.max(np.abs(chunk), axis=3)
-                scale[..., group] = np.where(
-                    maximum > 0,
-                    maximum / np.float32(448.0),
-                    np.float32(1.0),
-                )
-            elif spec.zero_point_value_id is None:
-                maximum = np.max(np.abs(chunk), axis=3)
-                scale[..., group] = np.where(
-                    maximum > 0,
-                    maximum / np.float32(127.0),
-                    np.float32(1.0),
+        if spec.scheme in FP8_SCHEMES or spec.zero_point_value_id is None:
+            divisor = np.float32(448.0) if spec.scheme in FP8_SCHEMES else np.float32(127.0)
+            if remainder == 0:
+                maximum = np.max(
+                    np.abs(source.reshape(batch, heads, new_tokens, full_groups, group_size)),
+                    axis=4,
                 )
             else:
-                maximum = np.max(chunk, axis=3)
-                minimum = np.min(chunk, axis=3)
-                span = maximum - minimum
-                group_scale = np.where(
-                    span > 0,
-                    span / np.float32(255.0),
-                    np.float32(1.0),
-                ).astype(np.float32)
-                scale[..., group] = group_scale
-                with np.errstate(
-                    over="ignore", invalid="raise", divide="raise", under="ignore"
-                ):
-                    rounded = np.rint(np.float32(-128.0) - minimum / group_scale)
-                assert zero is not None
-                zero[..., group] = np.clip(rounded, -128, 127).astype(np.int8)
+                maximum = np.empty((batch, heads, new_tokens, groups), dtype=np.float32)
+                if full_groups > 0:
+                    full_end = full_groups * group_size
+                    maximum[..., :full_groups] = np.max(
+                        np.abs(
+                            source[..., :full_end].reshape(
+                                batch, heads, new_tokens, full_groups, group_size
+                            )
+                        ),
+                        axis=4,
+                    )
+                maximum[..., full_groups] = np.max(
+                    np.abs(source[..., full_groups * group_size :]), axis=3
+                )
+            scale = np.where(
+                maximum > 0,
+                maximum / divisor,
+                np.float32(1.0),
+            ).astype(np.float32)
+            zero = None
+        else:
+            if remainder == 0:
+                reshaped = source.reshape(batch, heads, new_tokens, full_groups, group_size)
+                maximum = np.max(reshaped, axis=4)
+                minimum = np.min(reshaped, axis=4)
+            else:
+                maximum = np.empty((batch, heads, new_tokens, groups), dtype=np.float32)
+                minimum = np.empty((batch, heads, new_tokens, groups), dtype=np.float32)
+                if full_groups > 0:
+                    full_end = full_groups * group_size
+                    reshaped = source[..., :full_end].reshape(
+                        batch, heads, new_tokens, full_groups, group_size
+                    )
+                    maximum[..., :full_groups] = np.max(reshaped, axis=4)
+                    minimum[..., :full_groups] = np.min(reshaped, axis=4)
+                tail = source[..., full_groups * group_size :]
+                maximum[..., full_groups] = np.max(tail, axis=3)
+                minimum[..., full_groups] = np.min(tail, axis=3)
+            span = maximum - minimum
+            scale = np.where(
+                span > 0,
+                span / np.float32(255.0),
+                np.float32(1.0),
+            ).astype(np.float32)
+            with np.errstate(
+                over="ignore", invalid="raise", divide="raise", under="ignore"
+            ):
+                rounded = np.rint(np.float32(-128.0) - minimum / scale)
+            zero = np.clip(rounded, -128, 127).astype(np.int8)
     if not np.all(np.isfinite(scale) & (scale > 0)):
         raise QuantizationError("dynamic scale must be finite and strictly positive")
     return scale, zero
@@ -401,35 +542,32 @@ def _dynamic_slice(
 
 def _effective_parameters(
     spec: QuantizationSpec,
-    values: Mapping[int, TensorView],
+    scale_raw: np.ndarray,
+    zero_raw: np.ndarray | None,
     source: np.ndarray,
     position: int,
     new_tokens: int,
-    cache_shape: tuple[int, int, int, int],
     dynamic_parameters: bool,
-    label: str,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, bool]:
-    scale_raw, zero_raw = _raw_parameters(spec, values, label)
-    scale_effective = scale_raw.copy()
-    zero_effective = None if zero_raw is None else zero_raw.copy()
+) -> tuple[np.ndarray, np.ndarray | None, bool]:
     dynamic_granularity = spec.granularity == "per_group" or (
         spec.granularity == "per_axis" and spec.axis == 2
     )
-    changed = False
-    if dynamic_parameters and dynamic_granularity:
-        new_scale, new_zero = _dynamic_slice(source, spec)
-        if spec.granularity == "per_group":
-            scale_effective[:, :, position : position + new_tokens, :] = new_scale
-            if zero_effective is not None:
-                assert new_zero is not None
-                zero_effective[:, :, position : position + new_tokens, :] = new_zero
-        else:
-            scale_effective[position : position + new_tokens] = new_scale
-            if zero_effective is not None:
-                assert new_zero is not None
-                zero_effective[position : position + new_tokens] = new_zero
-        changed = True
-    return scale_raw, zero_raw, scale_effective, zero_effective, changed
+    if not (dynamic_parameters and dynamic_granularity):
+        return scale_raw, zero_raw, False
+    scale_effective = scale_raw.copy()
+    zero_effective = None if zero_raw is None else zero_raw.copy()
+    new_scale, new_zero = _dynamic_slice(source, spec)
+    if spec.granularity == "per_group":
+        scale_effective[:, :, position : position + new_tokens, :] = new_scale
+        if zero_effective is not None:
+            assert new_zero is not None
+            zero_effective[:, :, position : position + new_tokens, :] = new_zero
+    else:
+        scale_effective[position : position + new_tokens] = new_scale
+        if zero_effective is not None:
+            assert new_zero is not None
+            zero_effective[position : position + new_tokens] = new_zero
+    return scale_effective, zero_effective, True
 
 
 def _provided_value_ids(
@@ -469,14 +607,12 @@ def _provided_value_ids(
     return provided
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class QuantizedAppendResult:
     """Outputs of :func:`quantized_append_reference`."""
 
     cache_k_out: TensorView
     cache_v_out: TensorView
-    dequantized_k: np.ndarray
-    dequantized_v: np.ndarray
     spec_k_out: QuantizationSpec
     spec_v_out: QuantizationSpec
     scale_k_out: TensorView
@@ -488,6 +624,62 @@ class QuantizedAppendResult:
     zero_point_k_value_id: int | None
     zero_point_v_value_id: int | None
     values_out: Mapping[int, TensorView]
+    _dequantized_k: np.ndarray | None = field(default=None, repr=False, compare=False)
+    _dequantized_v: np.ndarray | None = field(default=None, repr=False, compare=False)
+
+    def __init__(
+        self,
+        cache_k_out: TensorView,
+        cache_v_out: TensorView,
+        spec_k_out: QuantizationSpec,
+        spec_v_out: QuantizationSpec,
+        scale_k_out: TensorView,
+        scale_v_out: TensorView,
+        zero_point_k_out: TensorView | None,
+        zero_point_v_out: TensorView | None,
+        scale_k_value_id: int,
+        scale_v_value_id: int,
+        zero_point_k_value_id: int | None,
+        zero_point_v_value_id: int | None,
+        values_out: Mapping[int, TensorView],
+        dequantized_k: np.ndarray | None = None,
+        dequantized_v: np.ndarray | None = None,
+    ) -> None:
+        object.__setattr__(self, "cache_k_out", cache_k_out)
+        object.__setattr__(self, "cache_v_out", cache_v_out)
+        object.__setattr__(self, "spec_k_out", spec_k_out)
+        object.__setattr__(self, "spec_v_out", spec_v_out)
+        object.__setattr__(self, "scale_k_out", scale_k_out)
+        object.__setattr__(self, "scale_v_out", scale_v_out)
+        object.__setattr__(self, "zero_point_k_out", zero_point_k_out)
+        object.__setattr__(self, "zero_point_v_out", zero_point_v_out)
+        object.__setattr__(self, "scale_k_value_id", scale_k_value_id)
+        object.__setattr__(self, "scale_v_value_id", scale_v_value_id)
+        object.__setattr__(self, "zero_point_k_value_id", zero_point_k_value_id)
+        object.__setattr__(self, "zero_point_v_value_id", zero_point_v_value_id)
+        object.__setattr__(self, "values_out", values_out)
+        object.__setattr__(self, "_dequantized_k", dequantized_k)
+        object.__setattr__(self, "_dequantized_v", dequantized_v)
+
+    @property
+    def dequantized_k(self) -> np.ndarray:
+        cached = self._dequantized_k
+        if cached is None:
+            cached = dequantize(
+                self.cache_k_out, self.spec_k_out, values=self.values_out
+            )
+            object.__setattr__(self, "_dequantized_k", cached)
+        return cached
+
+    @property
+    def dequantized_v(self) -> np.ndarray:
+        cached = self._dequantized_v
+        if cached is None:
+            cached = dequantize(
+                self.cache_v_out, self.spec_v_out, values=self.values_out
+            )
+            object.__setattr__(self, "_dequantized_v", cached)
+        return cached
 
     @property
     def cache_k_dequantized(self) -> np.ndarray:
@@ -535,10 +727,15 @@ def quantized_append_reference(
     cache_k_raw = _tensor(cache_k_in, spec_k.storage_dtype, cache_shape, "cache_k_in")
     cache_v_raw = _tensor(cache_v_in, spec_v.storage_dtype, cache_shape, "cache_v_in")
 
-    # Step 2 of the freeze: dequantizing the input views validates their codes,
-    # parameters and descriptors before any slot is written.
-    dequantize(cache_k_in, spec_k, values=values)
-    dequantize(cache_v_in, spec_v, values=values)
+    # Step 2 of the freeze: validate input codes, parameters, and float32
+    # dequantization bounds before any slot is written without allocating
+    # discarded full-cache float32 arrays.
+    scale_k_raw, zero_k_raw = _validate_quantized_cache(
+        cache_k_raw, spec_k, values, "cache_k_in"
+    )
+    scale_v_raw, zero_v_raw = _validate_quantized_cache(
+        cache_v_raw, spec_v, values, "cache_v_in"
+    )
 
     new_k_array, new_k_dtype = _float_input(new_k, "new_k")
     new_v_array, new_v_dtype = _float_input(new_v, "new_v")
@@ -563,37 +760,23 @@ def quantized_append_reference(
             f"position must satisfy 0 <= position <= capacity - new_tokens ({capacity - new_tokens})"
         )
 
-    (
+    scale_k_eff, zero_k_eff, changed_k = _effective_parameters(
+        spec_k,
         scale_k_raw,
         zero_k_raw,
-        scale_k_eff,
-        zero_k_eff,
-        changed_k,
-    ) = _effective_parameters(
-        spec_k,
-        values,
         new_k_array,
         index,
         new_tokens,
-        cache_shape,
         dynamic_parameters,
-        "cache_k_in",
     )
-    (
+    scale_v_eff, zero_v_eff, changed_v = _effective_parameters(
+        spec_v,
         scale_v_raw,
         zero_v_raw,
-        scale_v_eff,
-        zero_v_eff,
-        changed_v,
-    ) = _effective_parameters(
-        spec_v,
-        values,
         new_v_array,
         index,
         new_tokens,
-        cache_shape,
         dynamic_parameters,
-        "cache_v_in",
     )
 
     scale_k_new = _expand_new_parameters(
@@ -614,6 +797,8 @@ def quantized_append_reference(
     )
     new_k_codes = _quantize_values(new_k_array, spec_k, scale_k_new, zero_k_new)
     new_v_codes = _quantize_values(new_v_array, spec_v, scale_v_new, zero_v_new)
+    _validate_slice_overflow(new_k_codes, spec_k, scale_k_new, zero_k_new)
+    _validate_slice_overflow(new_v_codes, spec_v, scale_v_new, zero_v_new)
 
     cache_k_out_data = np.array(cache_k_raw, copy=True)
     cache_v_out_data = np.array(cache_v_raw, copy=True)
@@ -748,13 +933,9 @@ def quantized_append_reference(
     if zero_point_v_out is not None and spec_v_out.zero_point_value_id is not None:
         add_output(spec_v_out.zero_point_value_id, zero_point_v_out, "zero_point_v")
 
-    dequantized_k = dequantize(cache_k_out, spec_k_out, values=values_out)
-    dequantized_v = dequantize(cache_v_out, spec_v_out, values=values_out)
     return QuantizedAppendResult(
         cache_k_out=cache_k_out,
         cache_v_out=cache_v_out,
-        dequantized_k=dequantized_k,
-        dequantized_v=dequantized_v,
         spec_k_out=spec_k_out,
         spec_v_out=spec_v_out,
         scale_k_out=scale_k_out,
