@@ -20,11 +20,15 @@ Reading tensor *payloads* requires numpy, but that lives in
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from inferref.quantization.dependencies import DependencyClosure
 
 from inferref.ir.graph import Graph
 from inferref.ir.manifest import Manifest
@@ -69,6 +73,15 @@ class TracePackage:
 
     #: Directory this package was loaded from, if any.
     root: Path | None = None
+
+    #: Cached SHA-256 digests of ``(manifest.json, graph.json)`` and the
+    #: corresponding validated quantization closure from ``load`` / ``save``.
+    _metadata_validation_digests: tuple[str, str] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _quantization_closure: DependencyClosure | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     # -- lookup -----------------------------------------------------------
 
@@ -120,7 +133,7 @@ class TracePackage:
         """Write the package to ``root`` (creating it if needed)."""
         from inferref.quantization.artifacts import validate_trace_metadata
 
-        validate_trace_metadata(self)
+        closure = validate_trace_metadata(self)
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)
         root = root.resolve()
@@ -139,8 +152,10 @@ class TracePackage:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, destination)
                 copied.add(payload)
-        _write_json(_metadata_path(root, MANIFEST_FILE), self.manifest.to_dict())
-        _write_json(_metadata_path(root, GRAPH_FILE), self.graph.to_dict())
+        manifest_path = _metadata_path(root, MANIFEST_FILE)
+        graph_path = _metadata_path(root, GRAPH_FILE)
+        _write_json(manifest_path, self.manifest.to_dict())
+        _write_json(graph_path, self.graph.to_dict())
         _write_json(
             _metadata_path(root, MODULES_FILE),
             {"modules": [m.to_dict() for m in self.modules]},
@@ -159,6 +174,11 @@ class TracePackage:
         )
         (root / TENSORS_DIR).mkdir(exist_ok=True)
         self.root = root
+        self._quantization_closure = closure
+        self._metadata_validation_digests = (
+            hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+            hashlib.sha256(graph_path.read_bytes()).hexdigest(),
+        )
         return root
 
     def save_regions(self) -> None:
@@ -184,12 +204,16 @@ class TracePackage:
         manifest_path = _metadata_path(root, MANIFEST_FILE)
         if not manifest_path.is_file():
             raise FileNotFoundError(f"missing {MANIFEST_FILE} in {root}")
-        manifest = Manifest.from_dict(_read_json(manifest_path))
+        manifest_bytes = manifest_path.read_bytes()
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+        manifest = Manifest.from_dict(json.loads(manifest_bytes.decode("utf-8")))
 
         graph_path = _metadata_path(root, GRAPH_FILE)
         if not graph_path.is_file():
             raise FileNotFoundError(f"missing {GRAPH_FILE} in {root}")
-        graph = Graph.from_dict(_read_json(graph_path))
+        graph_bytes = graph_path.read_bytes()
+        graph_sha = hashlib.sha256(graph_bytes).hexdigest()
+        graph = Graph.from_dict(json.loads(graph_bytes.decode("utf-8")))
 
         def _optional(name: str, key: str, record_cls: Any) -> list[Any]:
             path = _metadata_path(root, name)
@@ -208,7 +232,8 @@ class TracePackage:
         )
         from inferref.quantization.artifacts import validate_trace_metadata
 
-        validate_trace_metadata(package)
+        package._quantization_closure = validate_trace_metadata(package)
+        package._metadata_validation_digests = (manifest_sha, graph_sha)
         return package
 
 

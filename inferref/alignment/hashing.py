@@ -22,11 +22,14 @@ import json
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from inferref.ir.paths import PathBoundaryError, resolve_contained_path
+
+if TYPE_CHECKING:
+    from inferref.ir.package import TracePackage
 
 BINARY_FINGERPRINT_FORMAT = "inferref-binary-fingerprint/v1"
 _BINARY_HASH_CACHE_MAX_ENTRIES = 1024
@@ -207,7 +210,57 @@ def canonical_tree_sha256(path: str | Path) -> str:
     return tree_sha256(path)
 
 
-def trace_metadata_manifest(path: str | Path) -> list[dict[str, Any]]:
+def _read_regular_file_bytes(candidate: Path) -> bytes:
+    """Read raw bytes of an already lstat-validated regular file."""
+
+    try:
+        return candidate.read_bytes()
+    except OSError as exc:
+        raise HashingError(f"cannot read file {candidate}: {exc}") from exc
+
+
+def _resolve_trace_payload_path(root: Path, relative: str) -> Path:
+    """Resolve a trace payload path inside ``root``, matching TracePackage."""
+
+    try:
+        return resolve_contained_path(root, relative, kind="trace payload path")
+    except PathBoundaryError as exc:
+        raise ValueError(f"payload path escapes trace package: {relative}") from exc
+
+
+def _hash_quantization_payloads(
+    root: Path, relative_payloads: Iterable[str]
+) -> list[dict[str, Any]]:
+    """Validate and hash live quantization payload files under ``root``."""
+
+    payloads: set[str] = set()
+    for relative in relative_payloads:
+        candidate = root / relative
+        # Reject internal symlinks too, before resolve erases them.
+        _resolve_trace_payload_path(root, relative)
+        for part in (candidate, *candidate.parents):
+            if part == root:
+                break
+            if part.is_symlink() or getattr(part, "is_junction", lambda: False)():
+                raise HashingError(f"refusing to hash linked quantization payload: {part}")
+        payloads.add(relative)
+    entries: list[dict[str, Any]] = []
+    for relative in sorted(payloads):
+        candidate = _resolve_trace_payload_path(root, relative)
+        entries.append(
+            {
+                "path": relative,
+                "kind": "file",
+                "size": candidate.stat().st_size,
+                "sha256": sha256_file(candidate),
+            }
+        )
+    return entries
+
+
+def trace_metadata_manifest(
+    path: str | Path, *, package: TracePackage | None = None
+) -> list[dict[str, Any]]:
     """Return the content manifest for Trace IR metadata files.
 
     Plain trace payloads are excluded; quantized traces additionally bind code
@@ -228,6 +281,10 @@ def trace_metadata_manifest(path: str | Path) -> list[dict[str, Any]]:
         "storages.json",
     )
     entries: list[dict[str, Any]] = []
+    manifest_bytes: bytes | None = None
+    graph_bytes: bytes | None = None
+    manifest_sha: str | None = None
+    graph_sha: str | None = None
     for name in names:
         candidate = root / name
         try:
@@ -242,47 +299,99 @@ def trace_metadata_manifest(path: str | Path) -> list[dict[str, Any]]:
             raise HashingError(f"refusing to hash symlink trace metadata: {candidate}")
         if not _is_regular_stat(stat):
             raise HashingError(f"trace metadata is not a regular file: {candidate}")
+        if name == "manifest.json":
+            manifest_bytes = _read_regular_file_bytes(candidate)
+            digest = hashlib.sha256(manifest_bytes).hexdigest()
+            manifest_sha = digest
+        elif name == "graph.json":
+            graph_bytes = _read_regular_file_bytes(candidate)
+            digest = hashlib.sha256(graph_bytes).hexdigest()
+            graph_sha = digest
+        else:
+            digest = sha256_file(candidate)
         entries.append(
             {
                 "path": name,
                 "kind": "file",
                 "size": stat.st_size,
-                "sha256": sha256_file(candidate),
+                "sha256": digest,
             }
         )
+
+    assert manifest_bytes is not None and graph_bytes is not None
+    assert manifest_sha is not None and graph_sha is not None
+
     # Quantized graph semantics depend on code AND parameter bytes, even if
     # metadata is unchanged. Bind these before session reuse is considered.
-    from inferref.ir.package import TracePackage
-    from inferref.quantization.artifacts import validate_trace_metadata
+    cached_digests = (
+        getattr(package, "_metadata_validation_digests", None)
+        if package is not None
+        else None
+    )
+    if package is not None and cached_digests == (manifest_sha, graph_sha):
+        closure = getattr(package, "_quantization_closure", None)
+        if closure:
+            relative_payloads: list[str] = []
+            for value_id in (*closure.quantized_ids, *closure.parameter_ids):
+                value = package.graph.value(value_id)
+                if value.capture.mode == "full" and value.capture.payload:
+                    relative_payloads.append(value.capture.payload)
+            entries.extend(_hash_quantization_payloads(root, relative_payloads))
+        return entries
 
-    package = TracePackage.load(root)
-    closure = validate_trace_metadata(package)
-    if closure:
-        payloads = set()
-        for value_id in (*closure.quantized_ids, *closure.parameter_ids):
-            value = package.graph.value(value_id)
-            if value.capture.mode == "full" and value.capture.payload:
-                relative = value.capture.payload
-                candidate = root / relative
-                # Reject internal symlinks too, before resolve erases them.
-                package.tensor_payload_path(relative)
-                for part in (candidate, *candidate.parents):
-                    if part == root:
-                        break
-                    if part.is_symlink() or getattr(part, "is_junction", lambda: False)():
-                        raise HashingError(f"refusing to hash linked quantization payload: {part}")
-                payloads.add(relative)
-        for relative in sorted(payloads):
-            candidate = package.tensor_payload_path(relative)
-            entries.append({"path": relative, "kind": "file", "size": candidate.stat().st_size,
-                            "sha256": sha256_file(candidate)})
+    # Direct JSON inspection: validate format version and scan graph value
+    # dicts without constructing full IR dataclasses or calling TracePackage.load.
+    from inferref.ir.version import (
+        FORMAT,
+        FORMAT_VERSION,
+        QUANTIZED_FORMAT_VERSION,
+        check_format_version,
+    )
+
+    manifest_data = json.loads(manifest_bytes.decode("utf-8"))
+    if not isinstance(manifest_data, Mapping):
+        raise HashingError("trace manifest.json must be a JSON object")
+    fmt = manifest_data.get("format", FORMAT)
+    version = manifest_data.get("format_version", FORMAT_VERSION)
+    check_format_version(fmt, version)
+
+    if b"quantization" not in graph_bytes and b"\\u" not in graph_bytes:
+        return entries
+
+    graph_data = json.loads(graph_bytes.decode("utf-8"))
+    if not isinstance(graph_data, Mapping):
+        raise HashingError("trace graph.json must be a JSON object")
+    raw_values = graph_data.get("values", ())
+    if any(isinstance(record, Mapping) and "quantization" in record for record in raw_values):
+        from inferref.quantization.artifacts import validate_registry
+        from inferref.quantization.spec import QuantizationError
+
+        if version != QUANTIZED_FORMAT_VERSION:
+            raise QuantizationError(
+                "embedded quantization requires trace format_version 1.0"
+            )
+        closure = validate_registry(raw_values)
+        if closure:
+            values_by_id = {record["id"]: record for record in raw_values}
+            relative_payloads = []
+            for value_id in (*closure.quantized_ids, *closure.parameter_ids):
+                capture = values_by_id[value_id].get("capture")
+                if (
+                    isinstance(capture, Mapping)
+                    and capture.get("mode") == "full"
+                    and capture.get("payload")
+                ):
+                    relative_payloads.append(capture["payload"])
+            entries.extend(_hash_quantization_payloads(root, relative_payloads))
     return entries
 
 
-def trace_metadata_sha256(path: str | Path) -> str:
+def trace_metadata_sha256(
+    path: str | Path, *, package: TracePackage | None = None
+) -> str:
     """Hash the graph/manifest metadata of one Trace IR package."""
 
-    return canonical_json_sha256(trace_metadata_manifest(path))
+    return canonical_json_sha256(trace_metadata_manifest(path, package=package))
 
 
 def _adapter_public_record(adapter: Any) -> Mapping[str, Any]:
