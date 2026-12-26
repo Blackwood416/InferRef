@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -289,17 +290,80 @@ def test_stdout_flood_hits_hard_limit_without_unbounded_capture(tmp_path: Path) 
     )
 
 
+def _wait_for_process_exit(pid: int, timeout: float = 2.5) -> bool:
+    """Return True as soon as *pid* has exited, or False if still alive at *timeout*."""
+
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        synchronize = 0x00100000
+        wait_object_0 = 0x00000000
+        error_invalid_parameter = 87
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(synchronize, False, pid)
+        if not handle:
+            err = ctypes.get_last_error()
+            if err == error_invalid_parameter:
+                return True
+            raise ctypes.WinError(err)
+        try:
+            result = kernel32.WaitForSingleObject(handle, int(timeout * 1000))
+            return bool(result == wait_object_0)
+        finally:
+            kernel32.CloseHandle(handle)
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass
+        time.sleep(0.01)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
 def test_timeout_terminates_descendant_process(tmp_path: Path) -> None:
     testcase = _make_testcase(tmp_path / "testcase")
+    pid_file = tmp_path / "descendant.pid"
     marker = tmp_path / "descendant-survived"
     script = tmp_path / "spawn_child.py"
     script.write_text(
-        """import subprocess, sys, time
-marker = sys.argv[3]
-code = ("import pathlib,sys,time; time.sleep(1.5); "
-        "pathlib.Path(sys.argv[1]).write_text('alive')")
-subprocess.Popen([sys.executable, "-c", code, marker],
-                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        """import pathlib, subprocess, sys, time
+pid_file = pathlib.Path(sys.argv[3])
+marker = sys.argv[4]
+code = (
+    "import os, pathlib, sys, time; "
+    "pid_path = pathlib.Path(sys.argv[1]); "
+    "tmp = pid_path.with_suffix('.tmp'); "
+    "tmp.write_text(str(os.getpid()), encoding='utf-8'); "
+    "os.replace(tmp, pid_path); "
+    "time.sleep(60); "
+    "pathlib.Path(sys.argv[2]).write_text('alive', encoding='utf-8')"
+)
+subprocess.Popen(
+    [sys.executable, "-c", code, str(pid_file), marker],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+while not pid_file.exists():
+    time.sleep(0.01)
 time.sleep(60)
 """,
         encoding="utf-8",
@@ -312,34 +376,49 @@ time.sleep(60)
             str(script),
             "{testcase}",
             "{output}",
+            str(pid_file),
             str(marker),
         ],
-        timeout_seconds=0.25,
+        timeout_seconds=0.5,
     )
 
     response = run_engine(testcase, adapter, tmp_path / "runs")
-    deadline = time.monotonic() + 2.5
-    while time.monotonic() < deadline and not marker.exists():
-        time.sleep(0.05)
 
     assert response.status == "error"
     assert response.data["status"] == "timeout"
+    assert pid_file.is_file(), "descendant process did not start before timeout"
+    descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    assert _wait_for_process_exit(descendant_pid), "descendant process survived timeout"
     assert not marker.exists()
 
 
 def test_normal_exit_also_cleans_up_descendants(tmp_path: Path) -> None:
     testcase = _make_testcase(tmp_path / "testcase")
+    pid_file = tmp_path / "detached-descendant.pid"
     marker = tmp_path / "detached-descendant-survived"
     script = tmp_path / "exit_with_child.py"
     script.write_text(
-        """import json, pathlib, subprocess, sys
+        """import json, pathlib, subprocess, sys, time
 import numpy as np
 from inferref.tensor import codec
-marker = sys.argv[3]
-code = ("import pathlib,sys,time; time.sleep(1.5); "
-        "pathlib.Path(sys.argv[1]).write_text('alive')")
-subprocess.Popen([sys.executable, "-c", code, marker],
-                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+pid_file = pathlib.Path(sys.argv[3])
+marker = sys.argv[4]
+code = (
+    "import os, pathlib, sys, time; "
+    "pid_path = pathlib.Path(sys.argv[1]); "
+    "tmp = pid_path.with_suffix('.tmp'); "
+    "tmp.write_text(str(os.getpid()), encoding='utf-8'); "
+    "os.replace(tmp, pid_path); "
+    "time.sleep(60); "
+    "pathlib.Path(sys.argv[2]).write_text('alive', encoding='utf-8')"
+)
+subprocess.Popen(
+    [sys.executable, "-c", code, str(pid_file), marker],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+while not pid_file.exists():
+    time.sleep(0.01)
 testcase = pathlib.Path(sys.argv[1])
 output = pathlib.Path(sys.argv[2])
 manifest = json.loads((testcase / "testcase.json").read_text())
@@ -356,16 +435,17 @@ codec.write_array(output / "out.irtensor", np.asarray(value + 1, dtype=np.float3
             str(script),
             "{testcase}",
             "{output}",
+            str(pid_file),
             str(marker),
         ],
     )
 
     response = run_engine(testcase, adapter, tmp_path / "runs")
-    deadline = time.monotonic() + 2.5
-    while time.monotonic() < deadline and not marker.exists():
-        time.sleep(0.05)
 
     assert response.status == "pass"
+    assert pid_file.is_file(), "descendant process did not start before exit"
+    descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    assert _wait_for_process_exit(descendant_pid), "descendant process survived exit"
     assert not marker.exists()
     expected_strategy = (
         "windows_job_object" if sys.platform == "win32" else "posix_process_group"

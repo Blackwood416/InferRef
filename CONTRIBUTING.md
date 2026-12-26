@@ -10,7 +10,7 @@ credentials, private model weights, and proprietary trace payloads before sharin
 ```bash
 git clone https://github.com/Blackwood416/InferRef.git
 cd InferRef
-uv venv
+uv venv --seed
 uv pip install -e ".[dev]"
 uv run --no-sync python -m pytest tests/core
 ```
