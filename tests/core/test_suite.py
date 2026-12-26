@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import json
 import shutil
 from pathlib import Path
@@ -639,3 +640,110 @@ def test_report_requires_html_extension(tmp_path: Path) -> None:
     assert (tmp_path / "report.json").is_file()
     assert rendered["html"] == str((tmp_path / "report.html").resolve())
     assert rendered["json"] == str((tmp_path / "report.json").resolve())
+
+
+def test_suite_report_escapes_all_dynamic_html_values(tmp_path: Path) -> None:
+    markers = {
+        "suite_name": '<b data-x="suite">suite</b>',
+        "adapter_id": '<span id="aid">aid</span>',
+        "adapter_name": '<i class="aname">aname</i>',
+        "case_id": '<em data-k="cid">cid</em>',
+        "tag": '<u data-t="tag">tag</u>',
+        "step_id": '<mark data-step="id">step-0</mark>',
+        "step_status": '<s data-step="status">bad-status</s>',
+        "counts_pass": '<span data-c="pass">1</span>',
+        "counts_total": '<span data-c="total">2</span>',
+    }
+    suite_run = {
+        "format": "inferref-suite-run",
+        "format_version": "0.3",
+        "status": "fail",
+        "accepted": False,
+        "suite": {"name": markers["suite_name"]},
+        "adapters": [
+            {"id": markers["adapter_id"], "name": markers["adapter_name"]},
+        ],
+        "counts": {
+            "pass": markers["counts_pass"],
+            "total": markers["counts_total"],
+        },
+        "cases": [
+            {
+                "id": markers["case_id"],
+                "tags": [markers["tag"], 42, None],
+                "results": [
+                    {
+                        "adapter_id": markers["adapter_id"],
+                        "status": "fail",
+                        "run": {
+                            "format": "inferref-scenario-run",
+                            "duration_ms": 12.5,
+                            "steps": [
+                                {
+                                    "id": markers["step_id"],
+                                    "status": markers["step_status"],
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+    output = tmp_path / "report.html"
+    render_suite_report(suite_run, output)
+
+    rendered_html = output.read_text(encoding="utf-8")
+    for marker in markers.values():
+        assert marker not in rendered_html
+        assert html.escape(marker, quote=True) in rendered_html
+
+    # Valid <br> separators between details entries remain intact.
+    assert "<br>" in rendered_html
+    assert "42, None" in rendered_html
+
+    # JSON sidecar must remain unchanged and unescaped.
+    sidecar = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar["counts"]["pass"] == markers["counts_pass"]
+    assert sidecar["counts"]["total"] == markers["counts_total"]
+    cell = sidecar["matrix"][0]["engines"][markers["adapter_id"]]
+    assert cell["first_failed_step"] == markers["step_id"]
+    assert markers["step_status"] in cell["step_counts"]
+
+
+def test_suite_report_handles_non_string_json_values(tmp_path: Path) -> None:
+    suite_run = {
+        "format": "inferref-suite-run",
+        "format_version": "0.3",
+        "status": "pass",
+        "accepted": True,
+        "suite": {"name": 123},
+        "adapters": [{"id": 1, "name": 2}],
+        "counts": None,
+        "cases": [
+            {
+                "id": 99,
+                "tags": [10, None, "ok"],
+                "results": [
+                    {
+                        "adapter_id": 1,
+                        "status": "pass",
+                        "run": {
+                            "format": "inferref-scenario-run",
+                            "steps": [{"id": 0, "status": "fail"}],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+    output = tmp_path / "nonstring.html"
+    render_suite_report(suite_run, output)
+    rendered_html = output.read_text(encoding="utf-8")
+    assert "<h1>123</h1>" in rendered_html
+    assert "0/0 cells passed" in rendered_html
+    assert "<th>2<small>1</small></th>" in rendered_html
+    assert "<th>99<small>10, None, ok</small></th>" in rendered_html
+    assert "first failed step: 0" in rendered_html
