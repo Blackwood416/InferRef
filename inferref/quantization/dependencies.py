@@ -6,7 +6,7 @@ version, read payloads, or replace numerical parameter validation.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 
 from inferref.quantization.spec import QuantizationError, QuantizationSpec, _integer
@@ -21,30 +21,18 @@ class DependencyClosure:
     quantized_ids: tuple[int, ...]
 
 
-def quantization_dependencies(
-    roots: Iterable[int], *, specs: Mapping[int, QuantizationSpec], available_ids: Iterable[int],
+def project_quantization_dependencies(
+    roots: Iterable[int],
+    *,
+    specs: Mapping[int, QuantizationSpec],
+    available: Collection[int],
 ) -> DependencyClosure:
-    """Project selected roots and their quantization dependencies, failing closed.
+    """Run iterative DFS over ``roots`` using pre-validated ``available`` and ``specs``.
 
-    IDs must be unique in the available-value registry. Repeated roots are
-    harmless. Shared parameters appear once, including parameters already in
-    the root set. Cycles are diagnosed before rejecting nested quantization;
-    iterative traversal avoids Python recursion limits on malformed chains.
-    Unselected relationships are not traversed (validate all roots to validate
-    an entire registry). This function never mutates its arguments.
+    Callers are responsible for ensuring ``available`` contains unique valid
+    integer IDs and ``specs`` maps a subset of ``available`` to validated
+    :class:`QuantizationSpec` instances. Complexity is O(|roots| + |reachable|).
     """
-    available: set[int] = set()
-    for value_id in available_ids:
-        _integer(value_id, "available value ID")
-        if value_id in available:
-            raise QuantizationError(f"duplicate value ID {value_id}")
-        available.add(value_id)
-    for value_id, spec in specs.items():
-        _integer(value_id, "quantized value ID")
-        if value_id not in available:
-            raise QuantizationError(f"quantized value ID {value_id} is absent from the registry")
-        if not isinstance(spec, QuantizationSpec):
-            raise QuantizationError(f"value ID {value_id} requires a validated QuantizationSpec")
     selected: set[int] = set()
     for value_id in roots:
         _integer(value_id, "root value ID")
@@ -73,11 +61,38 @@ def quantization_dependencies(
             if spec is not None:
                 parameters.update(spec.dependencies)
                 stack.extend((dependency, False) for dependency in reversed(spec.dependencies))
-    nested = parameters.intersection(specs)
+    nested = [value_id for value_id in parameters if value_id in specs]
     if nested:
         raise QuantizationError(f"nested quantized parameters are unsupported: {sorted(nested)}")
     return DependencyClosure(
         value_ids=tuple(sorted(state)),
         parameter_ids=tuple(sorted(parameters)),
-        quantized_ids=tuple(sorted(set(state).intersection(specs))),
+        quantized_ids=tuple(sorted(value_id for value_id in state if value_id in specs)),
     )
+
+
+def quantization_dependencies(
+    roots: Iterable[int], *, specs: Mapping[int, QuantizationSpec], available_ids: Iterable[int],
+) -> DependencyClosure:
+    """Project selected roots and their quantization dependencies, failing closed.
+
+    IDs must be unique in the available-value registry. Repeated roots are
+    harmless. Shared parameters appear once, including parameters already in
+    the root set. Cycles are diagnosed before rejecting nested quantization;
+    iterative traversal avoids Python recursion limits on malformed chains.
+    Unselected relationships are not traversed (validate all roots to validate
+    an entire registry). This function never mutates its arguments.
+    """
+    available: set[int] = set()
+    for value_id in available_ids:
+        _integer(value_id, "available value ID")
+        if value_id in available:
+            raise QuantizationError(f"duplicate value ID {value_id}")
+        available.add(value_id)
+    for value_id, spec in specs.items():
+        _integer(value_id, "quantized value ID")
+        if value_id not in available:
+            raise QuantizationError(f"quantized value ID {value_id} is absent from the registry")
+        if not isinstance(spec, QuantizationSpec):
+            raise QuantizationError(f"value ID {value_id} requires a validated QuantizationSpec")
+    return project_quantization_dependencies(roots, specs=specs, available=available)

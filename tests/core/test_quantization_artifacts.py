@@ -989,3 +989,240 @@ def test_compare_testcase_quantized_error_and_missing_paths(
     assert report.comparisons[0].status == "error"
     assert report.comparisons[0].comparison_domain == "dequantized_reference_vs_float32_output"
 
+
+def test_quantization_registry_validation_and_immutability(tmp_path: Path) -> None:
+    from inferref.ir.tensor_value import TensorValueRecord
+    from inferref.quantization.artifacts import QuantizationRegistry
+    from inferref.quantization.spec import QuantizationSpec
+
+    package = trace(tmp_path)
+    registry = QuantizationRegistry.from_values(package.graph.values)
+    assert registry.has_quantization is True
+    assert 1 in registry.specs
+
+    # Immutability: frozen dataclass + MappingProxyType views.
+    with pytest.raises((AttributeError, TypeError)):
+        registry._specs = {}  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        registry.specs[99] = package.graph.value(1).quantization  # type: ignore[index]
+
+    # Embedded quantization smuggled via unknown fields must be rejected.
+    smuggled = TensorValueRecord(id=50, dtype="int8", shape=(2, 3))
+    smuggled.unknown["quantization"] = {"scheme": "affine-int8/v1"}
+    with pytest.raises(QuantizationError, match="embedded quantization"):
+        QuantizationRegistry.from_values([*package.graph.values, smuggled])
+
+    # Non-QuantizationSpec descriptor must be rejected.
+    bad_spec = TensorValueRecord(id=51, dtype="int8", shape=(2, 3), quantization={"scheme": "affine-int8/v1"})  # type: ignore[arg-type]
+    with pytest.raises(QuantizationError, match="typed QuantizationSpec"):
+        QuantizationRegistry.from_values([*package.graph.values, bad_spec])
+
+    # Invalid ID types / negative IDs and duplicate IDs must be rejected.
+    for bad_id in (-1, True, "5"):
+        bad_rec = TensorValueRecord(id=bad_id, dtype="float32", shape=(2,))  # type: ignore[arg-type]
+        with pytest.raises(QuantizationError, match="available value ID"):
+            QuantizationRegistry.from_values([bad_rec])
+
+    with pytest.raises(QuantizationError, match="duplicate value ID 10"):
+        QuantizationRegistry.from_values([*package.graph.values, package.graph.value(10)])
+
+    # Unselected invalid quantized values do not fail unrelated closures.
+    extra_scale = TensorValueRecord(id=20, dtype="float32", shape=(99,))
+    extra_q = TensorValueRecord(
+        id=21,
+        dtype="int8",
+        shape=(2, 3),
+        quantization=QuantizationSpec(logical_shape=(2, 3), scale_value_id=20),
+    )
+    reg_with_bad = QuantizationRegistry.from_values([*package.graph.values, extra_scale, extra_q])
+    assert reg_with_bad.closure([0, 1, 2]).quantized_ids == (1,)
+    with pytest.raises(QuantizationError, match="parameter 20"):
+        reg_with_bad.closure([21])
+
+
+def test_quantization_registry_memoizes_per_value_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inferref.quantization.artifacts as artifacts_mod
+
+    package = trace(tmp_path)
+    registry = artifacts_mod.QuantizationRegistry.from_values(package.graph.values)
+    calls: list[int] = []
+    original = artifacts_mod._validate_quantized_value
+
+    def spy(value_id, value_dtype, value_shape, spec, lookup_dtype_shape):
+        calls.append(value_id)
+        return original(value_id, value_dtype, value_shape, spec, lookup_dtype_shape)
+
+    monkeypatch.setattr(artifacts_mod, "_validate_quantized_value", spy)
+    first = registry.closure([0, 1, 2])
+    second = registry.closure([1, 2])
+    assert first.quantized_ids == (1,)
+    assert second.quantized_ids == (1,)
+    assert calls == [1]
+
+    # Failures must not be memoized.
+    package.graph.value(10).shape = (1,)
+    bad_registry = artifacts_mod.QuantizationRegistry.from_values(package.graph.values)
+    with pytest.raises(QuantizationError, match="parameter 10"):
+        bad_registry.closure([1])
+    with pytest.raises(QuantizationError, match="parameter 10"):
+        bad_registry.closure([1])
+
+
+def _multi_boundary_quantized_trace(root: Path, num_ops: int = 6) -> TracePackage:
+    from inferref.ir.graph import Graph
+    from inferref.ir.manifest import Manifest
+    from inferref.ir.module import ModuleRecord
+    from inferref.ir.operator import OperatorRecord
+    from inferref.ir.tensor_value import CaptureInfo, TensorValueRecord
+    from inferref.ir.values import TensorRef
+    from inferref.quantization import QuantizationSpec
+
+    root.mkdir(parents=True, exist_ok=True)
+    x_arr = np.array([[1.0, 2.0, 3.0]], dtype=np.float32)
+    w_arr = np.array([[2, 4, 6], [-2, 0, 2], [1, -1, 2]], dtype=np.int8)
+    s_arr = np.array([0.5, 1.0, 0.25], dtype=np.float32)
+    codec.write_array(root / "tensors/act.irtensor", x_arr)
+    codec.write_array(root / "tensors/w.irtensor", w_arr, dtype="int8")
+    codec.write_array(root / "tensors/s.irtensor", s_arr)
+
+    modules = [
+        ModuleRecord(id=0, path="model", type="Model", parent_id=None),
+        ModuleRecord(id=1, path="model.block0", type="Block", parent_id=0),
+        ModuleRecord(id=2, path="model.block1", type="Block", parent_id=0),
+    ]
+    values = [
+        TensorValueRecord(
+            id=0,
+            dtype="float32",
+            shape=x_arr.shape,
+            stride=codec.contiguous_stride(x_arr.shape),
+            consumers=(0,),
+            role="input",
+            capture=CaptureInfo(mode="full", payload="tensors/act.irtensor"),
+        )
+    ]
+    operators = []
+    prev_act = 0
+    next_id = 1
+    for idx in range(num_ops):
+        w_id, s_id, out_id = next_id, next_id + 1, next_id + 2
+        next_id += 3
+        spec = QuantizationSpec(
+            logical_shape=w_arr.shape,
+            scale_value_id=s_id,
+            scheme="affine-int8/v1",
+            storage_dtype="int8",
+            granularity="per_axis",
+            axis=0,
+        )
+        values.extend(
+            [
+                TensorValueRecord(
+                    id=s_id,
+                    dtype="float32",
+                    shape=s_arr.shape,
+                    stride=codec.contiguous_stride(s_arr.shape),
+                    role="parameter",
+                    capture=CaptureInfo(mode="full", payload="tensors/s.irtensor"),
+                ),
+                TensorValueRecord(
+                    id=w_id,
+                    dtype="int8",
+                    shape=w_arr.shape,
+                    stride=codec.contiguous_stride(w_arr.shape),
+                    consumers=(idx,),
+                    role="parameter",
+                    quantization=spec,
+                    capture=CaptureInfo(mode="full", payload="tensors/w.irtensor"),
+                ),
+                TensorValueRecord(
+                    id=out_id,
+                    dtype="float32",
+                    shape=x_arr.shape,
+                    stride=codec.contiguous_stride(x_arr.shape),
+                    producer=idx,
+                    consumers=(idx + 1,) if idx + 1 < num_ops else (),
+                    role="output" if idx + 1 == num_ops else "activation",
+                    capture=CaptureInfo(mode="full", payload="tensors/act.irtensor"),
+                ),
+            ]
+        )
+        mod_id = 1 if idx < num_ops // 2 else 2
+        operators.append(
+            OperatorRecord(
+                id=idx,
+                execution_index=idx,
+                namespace="inferref",
+                op="linear_affine_int8",
+                module_stack=(0, mod_id),
+                positional_args=(TensorRef(prev_act), TensorRef(w_id)),
+                result=TensorRef(out_id),
+            )
+        )
+        prev_act = out_id
+
+    graph = Graph(values=values, operators=operators)
+    return TracePackage(manifest=Manifest(format_version="1.0"), graph=graph, modules=modules, root=root)
+
+
+def test_plan_alignment_prebuilds_registry_without_to_dict_or_validate_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inferref.quantization.artifacts as artifacts_mod
+    from inferref.ir.tensor_value import TensorValueRecord
+
+    package = _multi_boundary_quantized_trace(tmp_path / "multi")
+    engine = adapter()
+
+    def forbid_to_dict(self):
+        raise AssertionError("TensorValueRecord.to_dict must not be called during plan_alignment")
+
+    def forbid_validate_registry(*args, **kwargs):
+        raise AssertionError("validate_registry must not be called during plan_alignment")
+
+    build_count = 0
+    orig_from_values = artifacts_mod.QuantizationRegistry.from_values
+
+    def tracked_from_values(values):
+        nonlocal build_count
+        build_count += 1
+        return orig_from_values(values)
+
+    monkeypatch.setattr(TensorValueRecord, "to_dict", forbid_to_dict)
+    monkeypatch.setattr(artifacts_mod, "validate_registry", forbid_validate_registry)
+    monkeypatch.setattr(artifacts_mod.QuantizationRegistry, "from_values", staticmethod(tracked_from_values))
+
+    plan = plan_alignment(package, adapter=engine)
+    assert build_count == 1
+    assert len(plan.candidates) > 1
+    assert all(c.runnability.eligible for c in plan.candidates)
+
+    # Standalone boundary_requirements also skips to_dict and validate_registry.
+    assert plan.inventory is not None
+    req = boundary_requirements(package, plan.inventory.boundaries[0])
+    assert "quantization/affine-int8/v1/per_axis" in req["features"]
+    assert build_count == 2
+
+
+def test_plan_alignment_observes_in_memory_value_mutations(tmp_path: Path) -> None:
+    package = trace(tmp_path)
+    engine = adapter()
+
+    first = plan_alignment(package, adapter=engine)
+    assert first.candidates
+    assert all(c.runnability.eligible for c in first.candidates)
+
+    # Mutating parameter capture in memory must be observed immediately (no stale cache).
+    package.graph.value(10).capture.mode = "metadata"
+    package.graph.value(10).capture.payload = None
+    blocked = plan_alignment(package, adapter=engine)
+    assert all(c.runnability.status == "blocked" and c.runnability.basis == "source" for c in blocked.candidates)
+
+    # Mutating parameter shape in memory must fail closed with QuantizationError.
+    package.graph.value(10).shape = (1,)
+    with pytest.raises(QuantizationError, match="parameter 10"):
+        plan_alignment(package, adapter=engine)
+
+

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any
 
 from inferref.quantization.dependencies import (
     DependencyClosure,
+    project_quantization_dependencies,
     quantization_dependencies,
 )
 from inferref.quantization.spec import (
@@ -117,6 +120,86 @@ def _validate_quantized_record(
             dtype, shape = "float32", (length,)
         if param_dtype != dtype or not _shape_matches(param_shape, shape):
             raise QuantizationError(f"parameter {parameter_id}: expected {dtype} {shape}")
+
+
+_validate_quantized_value = _validate_quantized_record
+
+
+@dataclass(frozen=True)
+class QuantizationRegistry:
+    """Immutable, pre-indexed quantization metadata for a graph's values.
+
+    Built once in O(V) directly from ``graph.values`` without dict
+    serialization. Subsequent :meth:`closure` calls run DFS over only the
+    requested roots and memoize per-quantized-value dtype/shape checks.
+    """
+
+    _entries: Mapping[int, tuple[Any, tuple[Any, ...] | None]]
+    _specs: Mapping[int, QuantizationSpec]
+    _validated: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
+
+    @classmethod
+    def from_values(cls, values: Iterable[Any]) -> QuantizationRegistry:
+        """Build a validated registry in one O(V) pass over ``TensorValueRecord``s."""
+        entries: dict[int, tuple[Any, tuple[Any, ...] | None]] = {}
+        specs: dict[int, QuantizationSpec] = {}
+        for value in values:
+            reject_embedded_quantization(value.unknown)
+            value_id = value.id
+            _integer(value_id, "available value ID")
+            if value_id in entries:
+                raise QuantizationError(f"duplicate value ID {value_id}")
+            if value.quantization is not None:
+                if not isinstance(value.quantization, QuantizationSpec):
+                    raise QuantizationError("quantization must be a typed QuantizationSpec")
+                specs[value_id] = value.quantization
+            shape = value.shape
+            if isinstance(shape, tuple):
+                shape_tuple: tuple[Any, ...] | None = shape
+            elif isinstance(shape, list):
+                shape_tuple = tuple(shape)
+            else:
+                shape_tuple = None
+            entries[value_id] = (value.dtype, shape_tuple)
+        return cls(
+            _entries=MappingProxyType(entries),
+            _specs=MappingProxyType(specs),
+        )
+
+    @property
+    def has_quantization(self) -> bool:
+        return bool(self._specs)
+
+    @property
+    def specs(self) -> Mapping[int, QuantizationSpec]:
+        return self._specs
+
+    def _lookup_dtype_shape(self, value_id: int) -> tuple[Any, tuple[Any, ...] | None]:
+        return self._entries[value_id]
+
+    def closure(self, roots: Iterable[int]) -> DependencyClosure:
+        """Compute dependency closure for ``roots`` and validate reachable quantized values."""
+        closure = project_quantization_dependencies(
+            roots,
+            specs=self._specs,
+            available=self._entries,
+        )
+        validated = self._validated
+        entries = self._entries
+        specs = self._specs
+        for value_id in closure.quantized_ids:
+            if value_id in validated:
+                continue
+            value_dtype, value_shape = entries[value_id]
+            _validate_quantized_value(
+                value_id,
+                value_dtype,
+                value_shape,
+                specs[value_id],
+                self._lookup_dtype_shape,
+            )
+            validated.add(value_id)
+        return closure
 
 
 def validate_registry(records: list[dict[str, Any]], roots: Iterable[int] | None = None) -> DependencyClosure:

@@ -370,12 +370,15 @@ def _adapter_capabilities(adapter: Any) -> tuple[AdapterCapabilities | None, str
     return None, "adapter capabilities are not an AdapterCapabilities record"
 
 
-def boundary_requirements(
+def _boundary_requirements(
     package: TracePackage,
     boundary: Boundary,
     overrides: Mapping[str, Any] | None = None,
+    *,
+    quantization_registry: Any = None,
+    check_graph_quantization: bool = True,
 ) -> dict[str, Any]:
-    """Derive testcase-like requirements for adapter capability assessment."""
+    """Derive testcase-like requirements using an optional prebuilt quantization registry."""
 
     graph = package.graph
     input_values = [
@@ -383,7 +386,7 @@ def boundary_requirements(
         for value_id in boundary.inputs
         if graph.has_value(value_id)
     ]
-    from inferref.quantization.artifacts import feature, validate_registry
+    from inferref.quantization.artifacts import QuantizationRegistry, feature
 
     value_ids = set(boundary.inputs) | set(boundary.outputs)
     for node_id in boundary.node_ids:
@@ -393,8 +396,11 @@ def boundary_requirements(
             value_ids.update(graph.op_output_value_ids(op))
             for alias in op.effects.aliases:
                 value_ids.update((alias.input_value_id, alias.output_value_id))
-    if any(v.quantization is not None for v in graph.values):
-        closure = validate_registry([v.to_dict() for v in graph.values], value_ids)
+    registry = quantization_registry
+    if registry is None and check_graph_quantization and any(v.quantization is not None for v in graph.values):
+        registry = QuantizationRegistry.from_values(graph.values)
+    if registry is not None and registry.has_quantization:
+        closure = registry.closure(value_ids)
         value_ids.update(closure.value_ids)
     values = [graph.value(value_id) for value_id in value_ids if graph.has_value(value_id)]
     dtypes = sorted({str(value.dtype) for value in values if value.dtype})
@@ -434,6 +440,16 @@ def boundary_requirements(
             result["dtypes"] = sorted(set(result.get("dtypes", ())) | set(dtypes))
             result["max_rank"] = max(result.get("max_rank", 0), max_rank)
     return result
+
+
+def boundary_requirements(
+    package: TracePackage,
+    boundary: Boundary,
+    overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Derive testcase-like requirements for adapter capability assessment."""
+
+    return _boundary_requirements(package, boundary, overrides)
 
 
 def _semantic_annotation(package: TracePackage, node_ids: Iterable[int]) -> Annotation | None:
@@ -616,9 +632,11 @@ def _runnability(
     details: Any,
     adapter: Any,
     requirements: Mapping[str, Any],
+    *,
+    quantization_registry: Any = None,
 ) -> Runnability:
     reasons: list[str] = []
-    from inferref.quantization.artifacts import needs_quantization, validate_registry
+    from inferref.quantization.artifacts import QuantizationRegistry, needs_quantization
 
     if needs_quantization(requirements):
         from inferref.quantization.reference import validate_parameters
@@ -630,7 +648,12 @@ def _runnability(
             for node_id in boundary.node_ids:
                 roots.update(graph.op_input_value_ids(graph.op(node_id)))
                 roots.update(graph.op_output_value_ids(graph.op(node_id)))
-            closure = validate_registry([v.to_dict() for v in graph.values], roots)
+            registry = (
+                quantization_registry
+                if quantization_registry is not None
+                else QuantizationRegistry.from_values(graph.values)
+            )
+            closure = registry.closure(roots)
             parameters = {i: trace_tensor(package, i, dequantize=False) for i in closure.parameter_ids}
             for value_id in closure.quantized_ids:
                 # Intermediate q-values need not carry full code payloads for
@@ -790,6 +813,14 @@ def plan_alignment(
             if probe is not None:
                 binary_probe = inventory.resolve_id(probe)
 
+    from inferref.quantization.artifacts import QuantizationRegistry
+
+    quantization_registry = (
+        QuantizationRegistry.from_values(package.graph.values)
+        if any(v.quantization is not None for v in package.graph.values)
+        else None
+    )
+
     candidates: list[PlanCandidate] = []
     for boundary in inventory.boundaries:
         state = boundary_states.get(boundary.id)
@@ -809,10 +840,23 @@ def plan_alignment(
                         candidate_override = requirements.get(inventory.resolve_id(boundary.id))  # type: ignore[union-attr]
                     if isinstance(candidate_override, Mapping):
                         override = candidate_override
-        req = boundary_requirements(package, boundary, override)
+        req = _boundary_requirements(
+            package,
+            boundary,
+            override,
+            quantization_registry=quantization_registry,
+            check_graph_quantization=False,
+        )
         recommendation = recommendations[boundary.id]
         details = recommendation.details
-        runnable = _runnability(package, boundary, details, adapter, req)
+        runnable = _runnability(
+            package,
+            boundary,
+            details,
+            adapter,
+            req,
+            quantization_registry=quantization_registry,
+        )
         if runnable.status == "unsupported" and not include_unsupported:
             continue
 
