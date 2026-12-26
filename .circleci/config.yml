@@ -136,10 +136,12 @@ commands:
             set -euo pipefail
             case "<< parameters.hf-suite >>" in
               generic-*)
-                python -m pytest tests/frontend/test_semantic_hf.py -q -s
+                python -m pytest tests/frontend/test_semantic_hf.py -q -s --junitxml=test-results/hf/results.xml
+                python .circleci/check_ci.py junit-results test-results/hf/results.xml --min-tests 5 --max-skips 0 --label "<< parameters.hf-suite >>"
                 ;;
               qwen35-*)
-                python -m pytest tests/frontend/test_hf_hybrid_cache.py -q
+                python -m pytest tests/frontend/test_hf_hybrid_cache.py -q --junitxml=test-results/hf/results.xml
+                python .circleci/check_ci.py junit-results test-results/hf/results.xml --min-tests 3 --max-skips 0 --label "<< parameters.hf-suite >>"
                 ;;
               "")
                 ;;
@@ -150,7 +152,10 @@ commands:
             esac
       - run:
           name: Run full suite
-          command: python -m pytest tests -q
+          command: |
+            set -euo pipefail
+            python -m pytest tests -q --junitxml=test-results/frontend/results.xml
+            python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 2550 --max-skips 48 --label frontend-linux
       - run:
           name: Run documented end-to-end loop
           command: |
@@ -189,10 +194,12 @@ commands:
             PY="./.venv/Scripts/python.exe"
             case "<< parameters.hf-suite >>" in
               generic-*)
-                "$PY" -m pytest tests/frontend/test_semantic_hf.py -q -s
+                "$PY" -m pytest tests/frontend/test_semantic_hf.py -q -s --junitxml=test-results/hf/results.xml
+                "$PY" .circleci/check_ci.py junit-results test-results/hf/results.xml --min-tests 5 --max-skips 0 --label "<< parameters.hf-suite >>"
                 ;;
               qwen35-*)
-                "$PY" -m pytest tests/frontend/test_hf_hybrid_cache.py -q
+                "$PY" -m pytest tests/frontend/test_hf_hybrid_cache.py -q --junitxml=test-results/hf/results.xml
+                "$PY" .circleci/check_ci.py junit-results test-results/hf/results.xml --min-tests 3 --max-skips 0 --label "<< parameters.hf-suite >>"
                 ;;
               "")
                 ;;
@@ -204,7 +211,10 @@ commands:
       - run:
           name: Run full suite
           shell: bash.exe
-          command: ./.venv/Scripts/python.exe -m pytest tests -q
+          command: |
+            set -euo pipefail
+            ./.venv/Scripts/python.exe -m pytest tests -q --junitxml=test-results/frontend/results.xml
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 2550 --max-skips 55 --label frontend-windows
       - run:
           name: Run documented end-to-end loop
           shell: bash.exe
@@ -277,11 +287,26 @@ jobs:
             pip install ruff
             ruff check inferref tests
       - run:
+          name: Run agent workflow docs gate
+          command: |
+            set -euo pipefail
+            python scripts/check_agent_workflow_skill.py
+            python -m pytest tests/docs/test_agent_workflow_skill.py -q --junitxml=test-results/docs/results.xml
+            python .circleci/check_ci.py junit-results test-results/docs/results.xml --min-tests 9 --max-skips 0 --label docs
+      - run:
           name: Run core suite
-          command: python -m pytest tests/core -q
+          command: |
+            set -euo pipefail
+            python -m pytest tests/core -q --junitxml=test-results/core/results.xml
+            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2400 --max-skips 20 --label core-linux
       - run:
           name: Run slow contract acceptance gate
-          command: python -m pytest tests/core -m slow -q
+          command: |
+            set -euo pipefail
+            python -m pytest tests/core -m slow -q --junitxml=test-results/core-slow/results.xml
+            python .circleci/check_ci.py junit-results test-results/core-slow/results.xml --min-tests 5 --max-skips 0 --label core-linux-slow
+      - store_test_results:
+          path: test-results
 
   core-windows:
     parameters:
@@ -307,11 +332,19 @@ jobs:
       - run:
           name: Run core suite
           shell: bash.exe
-          command: ./.venv/Scripts/python.exe -m pytest tests/core -q
+          command: |
+            set -euo pipefail
+            ./.venv/Scripts/python.exe -m pytest tests/core -q --junitxml=test-results/core/results.xml
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2400 --max-skips 28 --label core-windows
       - run:
           name: Run slow contract acceptance gate
           shell: bash.exe
-          command: ./.venv/Scripts/python.exe -m pytest tests/core -m slow -q
+          command: |
+            set -euo pipefail
+            ./.venv/Scripts/python.exe -m pytest tests/core -m slow -q --junitxml=test-results/core-slow/results.xml
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core-slow/results.xml --min-tests 5 --max-skips 0 --label core-windows-slow
+      - store_test_results:
+          path: test-results
 
   mlx-windows:
     parameters:
@@ -354,7 +387,12 @@ jobs:
           command: python .circleci/check_ci.py no-torch --message "torch is installed; Agent integration must remain framework-neutral"
       - run:
           name: Run core and Agent suites
-          command: python -m pytest tests/core tests/agent -q
+          command: |
+            set -euo pipefail
+            python -m pytest tests/core tests/agent -q --junitxml=test-results/agent/results.xml
+            python .circleci/check_ci.py junit-results test-results/agent/results.xml --min-tests 2550 --max-skips 25 --label agent-linux
+      - store_test_results:
+          path: test-results
 
   frontend-linux:
     parameters:
@@ -377,6 +415,8 @@ jobs:
           transformers: << parameters.transformers >>
       - frontend-checks-linux:
           hf-suite: << parameters.hf-suite >>
+      - store_test_results:
+          path: test-results
       - store_artifacts:
           path: trace
           destination: trace
@@ -410,6 +450,8 @@ jobs:
           transformers: << parameters.transformers >>
       - frontend-checks-windows:
           hf-suite: << parameters.hf-suite >>
+      - store_test_results:
+          path: test-results
       - store_artifacts:
           path: trace
           destination: trace
@@ -418,44 +460,6 @@ jobs:
           path: repro
           destination: repro
           when: on_fail
-
-  frontend-nightly-linux:
-    docker:
-      - image: cimg/python:3.12
-    steps:
-      - checkout
-      - run:
-          name: Run non-gating PyTorch nightly compatibility check
-          command: |
-            set +e
-            (
-              set -euo pipefail
-              python -m pip install --upgrade pip
-              pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cpu
-              pip install -e ".[dev]"
-              python .circleci/check_ci.py frontend
-              python -m pytest tests -q
-              python examples/mini_llama/run_trace.py --output trace/
-              inferref validate trace/
-              inferref analyze trace/ --json > /dev/null
-              inferref region detect trace/
-              inferref testcase extract trace/ --region "RoPE@layers.0.self_attn" \
-                -o repro/rope \
-                --input-names cos,sin,query,key --output-names q_embed,k_embed
-              python examples/engine_sim/rope_numpy.py repro/rope --output engine-out/
-              inferref compare repro/rope engine-out/ --first-failure
-              python examples/engine_sim/rope_numpy.py repro/rope --output engine-bad/ --inject-bug
-              if inferref compare repro/rope engine-bad/ --first-failure; then
-                echo "comparator reported PASS for a deliberately broken engine" >&2
-                exit 1
-              fi
-            )
-            status=$?
-            if [ "$status" -ne 0 ]; then
-              echo "WARNING: PyTorch nightly compatibility failed (non-gating), exit=$status"
-              exit 0
-            fi
-            echo "PyTorch nightly compatibility passed"
 
   cpp-linux:
     docker:
@@ -717,15 +721,6 @@ workflows:
             branches:
               only: /.+/
           python: "3.12"
-      # PyTorch nightly warning: main pushes only. The Monday schedule is
-      # defined in the separate `nightly` workflow below; a workflow with a
-      # `triggers: schedule` key runs only on schedule and never on VCS
-      # events, so it must not live in the `ci` workflow.
-      - frontend-nightly-linux:
-          filters:
-            branches:
-              only:
-                - main
 
       # Full Windows qualification on version tags only.
       - core-windows:
@@ -796,19 +791,4 @@ workflows:
             tags:
               only: /^v.*/
           python: "3.12"
-
-  nightly:
-    # PyTorch nightly warning: Mondays at 06:17 UTC only. GitHub App pipelines
-    # do not support workflow-level schedule triggers, so if this schedule is
-    # not firing, create a Schedule trigger on the build-and-test pipeline in
-    # Project Settings -> Project Setup instead.
-    triggers:
-      - schedule:
-          cron: "17 6 * * 1"
-          filters:
-            branches:
-              only:
-                - main
-    jobs:
-      - frontend-nightly-linux
 

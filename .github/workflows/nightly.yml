@@ -27,32 +27,8 @@ jobs:
           pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cpu
           pip install -e ".[dev]"
 
-      - name: Report versions
-        shell: python
-        run: |
-          import torch
-          print(f"torch {torch.__version__}")
-
-      - name: Check the private PyTorch APIs the tracer depends on
-        shell: python
-        run: |
-          import sys
-          missing = []
-          try:
-              from torch.utils._python_dispatch import TorchDispatchMode  # noqa: F401
-          except Exception as exc:
-              missing.append(f"TorchDispatchMode: {exc}")
-          try:
-              from torch.multiprocessing.reductions import StorageWeakRef  # noqa: F401
-          except Exception as exc:
-              missing.append(f"StorageWeakRef: {exc}")
-          import torch.nn.modules.module as m
-          for hook in ("register_module_forward_pre_hook", "register_module_forward_hook"):
-              if not hasattr(m, hook):
-                  missing.append(f"nn.modules.module.{hook}")
-          if missing:
-              sys.exit("private APIs unavailable:\n  " + "\n  ".join(missing))
-          print("all required PyTorch APIs are present")
+      - name: Report versions and assert frontend capabilities
+        run: python .circleci/check_ci.py frontend
 
       - name: Core suite must be unaffected
         run: python -m pytest tests/core -q
@@ -62,3 +38,22 @@ jobs:
 
       - name: Frontend suite
         run: python -m pytest tests/frontend -q
+
+      - name: Run documented end-to-end loop
+        run: |
+          set -euo pipefail
+          python examples/mini_llama/run_trace.py --output trace/
+          inferref validate trace/
+          inferref analyze trace/ --json > /dev/null
+          inferref region detect trace/
+          inferref testcase extract trace/ --region "RoPE@layers.0.self_attn" \
+            -o repro/rope \
+            --input-names cos,sin,query,key --output-names q_embed,k_embed
+          python examples/engine_sim/rope_numpy.py repro/rope --output engine-out/
+          inferref compare repro/rope engine-out/ --first-failure
+          python examples/engine_sim/rope_numpy.py repro/rope --output engine-bad/ --inject-bug
+          if inferref compare repro/rope engine-bad/ --first-failure; then
+            echo "comparator reported PASS for a deliberately broken engine" >&2
+            exit 1
+          fi
+          echo "end-to-end loop behaved correctly in both directions"

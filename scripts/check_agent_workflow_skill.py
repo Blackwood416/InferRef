@@ -25,6 +25,7 @@ Exit code is 0 when every check passes and 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import re
 import subprocess
@@ -73,7 +74,131 @@ _COMMAND_RE = re.compile(
 _FLAG_RE = re.compile(r"(?<![A-Za-z0-9])(--[a-z][a-z0-9-]*|-[a-z])(?![A-Za-z0-9])")
 
 
-def main(argv: list[str] | None = None) -> int:
+@dataclasses.dataclass(frozen=True)
+class CliMetadata:
+    top_commands: frozenset[str]
+    group_commands: dict[str, frozenset[str]]
+    command_flags: dict[tuple[str, str | None], frozenset[str]]
+    mcp_tools: frozenset[str]
+
+
+_METADATA_PROBE = r"""
+import argparse
+import json
+import re
+import sys
+
+repo = sys.argv[1]
+groups = json.loads(sys.argv[2])
+flag_re = re.compile(r"(?<![A-Za-z0-9])(--[a-z][a-z0-9-]*|-[a-z])(?![A-Za-z0-9])")
+
+if repo not in sys.path:
+    sys.path.insert(0, repo)
+
+from inferref.agent import capabilities
+from inferref.cli.main import build_parser
+
+
+def _subparsers_action(parser):
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return action
+    return None
+
+
+def _parser_flags(parser):
+    return sorted(set(flag_re.findall(parser.format_help())))
+
+
+root = build_parser()
+top_action = _subparsers_action(root)
+top_choices = top_action.choices if top_action is not None else {}
+
+top_commands = sorted(top_choices.keys())
+group_commands = {}
+command_flags = {}
+
+for top_name, top_parser in top_choices.items():
+    command_flags[top_name] = _parser_flags(top_parser)
+    if top_name in groups:
+        sub_action = _subparsers_action(top_parser)
+        sub_choices = sub_action.choices if sub_action is not None else {}
+        group_commands[top_name] = sorted(sub_choices.keys())
+        for sub_name, sub_parser in sub_choices.items():
+            command_flags[f"{top_name} {sub_name}"] = _parser_flags(sub_parser)
+
+payload = capabilities().to_dict()
+mcp_tools = sorted(set(payload.get("data", {}).get("mcp_tools", [])))
+
+print(
+    json.dumps(
+        {
+            "top_commands": top_commands,
+            "group_commands": group_commands,
+            "command_flags": command_flags,
+            "mcp_tools": mcp_tools,
+        }
+    )
+)
+"""
+
+
+def load_cli_metadata(repo: Path = REPO_ROOT) -> CliMetadata:
+    """Collect CLI subcommands, per-command flags, and MCP tools in one subprocess."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _METADATA_PROBE,
+            str(repo),
+            json.dumps(list(COMMAND_GROUPS)),
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return CliMetadata(
+            top_commands=frozenset(),
+            group_commands={group: frozenset() for group in COMMAND_GROUPS},
+            command_flags={},
+            mcp_tools=frozenset(),
+        )
+    try:
+        raw = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return CliMetadata(
+            top_commands=frozenset(),
+            group_commands={group: frozenset() for group in COMMAND_GROUPS},
+            command_flags={},
+            mcp_tools=frozenset(),
+        )
+
+    command_flags: dict[tuple[str, str | None], frozenset[str]] = {}
+    for key, flag_list in raw.get("command_flags", {}).items():
+        parts = key.split(" ", 1)
+        if len(parts) == 2:
+            command_flags[(parts[0], parts[1])] = frozenset(flag_list)
+        else:
+            command_flags[(parts[0], None)] = frozenset(flag_list)
+
+    return CliMetadata(
+        top_commands=frozenset(raw.get("top_commands", ())),
+        group_commands={
+            group: frozenset(raw.get("group_commands", {}).get(group, ()))
+            for group in COMMAND_GROUPS
+        },
+        command_flags=command_flags,
+        mcp_tools=frozenset(raw.get("mcp_tools", ())),
+    )
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    metadata: CliMetadata | None = None,
+) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--repo",
@@ -84,7 +209,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     repo = Path(args.repo).resolve()
     errors: list[str] = []
-    mentions: tuple[set[tuple[str, str]], set[str], dict[tuple[str, str], set[str]]] = (
+    mentions: tuple[
+        set[tuple[str, str | None]],
+        set[str],
+        dict[tuple[str, str | None], set[str]],
+    ] = (
         set(),
         set(),
         {},
@@ -101,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     if files:
         _check_cleanliness(files, errors)
         mentions = _extract_mentions(files)
-        _check_commands(mentions, errors)
+        _check_commands(mentions, errors, metadata=metadata)
 
     if errors:
         for message in errors:
@@ -222,17 +351,22 @@ def _extract_mentions(
 
 def _check_commands(
     mentions: tuple[
-        set[tuple[str, str]], set[str], dict[tuple[str, str], set[str]]
+        set[tuple[str, str | None]],
+        set[str],
+        dict[tuple[str, str | None], set[str]],
     ],
     errors: list[str],
+    *,
+    metadata: CliMetadata | None = None,
 ) -> None:
     commands, tools, flags = mentions
-    top_commands = _cli_choices(REPO_ROOT)
-    group_commands = {
-        group: _cli_choices(REPO_ROOT, group) for group in COMMAND_GROUPS
-    }
-    mcp_tools = _mcp_tools(REPO_ROOT)
-    flag_cache: dict[tuple[str, ...], set[str]] = {}
+    if metadata is None:
+        metadata = load_cli_metadata(REPO_ROOT)
+
+    top_commands = metadata.top_commands
+    group_commands = metadata.group_commands
+    command_flags = metadata.command_flags
+    mcp_tools = metadata.mcp_tools
 
     for top, sub in sorted(commands, key=lambda item: (item[0], item[1] or "")):
         if top not in top_commands:
@@ -240,15 +374,18 @@ def _check_commands(
                 f"unknown CLI command: inferref {top}"
                 f"{(' ' + sub) if sub else ''}"
             )
-        elif sub and top in group_commands and sub not in group_commands[top]:
-            errors.append(
-                f"unknown CLI subcommand: inferref {top} {sub}"
-            )
-        help_args = (top, sub) if sub else (top,)
-        known_flags = flag_cache.get(help_args)
-        if known_flags is None:
-            known_flags = _cli_flags(REPO_ROOT, *help_args)
-            flag_cache[help_args] = known_flags
+            known_flags: frozenset[str] = frozenset()
+        elif sub and top in group_commands:
+            if sub not in group_commands[top]:
+                errors.append(
+                    f"unknown CLI subcommand: inferref {top} {sub}"
+                )
+                known_flags = frozenset()
+            else:
+                known_flags = command_flags.get((top, sub), frozenset())
+        else:
+            known_flags = command_flags.get((top, None), frozenset())
+
         for flag in sorted(flags.get((top, sub), ())):
             if flag not in known_flags:
                 rendered = f"inferref {top}" + (f" {sub}" if sub else "")
@@ -296,54 +433,6 @@ def _span_commands(
 
 def _line_flags(line: str) -> set[str]:
     return set(_FLAG_RE.findall(line))
-
-
-def _cli_choices(repo: Path, *args: str) -> set[str]:
-    result = subprocess.run(
-        [sys.executable, "-m", "inferref.cli.main", *args, "--help"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        return set()
-    choices: set[str] = set()
-    for line in result.stdout.splitlines():
-        match = re.match(r"^ {4}([a-z][a-z0-9_-]*)(?: {2,}.*)?$", line)
-        if match is not None:
-            choices.add(match.group(1))
-    return choices
-
-
-def _cli_flags(repo: Path, *args: str) -> set[str]:
-    result = subprocess.run(
-        [sys.executable, "-m", "inferref.cli.main", *args, "--help"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        return set()
-    return set(_FLAG_RE.findall(result.stdout))
-
-
-def _mcp_tools(repo: Path) -> set[str]:
-    result = subprocess.run(
-        [sys.executable, "-m", "inferref.cli.main", "agent", "capabilities", "--json"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        return set()
-    try:
-        payload = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return set()
-    return set(payload.get("data", {}).get("mcp_tools", []))
 
 
 def _parse_frontmatter(text: str) -> dict[str, str]:
