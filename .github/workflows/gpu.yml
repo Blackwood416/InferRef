@@ -32,4 +32,7 @@ jobs:
       - name: Run CUDA contract
         env:
           INFERREF_ACCELERATOR: cuda
-        run: python -m pytest tests/frontend/test_accelerator_contract.py -q -rs
+        run: |
+          set -euo pipefail
+          python -m pytest tests/frontend/test_accelerator_contract.py -q -rs --junitxml=test-results/cuda/results.xml
+          python .circleci/check_ci.py junit-results test-results/cuda/results.xml --min-tests 4 --max-skips 1 --label gpu-cuda

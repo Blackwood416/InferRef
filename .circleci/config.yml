@@ -151,11 +151,13 @@ commands:
                 ;;
             esac
       - run:
-          name: Run full suite
+          name: Run core and frontend suites
           command: |
             set -euo pipefail
-            python -m pytest tests -q --junitxml=test-results/frontend/results.xml
-            python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 2550 --max-skips 48 --label frontend-linux
+            python -m pytest tests/core -q --junitxml=test-results/core/results.xml
+            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 2 --label frontend-linux-core
+            python -m pytest tests/frontend -q --junitxml=test-results/frontend/results.xml
+            python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips 28 --label frontend-linux-frontend
       - run:
           name: Run documented end-to-end loop
           command: |
@@ -209,12 +211,14 @@ commands:
                 ;;
             esac
       - run:
-          name: Run full suite
+          name: Run core and frontend suites
           shell: bash.exe
           command: |
             set -euo pipefail
-            ./.venv/Scripts/python.exe -m pytest tests -q --junitxml=test-results/frontend/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 2550 --max-skips 55 --label frontend-windows
+            ./.venv/Scripts/python.exe -m pytest tests/core -q --junitxml=test-results/core/results.xml
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2400 --max-skips 28 --label frontend-windows-core
+            ./.venv/Scripts/python.exe -m pytest tests/frontend -q --junitxml=test-results/frontend/results.xml
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips 28 --label frontend-windows-frontend
       - run:
           name: Run documented end-to-end loop
           shell: bash.exe
@@ -287,24 +291,24 @@ jobs:
             pip install ruff
             ruff check inferref tests
       - run:
-          name: Run agent workflow docs gate
+          name: Run docs and hygiene gate
           command: |
             set -euo pipefail
             python scripts/check_agent_workflow_skill.py
-            python -m pytest tests/docs/test_agent_workflow_skill.py -q --junitxml=test-results/docs/results.xml
-            python .circleci/check_ci.py junit-results test-results/docs/results.xml --min-tests 9 --max-skips 0 --label docs
+            python -m pytest tests/docs -q --junitxml=test-results/docs/results.xml
+            python .circleci/check_ci.py junit-results test-results/docs/results.xml --min-tests 11 --max-skips 0 --label docs
       - run:
           name: Run core suite
           command: |
             set -euo pipefail
             python -m pytest tests/core -q --junitxml=test-results/core/results.xml
-            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2400 --max-skips 20 --label core-linux
+            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 2 --label core-linux
       - run:
           name: Run slow contract acceptance gate
           command: |
             set -euo pipefail
-            python -m pytest tests/core -m slow -q --junitxml=test-results/core-slow/results.xml
-            python .circleci/check_ci.py junit-results test-results/core-slow/results.xml --min-tests 5 --max-skips 0 --label core-linux-slow
+            python -m pytest tests/core -m "slow and not cpp" -q --junitxml=test-results/core-slow/results.xml
+            python .circleci/check_ci.py junit-results test-results/core-slow/results.xml --min-tests 1 --max-skips 0 --label core-linux-slow
       - store_test_results:
           path: test-results
 
@@ -341,8 +345,8 @@ jobs:
           shell: bash.exe
           command: |
             set -euo pipefail
-            ./.venv/Scripts/python.exe -m pytest tests/core -m slow -q --junitxml=test-results/core-slow/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core-slow/results.xml --min-tests 1 --max-skips 4 --label core-windows-slow
+            ./.venv/Scripts/python.exe -m pytest tests/core -m "slow and not cpp" -q --junitxml=test-results/core-slow/results.xml
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core-slow/results.xml --min-tests 1 --max-skips 0 --label core-windows-slow
       - store_test_results:
           path: test-results
 
@@ -370,7 +374,12 @@ jobs:
       - run:
           name: Run MLX integration suite
           shell: bash.exe
-          command: ./.venv/Scripts/python.exe -m pytest -m mlx tests/mlx -q
+          command: |
+            set -euo pipefail
+            ./.venv/Scripts/python.exe -m pytest -m mlx tests/mlx -q --junitxml=test-results/mlx/results.xml
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/mlx/results.xml --min-tests 40 --max-skips 1 --label mlx-windows
+      - store_test_results:
+          path: test-results
 
   agent-linux:
     docker:
@@ -389,8 +398,10 @@ jobs:
           name: Run core and Agent suites
           command: |
             set -euo pipefail
-            python -m pytest tests/core tests/agent -q --junitxml=test-results/agent/results.xml
-            python .circleci/check_ci.py junit-results test-results/agent/results.xml --min-tests 2550 --max-skips 25 --label agent-linux
+            python -m pytest tests/core -q --junitxml=test-results/core/results.xml
+            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 2 --label agent-linux-core
+            python -m pytest tests/agent -q --junitxml=test-results/agent/results.xml
+            python .circleci/check_ci.py junit-results test-results/agent/results.xml --min-tests 150 --max-skips 2 --label agent-linux-agent
       - store_test_results:
           path: test-results
 
@@ -514,7 +525,12 @@ jobs:
           environment:
             INFERREF_REQUIRE_CPP_TESTS: "1"
             INFERREF_CPP_BUILD_DIR: "cpp/build"
-          command: python -m pytest tests/core -m cpp -q
+          command: |
+            set -euo pipefail
+            python -m pytest tests/core -m cpp -q --junitxml=test-results/cpp/results.xml
+            python .circleci/check_ci.py junit-results test-results/cpp/results.xml --min-tests 31 --max-skips 0 --label cpp-linux
+      - store_test_results:
+          path: test-results
 
   cpp-windows:
     executor:
@@ -595,10 +611,16 @@ jobs:
             $env:INFERREF_REQUIRE_CPP_TESTS = "1"
             $env:INFERREF_CPP_BUILD_DIR = "cpp/build"
             $env:PATH = "C:\Program Files\CMake\bin;" + $env:PATH
-            cmd /c "call `"$VsDevCmd`" -arch=x64 -host_arch=x64 >nul && .\.venv\Scripts\python.exe -m pytest tests/core -m cpp -q"
+            cmd /c "call `"$VsDevCmd`" -arch=x64 -host_arch=x64 >nul && .\.venv\Scripts\python.exe -m pytest tests/core -m cpp -q --junitxml=test-results/cpp/results.xml"
             if ($LASTEXITCODE -ne 0) {
                 throw "C++ pytest integration suites failed"
             }
+            .\.venv\Scripts\python.exe .circleci/check_ci.py junit-results test-results/cpp/results.xml --min-tests 31 --max-skips 0 --label cpp-windows
+            if ($LASTEXITCODE -ne 0) {
+                throw "C++ JUnit results validation failed"
+            }
+      - store_test_results:
+          path: test-results
 
 workflows:
   ci:
