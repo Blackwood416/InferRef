@@ -19,10 +19,17 @@ target_include_directories(inferref_headers INTERFACE
 )
 target_compile_features(inferref_headers INTERFACE cxx_std_17)
 
+option(INFERREF_CPP_WERROR "Treat C++ compiler warnings as errors" OFF)
 if(MSVC)
     add_compile_options(/W4 /utf-8)
+    if(INFERREF_CPP_WERROR)
+        add_compile_options(/WX)
+    endif()
 else()
     add_compile_options(-Wall -Wextra)
+    if(INFERREF_CPP_WERROR)
+        add_compile_options(-Werror)
+    endif()
 endif()
 
 add_executable(inferref_compare examples/compare_tensors/main.cpp)

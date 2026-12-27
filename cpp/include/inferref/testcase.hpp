@@ -44,6 +44,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace inferref
@@ -622,16 +623,17 @@ private:
     }
 
     static const json::Value &RoleEntry(const json::Value &root,
-                                        const std::string &field,
-                                        const std::string &name)
+                                        std::string_view field,
+                                        std::string_view name)
     {
-        for (const json::Value &entry : root.At(field).array)
+        for (const json::Value &entry : root.At(std::string(field)).array)
         {
             if (entry.IsObject() && entry.Has("name") &&
                 entry.At("name").IsString() && entry.At("name").string == name)
                 return entry;
         }
-        throw QuantizationError("missing '" + field + "' role '" + name + "'");
+        throw QuantizationError("missing '" + std::string(field) + "' role '" +
+                                std::string(name) + "'");
     }
 
     static void ValidatePayloadMetadata(const json::Value &entry,
