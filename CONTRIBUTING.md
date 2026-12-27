@@ -19,10 +19,14 @@ Install `.[torch,dev]` to run `tests/frontend`, or `.[agent,dev]` for MCP tests.
 HF model integrations need the `hf` or `qwen35` extra; accelerator tests need
 their documented hardware. Do not turn a missing environment into a pass claim.
 Slow tests are excluded by default; run them explicitly with
-`uv run --no-sync python -m pytest tests/core -m slow`.
+`uv run --no-sync python -m pytest tests/core -m "slow and not cpp"`, and run
+C++ pytest integration tests with
+`uv run --no-sync python -m pytest tests/core -m cpp`.
 
 Before submitting, run the relevant tests, the full core suite,
-`uvx ruff check inferref tests`, and
+`uv run --no-sync python -m pytest tests/docs`,
+`uv run --no-sync ruff check inferref tests scripts .circleci examples`,
+`uv run --no-sync mypy inferref`, and
 `uv run --no-sync python scripts/check_agent_workflow_skill.py`.
 For packaging changes, follow [distribution checks](docs/DISTRIBUTION.md).
 

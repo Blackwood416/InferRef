@@ -1,8 +1,10 @@
-"""Regression checks for README CLI table drift and repository path hygiene."""
+"""Regression checks for README/CONTRIBUTING drift, release gates, and repo hygiene."""
 
 from __future__ import annotations
 
 import argparse
+import ast
+import itertools
 import re
 import subprocess
 from pathlib import Path
@@ -11,6 +13,13 @@ from inferref.cli.main import build_parser
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 README_PATH = REPO_ROOT / "README.md"
+CONTRIBUTING_PATH = REPO_ROOT / "CONTRIBUTING.md"
+PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
+CIRCLECI_CONFIG_PATH = REPO_ROOT / ".circleci" / "config.yml"
+PACKAGE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "package.yml"
+XPU_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "xpu.yml"
+GITIGNORE_PATH = REPO_ROOT / ".gitignore"
+BUILD_RELEASE_ASSETS_PATH = REPO_ROOT / "scripts" / "build_release_assets.py"
 
 _AUTHOR_PATH_RE = re.compile(r"E:[/\\]RiderProjects", re.IGNORECASE)
 
@@ -66,6 +75,184 @@ def _tracked_python_files() -> list[Path]:
     return files
 
 
+def _parse_optional_dependency_names_fallback(toml_text: str) -> set[str]:
+    """Extract [project.optional-dependencies] keys without tomllib (Python 3.10)."""
+    section_match = re.search(
+        r"^\[project\.optional-dependencies\]\s*$(.*?)(?:^\[|\Z)",
+        toml_text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert section_match is not None, (
+        "pyproject.toml is missing [project.optional-dependencies]"
+    )
+    names: set[str] = set()
+    bracket_depth = 0
+    for raw_line in section_match.group(1).splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if bracket_depth == 0:
+            key_match = re.match(r"^([A-Za-z0-9_-]+)\s*=", line)
+            if key_match:
+                names.add(key_match.group(1))
+        bracket_depth += line.count("[") - line.count("]")
+    return names
+
+
+def _pyproject_optional_dependency_names() -> set[str]:
+    toml_text = PYPROJECT_PATH.read_text(encoding="utf-8")
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
+        return _parse_optional_dependency_names_fallback(toml_text)
+    data = tomllib.loads(toml_text)
+    return set(data.get("project", {}).get("optional-dependencies", {}).keys())
+
+
+def _parse_circleci_ci_workflow_jobs(config_text: str) -> set[str]:
+    """Parse job context names from workflows.ci.jobs without requiring PyYAML."""
+    lines = config_text.splitlines()
+    in_workflows = False
+    in_ci = False
+    in_jobs = False
+    jobs_indent: int | None = None
+    entries: list[tuple[str, list[str]]] = []
+    current_job: str | None = None
+    current_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+
+        if not in_workflows:
+            if indent == 0 and stripped == "workflows:":
+                in_workflows = True
+            continue
+
+        if indent == 0:
+            break
+
+        if not in_ci:
+            if stripped == "ci:":
+                in_ci = True
+            continue
+
+        if not in_jobs:
+            if stripped == "jobs:":
+                in_jobs = True
+                jobs_indent = indent
+            continue
+
+        assert jobs_indent is not None
+        if indent <= jobs_indent:
+            break
+
+        if indent == jobs_indent + 2 and stripped.startswith("- "):
+            if current_job is not None:
+                entries.append((current_job, current_lines))
+            job_spec = stripped[2:].strip()
+            current_job = job_spec.rstrip(":").strip()
+            current_lines = []
+        elif current_job is not None:
+            current_lines.append(line)
+
+    if current_job is not None:
+        entries.append((current_job, current_lines))
+
+    resolved: set[str] = set()
+    for job_key, body_lines in entries:
+        explicit_name: str | None = None
+        in_matrix_params = False
+        params_indent: int | None = None
+        matrix_params: list[list[str]] = []
+
+        for body_line in body_lines:
+            body_stripped = body_line.strip()
+            body_indent = len(body_line) - len(body_line.lstrip(" "))
+            if body_stripped.startswith("name:"):
+                explicit_name = body_stripped.split(":", 1)[1].strip().strip("\"'")
+            if body_stripped == "parameters:":
+                in_matrix_params = True
+                params_indent = body_indent
+                continue
+            if in_matrix_params:
+                assert params_indent is not None
+                if body_indent <= params_indent:
+                    in_matrix_params = False
+                else:
+                    param_match = re.match(r"^[A-Za-z0-9_-]+:\s*(\[.*\])$", body_stripped)
+                    if param_match:
+                        values = ast.literal_eval(param_match.group(1))
+                        matrix_params.append([str(v) for v in values])
+
+        if explicit_name is not None:
+            resolved.add(explicit_name)
+        elif matrix_params:
+            for combo in itertools.product(*matrix_params):
+                resolved.add("-".join([job_key, *combo]))
+        else:
+            resolved.add(job_key)
+
+    return resolved
+
+
+def _parse_package_workflow_required_circleci_jobs(workflow_text: str) -> set[str]:
+    match = re.search(
+        r'required\s*=\s*\{"ci/circleci:\s*"\s*\+\s*name\s+for\s+name\s+in\s*(\([^)]*\))\}',
+        workflow_text,
+        re.DOTALL,
+    )
+    assert match is not None, (
+        "Could not locate required CircleCI status set in .github/workflows/package.yml"
+    )
+    names = ast.literal_eval(match.group(1))
+    return {str(name) for name in names}
+
+
+def _parse_skip_directory_names(script_text: str) -> set[str]:
+    tree = ast.parse(script_text)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "SKIP_DIRECTORY_NAMES":
+                    value = ast.literal_eval(node.value)
+                    return {str(item) for item in value}
+    raise AssertionError(
+        "SKIP_DIRECTORY_NAMES not found in scripts/build_release_assets.py"
+    )
+
+
+def _parse_xpu_root_outputs(workflow_text: str) -> set[str]:
+    outputs: set[str] = set()
+    for match in re.finditer(r"Tee-Object\s+-FilePath\s+([^\s`]+)", workflow_text):
+        outputs.add(match.group(1).strip("\"'"))
+    for match in re.finditer(r"--junitxml=([^\s`]+)", workflow_text):
+        outputs.add(match.group(1).strip("\"'"))
+
+    upload_match = re.search(
+        r"path:[ \t]*\|[ \t]*\n((?:[ \t]+\S+[ \t]*\n?)+)",
+        workflow_text,
+    )
+    if upload_match is not None:
+        for line in upload_match.group(1).splitlines():
+            entry = line.strip()
+            if entry:
+                outputs.add(entry)
+    return outputs
+
+
+def _gitignore_entries(gitignore_text: str) -> set[str]:
+    entries: set[str] = set()
+    for raw_line in gitignore_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        entries.add(line.lstrip("/").rstrip("/"))
+    return entries
+
+
 def test_readme_cli_table_covers_all_top_level_subcommands() -> None:
     readme_text = README_PATH.read_text(encoding="utf-8")
     cli_section = _extract_markdown_section(readme_text, "CLI")
@@ -75,6 +262,109 @@ def test_readme_cli_table_covers_all_top_level_subcommands() -> None:
     assert not missing, (
         f"README.md ## CLI section is missing top-level subcommands: {missing}"
     )
+
+
+def test_readme_install_covers_all_user_facing_optional_extras() -> None:
+    readme_text = README_PATH.read_text(encoding="utf-8")
+    install_section = _extract_markdown_section(readme_text, "Install")
+    documented = set(re.findall(r"inferref\[([A-Za-z0-9_-]+)\]", install_section))
+    expected = _pyproject_optional_dependency_names() - {"dev"}
+    missing = sorted(expected - documented)
+    assert not missing, (
+        f"README.md ## Install section is missing pyproject.toml optional extras: {missing}"
+    )
+
+
+def test_docs_match_circleci_lint_and_test_commands() -> None:
+    circleci_text = CIRCLECI_CONFIG_PATH.read_text(encoding="utf-8")
+    contributing_text = CONTRIBUTING_PATH.read_text(encoding="utf-8")
+    readme_tests_section = _extract_markdown_section(
+        README_PATH.read_text(encoding="utf-8"), "Tests"
+    )
+
+    ruff_match = re.search(
+        r"^\s*(?:command:\s*)?(ruff check [^\n]+)$", circleci_text, re.MULTILINE
+    )
+    mypy_match = re.search(
+        r"^\s*(?:command:\s*)?(mypy [^\n]+)$", circleci_text, re.MULTILINE
+    )
+    assert ruff_match is not None, ".circleci/config.yml is missing ruff check command"
+    assert mypy_match is not None, ".circleci/config.yml is missing mypy command"
+
+    required_commands = [
+        ruff_match.group(1).strip(),
+        mypy_match.group(1).strip(),
+        "pytest tests/docs",
+        'pytest tests/core -m "slow and not cpp"',
+        "pytest tests/core -m cpp",
+    ]
+    for cmd in required_commands:
+        assert cmd in circleci_text, f"Expected CI command not found in .circleci/config.yml: {cmd}"
+        assert cmd in contributing_text, (
+            f"CONTRIBUTING.md is missing CI command: {cmd}"
+        )
+        assert cmd in readme_tests_section, (
+            f"README.md ## Tests section is missing CI command: {cmd}"
+        )
+
+    assert "uvx ruff" not in contributing_text, (
+        "CONTRIBUTING.md must use pinned `uv run --no-sync ruff ...` instead of unpinned `uvx ruff`"
+    )
+
+
+def test_package_workflow_requires_all_circleci_ci_jobs() -> None:
+    circleci_jobs = _parse_circleci_ci_workflow_jobs(
+        CIRCLECI_CONFIG_PATH.read_text(encoding="utf-8")
+    )
+    package_required = _parse_package_workflow_required_circleci_jobs(
+        PACKAGE_WORKFLOW_PATH.read_text(encoding="utf-8")
+    )
+    assert circleci_jobs, "Parsed zero jobs from .circleci/config.yml workflows.ci"
+    missing = sorted(circleci_jobs - package_required)
+    extra = sorted(package_required - circleci_jobs)
+    assert not missing and not extra, (
+        "Drift between .circleci/config.yml workflows.ci jobs and "
+        ".github/workflows/package.yml required CircleCI statuses: "
+        f"missing={missing}, extra={extra}"
+    )
+
+
+def test_gitignore_and_release_assets_cover_caches_and_xpu_outputs() -> None:
+    expected_caches = {".mypy_cache", ".pytest_cache", ".ruff_cache"}
+    skip_dirs = _parse_skip_directory_names(
+        BUILD_RELEASE_ASSETS_PATH.read_text(encoding="utf-8")
+    )
+    missing_skip = sorted(expected_caches - skip_dirs)
+    assert not missing_skip, (
+        f"scripts/build_release_assets.py SKIP_DIRECTORY_NAMES is missing: {missing_skip}"
+    )
+
+    gitignore_entries = _gitignore_entries(GITIGNORE_PATH.read_text(encoding="utf-8"))
+    missing_cache_ignores = sorted(expected_caches - gitignore_entries)
+    assert not missing_cache_ignores, (
+        f".gitignore is missing cache directories: {missing_cache_ignores}"
+    )
+
+    xpu_outputs = _parse_xpu_root_outputs(XPU_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    assert xpu_outputs, "Parsed zero root outputs from .github/workflows/xpu.yml"
+    normalized_xpu_outputs = {item.rstrip("/") for item in xpu_outputs}
+    missing_xpu_ignores = sorted(normalized_xpu_outputs - gitignore_entries)
+    assert not missing_xpu_ignores, (
+        f".gitignore is missing root outputs written by .github/workflows/xpu.yml: {missing_xpu_ignores}"
+    )
+
+    if (REPO_ROOT / ".git").exists():
+        check_paths = sorted(expected_caches | normalized_xpu_outputs)
+        result = subprocess.run(
+            ["git", "check-ignore", *check_paths],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, (
+            f"git check-ignore failed for {check_paths}: stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
 
 
 def test_tracked_python_files_have_no_hardcoded_author_paths() -> None:

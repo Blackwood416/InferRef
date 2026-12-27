@@ -70,6 +70,7 @@ Install the tracing frontend separately:
 ```bash
 pip install "inferref[torch]"        # tracing frontend
 pip install "inferref[hf]"          # PyTorch + Hugging Face transformers
+pip install "inferref[qwen35]"      # PyTorch + transformers>=5.14.1 for Qwen3.5
 pip install "inferref[agent]"       # MCP server for Agent integration
 pip install "inferref[mlx]"         # optional MLX module/region frontend
 pip install "inferref[mlx-lm]"      # MLX frontend + upstream mlx-lm (macOS/Linux only)
@@ -922,13 +923,20 @@ Pass `--strict-layout` to enforce it.
 
 ```bash
 python -m pytest tests -q
-python -m pytest tests/core -q     # no PyTorch required
+python -m pytest tests/core -q                          # no PyTorch required
+python -m pytest tests/docs -q                          # docs, skill, and repo hygiene
+python -m pytest tests/core -m "slow and not cpp" -q    # slow core acceptance tests
+python -m pytest tests/core -m cpp -q                   # C++ pytest integration suites
+ruff check inferref tests scripts .circleci examples    # pinned in .[dev]
+mypy inferref                                           # pinned in .[dev]
 ctest --test-dir cpp/build --output-on-failure
 ```
 
 The default suite (`-m "not slow"`) is hermetic — no downloads, no network — and split along the
 dependency boundary (the opt-in `@pytest.mark.slow` `pip` build-isolation test in
-`tests/core/test_contract_registry.py` may invoke `pip` to provision its build backend):
+`tests/core/test_contract_registry.py` may invoke `pip` to provision its build backend); C++
+integration tests are selected with `-m cpp`, and static checks use the `ruff` and `mypy` versions
+pinned in `.[dev]`:
 
 | Suite | Requires torch | Covers |
 | --- | --- | --- |

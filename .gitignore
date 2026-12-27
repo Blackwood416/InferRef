@@ -6,6 +6,7 @@ dist/
 .venv/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 
 # InferRef artifacts
 *.irtrace/
@@ -22,7 +23,9 @@ xpu-sycl-evidence/
 release-assets/
 bnb-qualification/
 test-results/
+inferref-doctor-xpu.json
 xpu-junit.xml
+xpu-transformers-junit.xml
 
 # C++
 cpp/build/
