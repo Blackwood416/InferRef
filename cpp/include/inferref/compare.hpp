@@ -7,6 +7,7 @@
 #ifndef INFERREF_COMPARE_HPP
 #define INFERREF_COMPARE_HPP
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -112,44 +113,30 @@ inline std::vector<std::int64_t> UnravelIndex(std::int64_t flat,
     return index;
 }
 
-inline Metrics ComputeMetrics(const std::vector<float> &reference,
-                              const std::vector<float> &actual,
-                              const std::vector<std::int64_t> &shape,
-                              const Tolerance &tolerance)
+namespace detail
 {
-    Metrics metrics;
-    metrics.element_count = static_cast<std::int64_t>(reference.size());
-    if (reference.size() != actual.size())
+
+class MetricAccumulator
+{
+public:
+    MetricAccumulator(std::size_t count, const Tolerance &tolerance)
+        : tolerance_(tolerance)
     {
-        metrics.mismatch_count = metrics.element_count;
-        return metrics;
-    }
-    if (reference.empty())
-    {
-        metrics.exact_match = true;
-        return metrics;
+        metrics_.element_count = static_cast<std::int64_t>(count);
     }
 
-    double sum_abs = 0.0;
-    double sum_sq = 0.0;
-    double dot = 0.0;
-    double norm_ref = 0.0;
-    double norm_act = 0.0;
-    std::int64_t finite_count = 0;
-    bool all_equal = true;
-
-    for (std::size_t i = 0; i < reference.size(); ++i)
+    inline void Add(std::size_t index, float ref_value, float act_value)
     {
-        const double r = static_cast<double>(reference[i]);
-        const double a = static_cast<double>(actual[i]);
+        const double r = static_cast<double>(ref_value);
+        const double a = static_cast<double>(act_value);
 
         if (std::isnan(a))
         {
-            ++metrics.nan_count;
+            ++metrics_.nan_count;
         }
         if (std::isinf(a))
         {
-            ++metrics.inf_count;
+            ++metrics_.inf_count;
         }
 
         const bool finite = std::isfinite(r) && std::isfinite(a);
@@ -157,22 +144,22 @@ inline Metrics ComputeMetrics(const std::vector<float> &reference,
         if (finite)
         {
             const double diff = std::fabs(a - r);
-            within = diff <= tolerance.atol + tolerance.rtol * std::fabs(r);
+            within = diff <= tolerance_.atol + tolerance_.rtol * std::fabs(r);
 
-            metrics.max_abs_error = std::max(metrics.max_abs_error, diff);
+            metrics_.max_abs_error = std::max(metrics_.max_abs_error, diff);
             if (std::fabs(r) > 0.0)
             {
-                metrics.max_rel_error = std::max(metrics.max_rel_error, diff / std::fabs(r));
+                metrics_.max_rel_error = std::max(metrics_.max_rel_error, diff / std::fabs(r));
             }
-            sum_abs += diff;
-            sum_sq += diff * diff;
-            dot += r * a;
-            norm_ref += r * r;
-            norm_act += a * a;
-            ++finite_count;
+            sum_abs_ += diff;
+            sum_sq_ += diff * diff;
+            dot_ += r * a;
+            norm_ref_ += r * r;
+            norm_act_ += a * a;
+            ++finite_count_;
             if (r != a)
             {
-                all_equal = false;
+                all_equal_ = false;
             }
         }
         else
@@ -182,46 +169,305 @@ inline Metrics ComputeMetrics(const std::vector<float> &reference,
                      (std::isinf(r) && std::isinf(a) && std::signbit(r) == std::signbit(a));
             if (!within)
             {
-                all_equal = false;
+                all_equal_ = false;
             }
         }
 
         if (!within)
         {
-            ++metrics.mismatch_count;
-            if (!metrics.has_first_mismatch)
+            ++metrics_.mismatch_count;
+            if (!metrics_.has_first_mismatch)
             {
-                metrics.has_first_mismatch = true;
-                metrics.first_mismatch_flat_index = static_cast<std::int64_t>(i);
-                metrics.first_mismatch_index =
-                    UnravelIndex(static_cast<std::int64_t>(i), shape);
-                metrics.first_mismatch_reference = r;
-                metrics.first_mismatch_actual = a;
+                metrics_.has_first_mismatch = true;
+                metrics_.first_mismatch_flat_index = static_cast<std::int64_t>(index);
+                metrics_.first_mismatch_reference = r;
+                metrics_.first_mismatch_actual = a;
             }
         }
     }
 
-    metrics.exact_match = all_equal;
-    if (finite_count > 0)
+    Metrics Finalize(const std::vector<std::int64_t> &shape)
     {
-        metrics.mean_abs_error = sum_abs / static_cast<double>(finite_count);
-        metrics.rmse = std::sqrt(sum_sq / static_cast<double>(finite_count));
+        if (metrics_.element_count == 0)
+        {
+            metrics_.exact_match = true;
+            return metrics_;
+        }
+        if (metrics_.has_first_mismatch)
+        {
+            metrics_.first_mismatch_index =
+                UnravelIndex(metrics_.first_mismatch_flat_index, shape);
+        }
+        metrics_.exact_match = all_equal_;
+        if (finite_count_ > 0)
+        {
+            metrics_.mean_abs_error = sum_abs_ / static_cast<double>(finite_count_);
+            metrics_.rmse = std::sqrt(sum_sq_ / static_cast<double>(finite_count_));
+        }
+        if (norm_ref_ > 0.0 && norm_act_ > 0.0)
+        {
+            metrics_.cosine_similarity = dot_ / (std::sqrt(norm_ref_) * std::sqrt(norm_act_));
+            metrics_.cosine_similarity =
+                std::max(-1.0, std::min(1.0, metrics_.cosine_similarity));
+        }
+        else if (norm_ref_ == 0.0 && norm_act_ == 0.0)
+        {
+            metrics_.cosine_similarity = 1.0;
+        }
+        else
+        {
+            metrics_.cosine_similarity = 0.0;
+        }
+        return metrics_;
     }
-    if (norm_ref > 0.0 && norm_act > 0.0)
+
+private:
+    Tolerance tolerance_;
+    Metrics metrics_;
+    double sum_abs_ = 0.0;
+    double sum_sq_ = 0.0;
+    double dot_ = 0.0;
+    double norm_ref_ = 0.0;
+    double norm_act_ = 0.0;
+    std::int64_t finite_count_ = 0;
+    bool all_equal_ = true;
+};
+
+template <typename T>
+inline Metrics ComputeMetricsTyped(const std::byte *ref_bytes,
+                                   const std::byte *act_bytes,
+                                   std::size_t count,
+                                   const std::vector<std::int64_t> &shape,
+                                   const Tolerance &tolerance)
+{
+    const auto *ref = reinterpret_cast<const T *>(ref_bytes);
+    const auto *act = reinterpret_cast<const T *>(act_bytes);
+    MetricAccumulator acc(count, tolerance);
+    for (std::size_t i = 0; i < count; ++i)
     {
-        metrics.cosine_similarity = dot / (std::sqrt(norm_ref) * std::sqrt(norm_act));
-        metrics.cosine_similarity =
-            std::max(-1.0, std::min(1.0, metrics.cosine_similarity));
+        acc.Add(i, static_cast<float>(ref[i]), static_cast<float>(act[i]));
     }
-    else if (norm_ref == 0.0 && norm_act == 0.0)
+    return acc.Finalize(shape);
+}
+
+inline Metrics ComputeMetricsPacked4(const std::uint8_t *ref,
+                                     const std::uint8_t *act,
+                                     std::size_t count,
+                                     const std::array<float, 16> &lut,
+                                     const std::vector<std::int64_t> &shape,
+                                     const Tolerance &tolerance)
+{
+    MetricAccumulator acc(count, tolerance);
+    const std::size_t full_bytes = count >> 1;
+    for (std::size_t b = 0; b < full_bytes; ++b)
     {
-        metrics.cosine_similarity = 1.0;
+        const std::uint8_t rb = ref[b];
+        const std::uint8_t ab = act[b];
+        const std::size_t base = b << 1;
+        acc.Add(base, lut[rb & 0x0Fu], lut[ab & 0x0Fu]);
+        acc.Add(base + 1, lut[rb >> 4], lut[ab >> 4]);
     }
-    else
+    if ((count & 1u) != 0)
     {
-        metrics.cosine_similarity = 0.0;
+        acc.Add(count - 1, lut[ref[full_bytes] & 0x0Fu], lut[act[full_bytes] & 0x0Fu]);
     }
-    return metrics;
+    return acc.Finalize(shape);
+}
+
+inline Metrics ComputeMetricsPacked2(const std::uint8_t *ref,
+                                     const std::uint8_t *act,
+                                     std::size_t count,
+                                     const std::array<float, 4> &lut,
+                                     const std::vector<std::int64_t> &shape,
+                                     const Tolerance &tolerance)
+{
+    MetricAccumulator acc(count, tolerance);
+    const std::size_t full_bytes = count >> 2;
+    for (std::size_t b = 0; b < full_bytes; ++b)
+    {
+        const std::uint8_t rb = ref[b];
+        const std::uint8_t ab = act[b];
+        const std::size_t base = b << 2;
+        acc.Add(base, lut[rb & 0x03u], lut[ab & 0x03u]);
+        acc.Add(base + 1, lut[(rb >> 2) & 0x03u], lut[(ab >> 2) & 0x03u]);
+        acc.Add(base + 2, lut[(rb >> 4) & 0x03u], lut[(ab >> 4) & 0x03u]);
+        acc.Add(base + 3, lut[rb >> 6], lut[ab >> 6]);
+    }
+    const std::size_t rem = count & 3u;
+    if (rem != 0)
+    {
+        const std::uint8_t rb = ref[full_bytes];
+        const std::uint8_t ab = act[full_bytes];
+        const std::size_t base = full_bytes << 2;
+        for (std::size_t k = 0; k < rem; ++k)
+        {
+            const unsigned shift = static_cast<unsigned>(2 * k);
+            acc.Add(base + k, lut[(rb >> shift) & 0x03u], lut[(ab >> shift) & 0x03u]);
+        }
+    }
+    return acc.Finalize(shape);
+}
+
+inline Metrics ComputeMetricsStreaming(const IRTensor &reference,
+                                       const IRTensor &actual,
+                                       const Tolerance &tolerance)
+{
+    const DataType dtype = reference.dtype;
+    switch (dtype)
+    {
+    case DataType::kFloat32:
+    case DataType::kFloat16:
+    case DataType::kBFloat16:
+    case DataType::kFloat64:
+    case DataType::kFloat8E4M3FN:
+    case DataType::kFloat8E5M2:
+    case DataType::kInt4:
+    case DataType::kUInt4:
+    case DataType::kInt2:
+    case DataType::kUInt2:
+    case DataType::kBool:
+    case DataType::kInt8:
+    case DataType::kInt16:
+    case DataType::kInt32:
+    case DataType::kInt64:
+    case DataType::kUInt8:
+    case DataType::kUInt16:
+    case DataType::kUInt32:
+    case DataType::kUInt64:
+        break;
+    default:
+        throw IRTensorError(
+            std::string("cannot widen dtype ") + DataTypeName(dtype) + " to float32");
+    }
+
+    const std::int64_t signed_count = reference.Numel();
+    if (signed_count < 0)
+    {
+        throw IRTensorError("negative tensor element count");
+    }
+    const auto count = static_cast<std::size_t>(signed_count);
+    const std::uint64_t expected_bytes =
+        PayloadSize(dtype, static_cast<std::uint64_t>(count));
+    if (reference.data.size() != expected_bytes || actual.data.size() != expected_bytes)
+    {
+        throw IRTensorError(IsPacked(dtype) ? "packed payload size mismatch"
+                                            : "payload size mismatch");
+    }
+    if (const auto tail_mask = PackedTailMask(dtype, static_cast<std::uint64_t>(count));
+        tail_mask != 0)
+    {
+        if ((static_cast<std::uint8_t>(reference.data.back()) & tail_mask) != 0 ||
+            (static_cast<std::uint8_t>(actual.data.back()) & tail_mask) != 0)
+        {
+            throw IRTensorError(PackedTailError(dtype));
+        }
+    }
+
+    const std::byte *ref_bytes = reference.data.data();
+    const std::byte *act_bytes = actual.data.data();
+    const auto &shape = reference.shape;
+
+    switch (dtype)
+    {
+    case DataType::kFloat32:
+        return ComputeMetricsTyped<float>(ref_bytes, act_bytes, count, shape, tolerance);
+    case DataType::kFloat64:
+        return ComputeMetricsTyped<double>(ref_bytes, act_bytes, count, shape, tolerance);
+    case DataType::kFloat16:
+    {
+        const auto *ref = reinterpret_cast<const std::uint16_t *>(ref_bytes);
+        const auto *act = reinterpret_cast<const std::uint16_t *>(act_bytes);
+        MetricAccumulator acc(count, tolerance);
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            acc.Add(i, DecodeHalf(ref[i]), DecodeHalf(act[i]));
+        }
+        return acc.Finalize(shape);
+    }
+    case DataType::kBFloat16:
+    {
+        const auto *ref = reinterpret_cast<const std::uint16_t *>(ref_bytes);
+        const auto *act = reinterpret_cast<const std::uint16_t *>(act_bytes);
+        MetricAccumulator acc(count, tolerance);
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            acc.Add(i, DecodeBFloat16(ref[i]), DecodeBFloat16(act[i]));
+        }
+        return acc.Finalize(shape);
+    }
+    case DataType::kFloat8E4M3FN:
+    case DataType::kFloat8E5M2:
+    {
+        const auto &lut = Float8LookupTable(dtype);
+        const auto *ref = reinterpret_cast<const std::uint8_t *>(ref_bytes);
+        const auto *act = reinterpret_cast<const std::uint8_t *>(act_bytes);
+        MetricAccumulator acc(count, tolerance);
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            acc.Add(i, lut[ref[i]], lut[act[i]]);
+        }
+        return acc.Finalize(shape);
+    }
+    case DataType::kInt4:
+        return ComputeMetricsPacked4(reinterpret_cast<const std::uint8_t *>(ref_bytes),
+                                     reinterpret_cast<const std::uint8_t *>(act_bytes),
+                                     count, kInt4LookupTable, shape, tolerance);
+    case DataType::kUInt4:
+        return ComputeMetricsPacked4(reinterpret_cast<const std::uint8_t *>(ref_bytes),
+                                     reinterpret_cast<const std::uint8_t *>(act_bytes),
+                                     count, kUInt4LookupTable, shape, tolerance);
+    case DataType::kInt2:
+        return ComputeMetricsPacked2(reinterpret_cast<const std::uint8_t *>(ref_bytes),
+                                     reinterpret_cast<const std::uint8_t *>(act_bytes),
+                                     count, kInt2LookupTable, shape, tolerance);
+    case DataType::kUInt2:
+        return ComputeMetricsPacked2(reinterpret_cast<const std::uint8_t *>(ref_bytes),
+                                     reinterpret_cast<const std::uint8_t *>(act_bytes),
+                                     count, kUInt2LookupTable, shape, tolerance);
+    case DataType::kInt8:
+        return ComputeMetricsTyped<std::int8_t>(ref_bytes, act_bytes, count, shape, tolerance);
+    case DataType::kInt16:
+        return ComputeMetricsTyped<std::int16_t>(ref_bytes, act_bytes, count, shape, tolerance);
+    case DataType::kInt32:
+        return ComputeMetricsTyped<std::int32_t>(ref_bytes, act_bytes, count, shape, tolerance);
+    case DataType::kInt64:
+        return ComputeMetricsTyped<std::int64_t>(ref_bytes, act_bytes, count, shape, tolerance);
+    case DataType::kUInt8:
+    case DataType::kBool:
+        return ComputeMetricsTyped<std::uint8_t>(ref_bytes, act_bytes, count, shape, tolerance);
+    case DataType::kUInt16:
+        return ComputeMetricsTyped<std::uint16_t>(ref_bytes, act_bytes, count, shape, tolerance);
+    case DataType::kUInt32:
+        return ComputeMetricsTyped<std::uint32_t>(ref_bytes, act_bytes, count, shape, tolerance);
+    case DataType::kUInt64:
+        return ComputeMetricsTyped<std::uint64_t>(ref_bytes, act_bytes, count, shape, tolerance);
+    default:
+        throw IRTensorError(
+            std::string("cannot widen dtype ") + DataTypeName(dtype) + " to float32");
+    }
+}
+
+} // namespace detail
+
+inline Metrics ComputeMetrics(const std::vector<float> &reference,
+                              const std::vector<float> &actual,
+                              const std::vector<std::int64_t> &shape,
+                              const Tolerance &tolerance)
+{
+    if (reference.size() != actual.size())
+    {
+        Metrics metrics;
+        metrics.element_count = static_cast<std::int64_t>(reference.size());
+        metrics.mismatch_count = metrics.element_count;
+        return metrics;
+    }
+
+    detail::MetricAccumulator acc(reference.size(), tolerance);
+    for (std::size_t i = 0; i < reference.size(); ++i)
+    {
+        acc.Add(i, reference[i], actual[i]);
+    }
+    return acc.Finalize(shape);
 }
 
 // Compare two tensors. Layout differences are reported but, matching the
@@ -241,8 +487,7 @@ inline ComparisonResult CompareTensors(const IRTensor &reference, const IRTensor
     }
 
     const Tolerance tolerance = Tolerance::ForDataType(reference.dtype);
-    result.metrics = ComputeMetrics(reference.AsFloat32(), actual.AsFloat32(),
-                                    reference.shape, tolerance);
+    result.metrics = detail::ComputeMetricsStreaming(reference, actual, tolerance);
 
     const bool values_ok = result.metrics.mismatch_count == 0;
     const bool layout_ok = !result.layout.AnyMismatch();

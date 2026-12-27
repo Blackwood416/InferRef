@@ -291,6 +291,111 @@ inline const std::array<float, 256> &Float8LookupTable(DataType dtype)
     throw IRTensorError("DecodeFloat8 requires a supported FP8 dtype");
 }
 
+inline constexpr std::array<float, 16> kInt4LookupTable = {
+    0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  5.0f,  6.0f,  7.0f,
+    -8.0f, -7.0f, -6.0f, -5.0f, -4.0f, -3.0f, -2.0f, -1.0f};
+
+inline constexpr std::array<float, 16> kUInt4LookupTable = {
+    0.0f, 1.0f, 2.0f,  3.0f,  4.0f,  5.0f,  6.0f,  7.0f,
+    8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f};
+
+inline constexpr std::array<float, 4> kInt2LookupTable = {
+    0.0f, 1.0f, -2.0f, -1.0f};
+
+inline constexpr std::array<float, 4> kUInt2LookupTable = {
+    0.0f, 1.0f, 2.0f, 3.0f};
+
+inline float DecodeBFloat16(std::uint16_t raw)
+{
+    const std::uint32_t bits = static_cast<std::uint32_t>(raw) << 16;
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+inline float DecodeHalf(std::uint16_t half)
+{
+    const std::uint32_t sign = static_cast<std::uint32_t>(half & 0x8000u) << 16;
+    const std::uint32_t exponent = (half >> 10) & 0x1Fu;
+    const std::uint32_t mantissa = half & 0x3FFu;
+    std::uint32_t bits = 0;
+
+    if (exponent == 0)
+    {
+        if (mantissa != 0)
+        {
+            // Subnormal: renormalise into a float32 normal.
+            std::uint32_t shift = 0;
+            std::uint32_t value = mantissa;
+            while ((value & 0x400u) == 0)
+            {
+                value <<= 1;
+                ++shift;
+            }
+            value &= 0x3FFu;
+            bits = sign | ((127 - 15 - shift) << 23) | (value << 13);
+        }
+        else
+        {
+            bits = sign;
+        }
+    }
+    else if (exponent == 0x1Fu)
+    {
+        bits = sign | 0x7F800000u | (mantissa << 13);
+    }
+    else
+    {
+        bits = sign | ((exponent + 127 - 15) << 23) | (mantissa << 13);
+    }
+
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline void Unpack4BitToFloat(const std::uint8_t *src, std::size_t count,
+                              const std::array<float, 16> &lut, float *out)
+{
+    const std::size_t full_bytes = count >> 1;
+    for (std::size_t b = 0; b < full_bytes; ++b)
+    {
+        const std::uint8_t byte = src[b];
+        const std::size_t base = b << 1;
+        out[base] = lut[byte & 0x0Fu];
+        out[base + 1] = lut[byte >> 4];
+    }
+    if ((count & 1u) != 0)
+    {
+        out[count - 1] = lut[src[full_bytes] & 0x0Fu];
+    }
+}
+
+inline void Unpack2BitToFloat(const std::uint8_t *src, std::size_t count,
+                              const std::array<float, 4> &lut, float *out)
+{
+    const std::size_t full_bytes = count >> 2;
+    for (std::size_t b = 0; b < full_bytes; ++b)
+    {
+        const std::uint8_t byte = src[b];
+        const std::size_t base = b << 2;
+        out[base] = lut[byte & 0x03u];
+        out[base + 1] = lut[(byte >> 2) & 0x03u];
+        out[base + 2] = lut[(byte >> 4) & 0x03u];
+        out[base + 3] = lut[byte >> 6];
+    }
+    const std::size_t rem = count & 3u;
+    if (rem != 0)
+    {
+        const std::uint8_t byte = src[full_bytes];
+        const std::size_t base = full_bytes << 2;
+        for (std::size_t k = 0; k < rem; ++k)
+        {
+            out[base + k] = lut[(byte >> (2 * k)) & 0x03u];
+        }
+    }
+}
+
 } // namespace detail
 
 // Native FP8 decoding only: no scale/zero-point or FNUZ reinterpretation.
@@ -362,36 +467,36 @@ public:
                 tail_mask != 0 &&
                 (static_cast<std::uint8_t>(data.back()) & tail_mask) != 0)
                 throw IRTensorError(PackedTailError(dtype));
-            const bool two_bit =
-                dtype == DataType::kInt2 || dtype == DataType::kUInt2;
-            const int bits = two_bit ? 2 : 4;
-            const int per_byte = 8 / bits;
-            const int mask = (1 << bits) - 1;
-            for (std::int64_t i = 0; i < count; ++i)
-            {
-                const auto byte = static_cast<std::uint8_t>(
-                    data[static_cast<std::size_t>(i / per_byte)]);
-                int code = (byte >> (bits * (i % per_byte))) & mask;
-                if ((dtype == DataType::kInt4 && code >= 8) ||
-                    (dtype == DataType::kInt2 && code >= 2))
-                {
-                    code -= 1 << bits;
-                }
-                out[static_cast<std::size_t>(i)] = static_cast<float>(code);
-            }
+            const auto *src = reinterpret_cast<const std::uint8_t *>(data.data());
+            const auto n = static_cast<std::size_t>(count);
+            if (dtype == DataType::kInt4)
+                detail::Unpack4BitToFloat(src, n, detail::kInt4LookupTable, out.data());
+            else if (dtype == DataType::kUInt4)
+                detail::Unpack4BitToFloat(src, n, detail::kUInt4LookupTable, out.data());
+            else if (dtype == DataType::kInt2)
+                detail::Unpack2BitToFloat(src, n, detail::kInt2LookupTable, out.data());
+            else
+                detail::Unpack2BitToFloat(src, n, detail::kUInt2LookupTable, out.data());
             break;
         }
         case DataType::kFloat8E4M3FN:
         case DataType::kFloat8E5M2:
         {
-            for (std::int64_t i = 0; i < count; ++i)
-                out[static_cast<std::size_t>(i)] = DecodeFloat8(
-                    static_cast<std::uint8_t>(data[static_cast<std::size_t>(i)]), dtype);
+            const auto &lut = detail::Float8LookupTable(dtype);
+            const auto *src = reinterpret_cast<const std::uint8_t *>(data.data());
+            const auto n = static_cast<std::size_t>(count);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                out[i] = lut[src[i]];
+            }
             break;
         }
         case DataType::kFloat32:
         {
-            std::memcpy(out.data(), data.data(), data.size());
+            if (!data.empty())
+            {
+                std::memcpy(out.data(), data.data(), data.size());
+            }
             break;
         }
         case DataType::kFloat64:
@@ -409,10 +514,7 @@ public:
             const auto *src = reinterpret_cast<const std::uint16_t *>(data.data());
             for (std::int64_t i = 0; i < count; ++i)
             {
-                const std::uint32_t bits = static_cast<std::uint32_t>(src[i]) << 16;
-                float value = 0.0f;
-                std::memcpy(&value, &bits, sizeof(value));
-                out[static_cast<std::size_t>(i)] = value;
+                out[static_cast<std::size_t>(i)] = detail::DecodeBFloat16(src[i]);
             }
             break;
         }
@@ -421,7 +523,7 @@ public:
             const auto *src = reinterpret_cast<const std::uint16_t *>(data.data());
             for (std::int64_t i = 0; i < count; ++i)
             {
-                out[static_cast<std::size_t>(i)] = DecodeHalf(src[i]);
+                out[static_cast<std::size_t>(i)] = detail::DecodeHalf(src[i]);
             }
             break;
         }
@@ -498,43 +600,7 @@ private:
 
     static float DecodeHalf(std::uint16_t half)
     {
-        const std::uint32_t sign = static_cast<std::uint32_t>(half & 0x8000u) << 16;
-        const std::uint32_t exponent = (half >> 10) & 0x1Fu;
-        const std::uint32_t mantissa = half & 0x3FFu;
-        std::uint32_t bits = 0;
-
-        if (exponent == 0)
-        {
-            if (mantissa != 0)
-            {
-                // Subnormal: renormalise into a float32 normal.
-                std::uint32_t shift = 0;
-                std::uint32_t value = mantissa;
-                while ((value & 0x400u) == 0)
-                {
-                    value <<= 1;
-                    ++shift;
-                }
-                value &= 0x3FFu;
-                bits = sign | ((127 - 15 - shift) << 23) | (value << 13);
-            }
-            else
-            {
-                bits = sign;
-            }
-        }
-        else if (exponent == 0x1Fu)
-        {
-            bits = sign | 0x7F800000u | (mantissa << 13);
-        }
-        else
-        {
-            bits = sign | ((exponent + 127 - 15) << 23) | (mantissa << 13);
-        }
-
-        float out = 0.0f;
-        std::memcpy(&out, &bits, sizeof(out));
-        return out;
+        return detail::DecodeHalf(half);
     }
 };
 
@@ -566,12 +632,19 @@ inline std::size_t HeaderSizeForRank(std::size_t rank)
     return (fixed + 7) / 8 * 8;
 }
 
-} // namespace detail
-
-// Decode an .irtensor from a memory buffer.
-inline IRTensor DecodeIRTensor(const std::byte *buffer, std::size_t size)
+struct ParsedFixedHeader
 {
-    if (size < detail::kFixedHeaderSize)
+    std::uint16_t header_size = 0;
+    std::uint16_t rank = 0;
+    DataType dtype = DataType::kInvalid;
+    std::uint32_t flags = 0;
+    std::uint64_t numel = 0;
+    std::uint64_t payload_nbytes = 0;
+};
+
+inline ParsedFixedHeader ParseFixedHeader(const std::byte *buffer, std::uint64_t total_size)
+{
+    if (total_size < kFixedHeaderSize)
     {
         throw IRTensorError("file too short to be an .irtensor");
     }
@@ -580,56 +653,63 @@ inline IRTensor DecodeIRTensor(const std::byte *buffer, std::size_t size)
         throw IRTensorError("bad magic: not an .irtensor file");
     }
 
-    const auto version = detail::ReadLE<std::uint16_t>(buffer, 4);
+    const auto version = ReadLE<std::uint16_t>(buffer, 4);
     if (version != kTensorFormatVersion && version != kPackedTensorFormatVersion)
     {
         throw IRTensorError("unsupported .irtensor version " + std::to_string(version));
     }
 
-    const auto header_size = detail::ReadLE<std::uint16_t>(buffer, 6);
-    const auto dtype_code = detail::ReadLE<std::uint16_t>(buffer, 8);
-    const auto flags = detail::ReadLE<std::uint32_t>(buffer, 10);
-    const auto rank = detail::ReadLE<std::uint16_t>(buffer, 14);
-    const auto numel = detail::ReadLE<std::uint64_t>(buffer, 18);
-    const auto payload_nbytes = detail::ReadLE<std::uint64_t>(buffer, 26);
+    ParsedFixedHeader parsed;
+    parsed.header_size = ReadLE<std::uint16_t>(buffer, 6);
+    const auto dtype_code = ReadLE<std::uint16_t>(buffer, 8);
+    parsed.flags = ReadLE<std::uint32_t>(buffer, 10);
+    parsed.rank = ReadLE<std::uint16_t>(buffer, 14);
+    parsed.numel = ReadLE<std::uint64_t>(buffer, 18);
+    parsed.payload_nbytes = ReadLE<std::uint64_t>(buffer, 26);
 
-    if (header_size != detail::HeaderSizeForRank(rank))
+    if (parsed.header_size != HeaderSizeForRank(parsed.rank))
     {
         throw IRTensorError("header_size does not match rank");
     }
-    if (size < header_size || payload_nbytes > size - header_size)
+    if (total_size < parsed.header_size || parsed.payload_nbytes > total_size - parsed.header_size)
     {
         throw IRTensorError("truncated .irtensor payload");
     }
 
-    IRTensor tensor;
-    tensor.dtype = static_cast<DataType>(dtype_code);
-    tensor.flags = flags;
-    if (DataTypeBits(tensor.dtype) == 0)
+    parsed.dtype = static_cast<DataType>(dtype_code);
+    if (DataTypeBits(parsed.dtype) == 0)
     {
         throw IRTensorError("unknown dtype code " + std::to_string(dtype_code));
     }
-    if (version != (IsPacked(tensor.dtype) ? kPackedTensorFormatVersion : kTensorFormatVersion))
+    if (version != (IsPacked(parsed.dtype) ? kPackedTensorFormatVersion : kTensorFormatVersion))
         throw IRTensorError("dtype and tensor format version disagree");
-    if (detail::ReadLE<std::uint16_t>(buffer, 16) != 0 || !(flags & kFlagCanonicalContiguous))
+    if (ReadLE<std::uint16_t>(buffer, 16) != 0 || !(parsed.flags & kFlagCanonicalContiguous))
         throw IRTensorError("invalid reserved field or noncanonical payload");
-    if (PayloadSize(tensor.dtype, numel) != payload_nbytes)
+    if (PayloadSize(parsed.dtype, parsed.numel) != parsed.payload_nbytes)
     {
         throw IRTensorError("payload_nbytes inconsistent with numel and dtype");
     }
+    return parsed;
+}
 
-    tensor.shape.resize(rank);
-    tensor.stride.resize(rank);
-    std::size_t offset = detail::kFixedHeaderSize;
-    for (std::uint16_t i = 0; i < rank; ++i, offset += 8)
+inline IRTensor ParseVariableHeader(const ParsedFixedHeader &fixed, const std::byte *var_header)
+{
+    IRTensor tensor;
+    tensor.dtype = fixed.dtype;
+    tensor.flags = fixed.flags;
+    tensor.shape.resize(fixed.rank);
+    tensor.stride.resize(fixed.rank);
+
+    std::size_t offset = 0;
+    for (std::uint16_t i = 0; i < fixed.rank; ++i, offset += 8)
     {
-        tensor.shape[i] = detail::ReadLE<std::int64_t>(buffer, offset);
+        tensor.shape[i] = ReadLE<std::int64_t>(var_header, offset);
     }
-    for (std::uint16_t i = 0; i < rank; ++i, offset += 8)
+    for (std::uint16_t i = 0; i < fixed.rank; ++i, offset += 8)
     {
-        tensor.stride[i] = detail::ReadLE<std::int64_t>(buffer, offset);
+        tensor.stride[i] = ReadLE<std::int64_t>(var_header, offset);
     }
-    tensor.storage_offset = detail::ReadLE<std::int64_t>(buffer, offset);
+    tensor.storage_offset = ReadLE<std::int64_t>(var_header, offset);
 
     std::uint64_t shape_numel = 1;
     for (const auto dim : tensor.shape)
@@ -638,22 +718,33 @@ inline IRTensor DecodeIRTensor(const std::byte *buffer, std::size_t size)
             throw IRTensorError("negative dimension or shape product overflow");
         shape_numel *= static_cast<std::uint64_t>(dim);
     }
-    if (shape_numel != numel) throw IRTensorError("shape product differs from logical numel");
-    if (const auto tail_mask = PackedTailMask(tensor.dtype, numel);
+    if (shape_numel != fixed.numel) throw IRTensorError("shape product differs from logical numel");
+    return tensor;
+}
+
+} // namespace detail
+
+// Decode an .irtensor from a memory buffer.
+inline IRTensor DecodeIRTensor(const std::byte *buffer, std::size_t size)
+{
+    const auto fixed = detail::ParseFixedHeader(buffer, static_cast<std::uint64_t>(size));
+    IRTensor tensor = detail::ParseVariableHeader(fixed, buffer + detail::kFixedHeaderSize);
+    if (const auto tail_mask = PackedTailMask(tensor.dtype, fixed.numel);
         tail_mask != 0 &&
-        (static_cast<std::uint8_t>(buffer[header_size + payload_nbytes - 1]) & tail_mask))
+        (static_cast<std::uint8_t>(buffer[fixed.header_size + fixed.payload_nbytes - 1]) & tail_mask))
         throw IRTensorError(PackedTailError(tensor.dtype));
 
-    tensor.data.resize(static_cast<std::size_t>(payload_nbytes));
-    if (payload_nbytes != 0)
+    tensor.data.resize(static_cast<std::size_t>(fixed.payload_nbytes));
+    if (fixed.payload_nbytes != 0)
     {
-        std::memcpy(tensor.data.data(), buffer + header_size,
-                    static_cast<std::size_t>(payload_nbytes));
+        std::memcpy(tensor.data.data(), buffer + fixed.header_size,
+                    static_cast<std::size_t>(fixed.payload_nbytes));
     }
     return tensor;
 }
 
-// Read an .irtensor from disk.
+// Read an .irtensor from disk directly into tensor.data without buffering the
+// entire file in a temporary copy.
 inline IRTensor ReadIRTensor(const std::string &path)
 {
     std::ifstream stream(path, std::ios::binary | std::ios::ate);
@@ -661,15 +752,58 @@ inline IRTensor ReadIRTensor(const std::string &path)
     {
         throw IRTensorError("cannot open " + path);
     }
-    const std::streamsize size = stream.tellg();
-    stream.seekg(0, std::ios::beg);
-
-    std::vector<std::byte> buffer(static_cast<std::size_t>(size));
-    if (size > 0 && !stream.read(reinterpret_cast<char *>(buffer.data()), size))
+    const std::streampos end_pos = stream.tellg();
+    if (end_pos < 0)
     {
         throw IRTensorError("cannot read " + path);
     }
-    return DecodeIRTensor(buffer.data(), buffer.size());
+    const auto file_size = static_cast<std::uint64_t>(end_pos);
+    if (file_size < detail::kFixedHeaderSize)
+    {
+        throw IRTensorError("file too short to be an .irtensor");
+    }
+    stream.seekg(0, std::ios::beg);
+
+    std::array<std::byte, detail::kFixedHeaderSize> fixed_header{};
+    if (!stream.read(reinterpret_cast<char *>(fixed_header.data()),
+                     static_cast<std::streamsize>(detail::kFixedHeaderSize)))
+    {
+        throw IRTensorError("cannot read " + path);
+    }
+
+    const auto fixed = detail::ParseFixedHeader(fixed_header.data(), file_size);
+    const std::size_t var_header_size =
+        static_cast<std::size_t>(fixed.header_size) - detail::kFixedHeaderSize;
+
+    std::array<std::byte, 256> small_var_header{};
+    std::vector<std::byte> large_var_header;
+    std::byte *var_header_ptr = small_var_header.data();
+    if (var_header_size > small_var_header.size())
+    {
+        large_var_header.resize(var_header_size);
+        var_header_ptr = large_var_header.data();
+    }
+    if (!stream.read(reinterpret_cast<char *>(var_header_ptr),
+                     static_cast<std::streamsize>(var_header_size)))
+    {
+        throw IRTensorError("cannot read " + path);
+    }
+
+    IRTensor tensor = detail::ParseVariableHeader(fixed, var_header_ptr);
+    tensor.data.resize(static_cast<std::size_t>(fixed.payload_nbytes));
+    if (fixed.payload_nbytes != 0 &&
+        !stream.read(reinterpret_cast<char *>(tensor.data.data()),
+                     static_cast<std::streamsize>(fixed.payload_nbytes)))
+    {
+        throw IRTensorError("cannot read " + path);
+    }
+    if (const auto tail_mask = PackedTailMask(tensor.dtype, fixed.numel);
+        tail_mask != 0 &&
+        (static_cast<std::uint8_t>(tensor.data.back()) & tail_mask))
+    {
+        throw IRTensorError(PackedTailError(tensor.dtype));
+    }
+    return tensor;
 }
 
 // Write an .irtensor, so an engine can emit results in the InferRef output
