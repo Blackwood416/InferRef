@@ -873,34 +873,22 @@ inline void RequireMlxParameter(const IRTensor &tensor,
     }
 }
 
-// Decode signed/unsigned 8-bit or packed 2/4-bit storage codes to int32.
-inline std::vector<std::int32_t> DecodeCodes(const IRTensor &codes)
+// Validate signed/unsigned 8-bit or packed 2/4-bit code payload size and tail
+// bits without allocating an intermediate decoded buffer.
+inline void ValidateCodePayload(const IRTensor &codes)
 {
     const std::int64_t count = codes.Numel();
-    std::vector<std::int32_t> out(static_cast<std::size_t>(count));
     switch (codes.dtype)
     {
     case DataType::kInt8:
     case DataType::kUInt8:
-    {
         if (codes.data.size() != static_cast<std::size_t>(count))
             throw QuantizationError("8-bit code payload size mismatch");
-        const bool is_unsigned = codes.dtype == DataType::kUInt8;
-        for (std::int64_t i = 0; i < count; ++i)
-        {
-            out[static_cast<std::size_t>(i)] = is_unsigned
-                ? static_cast<std::int32_t>(
-                      static_cast<std::uint8_t>(codes.data[static_cast<std::size_t>(i)]))
-                : static_cast<std::int32_t>(
-                      static_cast<std::int8_t>(codes.data[static_cast<std::size_t>(i)]));
-        }
-        return out;
-    }
+        return;
     case DataType::kInt4:
     case DataType::kUInt4:
     case DataType::kInt2:
     case DataType::kUInt2:
-    {
         if (codes.data.size() !=
             PayloadSize(codes.dtype, static_cast<std::uint64_t>(count)))
         {
@@ -913,30 +901,211 @@ inline std::vector<std::int32_t> DecodeCodes(const IRTensor &codes)
         {
             throw QuantizationError(PackedTailError(codes.dtype));
         }
-        const bool two_bit =
-            codes.dtype == DataType::kInt2 || codes.dtype == DataType::kUInt2;
-        const int bits = two_bit ? 2 : 4;
-        const int per_byte = 8 / bits;
-        const int mask = (1 << bits) - 1;
-        for (std::int64_t i = 0; i < count; ++i)
-        {
-            const auto byte = static_cast<std::uint8_t>(
-                codes.data[static_cast<std::size_t>(i / per_byte)]);
-            std::int32_t code = (byte >> (bits * (i % per_byte))) & mask;
-            if ((codes.dtype == DataType::kInt4 && code >= 8) ||
-                (codes.dtype == DataType::kInt2 && code >= 2))
-            {
-                code -= 1 << bits;
-            }
-            out[static_cast<std::size_t>(i)] = code;
-        }
-        return out;
-    }
+        return;
     default:
         throw QuantizationError(std::string("codes must use int8, int4, uint4, "
                                             "int2, or uint2 storage, not ") +
                                 DataTypeName(codes.dtype));
     }
+}
+
+template <DataType Dtype>
+struct CodeDtypeTag
+{
+    static constexpr DataType value = Dtype;
+};
+
+template <DataType Dtype>
+constexpr std::pair<std::int64_t, std::int64_t> CodeDtypeBounds()
+{
+    if constexpr (Dtype == DataType::kInt8)
+        return {-128, 127};
+    else if constexpr (Dtype == DataType::kUInt8)
+        return {0, 255};
+    else if constexpr (Dtype == DataType::kInt4)
+        return {-8, 7};
+    else if constexpr (Dtype == DataType::kUInt4)
+        return {0, 15};
+    else if constexpr (Dtype == DataType::kInt2)
+        return {-2, 1};
+    else
+        return {0, 3};
+}
+
+template <typename Fn>
+inline void DispatchCodeDtype(DataType dtype, Fn &&fn)
+{
+    switch (dtype)
+    {
+    case DataType::kInt8:
+        fn(CodeDtypeTag<DataType::kInt8>{});
+        return;
+    case DataType::kUInt8:
+        fn(CodeDtypeTag<DataType::kUInt8>{});
+        return;
+    case DataType::kInt4:
+        fn(CodeDtypeTag<DataType::kInt4>{});
+        return;
+    case DataType::kUInt4:
+        fn(CodeDtypeTag<DataType::kUInt4>{});
+        return;
+    case DataType::kInt2:
+        fn(CodeDtypeTag<DataType::kInt2>{});
+        return;
+    case DataType::kUInt2:
+        fn(CodeDtypeTag<DataType::kUInt2>{});
+        return;
+    default:
+        throw QuantizationError(std::string("codes must use int8, int4, uint4, "
+                                            "int2, or uint2 storage, not ") +
+                                DataTypeName(dtype));
+    }
+}
+
+template <bool Signed>
+inline std::int32_t DecodeNibble(std::uint8_t nibble)
+{
+    if constexpr (Signed)
+        return static_cast<std::int32_t>(nibble ^ 0x08u) - 8;
+    else
+        return static_cast<std::int32_t>(nibble);
+}
+
+template <bool Signed>
+inline std::int32_t DecodeTwoBit(std::uint8_t bits)
+{
+    if constexpr (Signed)
+        return static_cast<std::int32_t>(bits ^ 0x02u) - 2;
+    else
+        return static_cast<std::int32_t>(bits);
+}
+
+// Stream decoded codes over [begin, end) directly from `data` using bit shifts
+// and masks, handling arbitrary (including non-byte-aligned) span boundaries.
+template <DataType Dtype, typename ElemFn>
+inline void ForEachCodeInSpan(const std::byte *data, std::size_t begin,
+                              std::size_t end, ElemFn &&elem_fn)
+{
+    if constexpr (Dtype == DataType::kInt8)
+    {
+        const auto *src = reinterpret_cast<const std::int8_t *>(data);
+        for (std::size_t i = begin; i < end; ++i)
+            elem_fn(i, static_cast<std::int32_t>(src[i]));
+    }
+    else if constexpr (Dtype == DataType::kUInt8)
+    {
+        const auto *src = reinterpret_cast<const std::uint8_t *>(data);
+        for (std::size_t i = begin; i < end; ++i)
+            elem_fn(i, static_cast<std::int32_t>(src[i]));
+    }
+    else if constexpr (Dtype == DataType::kInt4 || Dtype == DataType::kUInt4)
+    {
+        constexpr bool kSigned = Dtype == DataType::kInt4;
+        std::size_t i = begin;
+        if (i < end && (i & 1u) != 0u)
+        {
+            const auto byte = static_cast<std::uint8_t>(data[i >> 1]);
+            elem_fn(i, DecodeNibble<kSigned>(static_cast<std::uint8_t>(byte >> 4)));
+            ++i;
+        }
+        while (end - i >= 2u)
+        {
+            const auto byte = static_cast<std::uint8_t>(data[i >> 1]);
+            elem_fn(i, DecodeNibble<kSigned>(static_cast<std::uint8_t>(byte & 0x0Fu)));
+            elem_fn(i + 1u, DecodeNibble<kSigned>(static_cast<std::uint8_t>(byte >> 4)));
+            i += 2u;
+        }
+        if (i < end)
+        {
+            const auto byte = static_cast<std::uint8_t>(data[i >> 1]);
+            elem_fn(i, DecodeNibble<kSigned>(static_cast<std::uint8_t>(byte & 0x0Fu)));
+        }
+    }
+    else if constexpr (Dtype == DataType::kInt2 || Dtype == DataType::kUInt2)
+    {
+        constexpr bool kSigned = Dtype == DataType::kInt2;
+        std::size_t i = begin;
+        if (i < end && (i & 3u) != 0u)
+        {
+            const auto byte = static_cast<std::uint8_t>(data[i >> 2]);
+            while (i < end && (i & 3u) != 0u)
+            {
+                const unsigned shift = static_cast<unsigned>((i & 3u) << 1);
+                elem_fn(i, DecodeTwoBit<kSigned>(
+                               static_cast<std::uint8_t>((byte >> shift) & 0x03u)));
+                ++i;
+            }
+        }
+        while (end - i >= 4u)
+        {
+            const auto byte = static_cast<std::uint8_t>(data[i >> 2]);
+            elem_fn(i, DecodeTwoBit<kSigned>(static_cast<std::uint8_t>(byte & 0x03u)));
+            elem_fn(i + 1u, DecodeTwoBit<kSigned>(
+                                static_cast<std::uint8_t>((byte >> 2) & 0x03u)));
+            elem_fn(i + 2u, DecodeTwoBit<kSigned>(
+                                static_cast<std::uint8_t>((byte >> 4) & 0x03u)));
+            elem_fn(i + 3u, DecodeTwoBit<kSigned>(
+                                static_cast<std::uint8_t>((byte >> 6) & 0x03u)));
+            i += 4u;
+        }
+        if (i < end)
+        {
+            const auto byte = static_cast<std::uint8_t>(data[i >> 2]);
+            while (i < end)
+            {
+                const unsigned shift = static_cast<unsigned>((i & 3u) << 1);
+                elem_fn(i, DecodeTwoBit<kSigned>(
+                               static_cast<std::uint8_t>((byte >> shift) & 0x03u)));
+                ++i;
+            }
+        }
+    }
+}
+
+// Non-owning view over float32 parameter data; owns a widened buffer only when
+// decoding reduced-precision (float16/bfloat16) MLX parameters.
+struct Float32View
+{
+    const float *borrowed = nullptr;
+    std::size_t count = 0;
+    std::vector<float> owned;
+
+    const float *data() const
+    {
+        return owned.empty() ? borrowed : owned.data();
+    }
+
+    std::size_t size() const { return count; }
+};
+
+inline Float32View BorrowFloat32(const IRTensor &tensor,
+                                 const std::string &label)
+{
+    const std::size_t count = static_cast<std::size_t>(tensor.Numel());
+    if (tensor.dtype != DataType::kFloat32 ||
+        tensor.data.size() != count * sizeof(float))
+    {
+        throw QuantizationError(label + " payload size mismatch");
+    }
+    Float32View view;
+    view.borrowed = count == 0 ? nullptr : tensor.TypedData<float>();
+    view.count = count;
+    return view;
+}
+
+inline Float32View BorrowOrWidenFloat32(const IRTensor &tensor,
+                                        const std::string &label)
+{
+    if (tensor.dtype == DataType::kFloat32)
+        return BorrowFloat32(tensor, label);
+    const std::size_t count = static_cast<std::size_t>(tensor.Numel());
+    const std::size_t elem_size = DataTypeSize(tensor.dtype);
+    if (elem_size == 0 || tensor.data.size() != count * elem_size)
+        throw QuantizationError(label + " payload size mismatch");
+    Float32View view;
+    view.owned = tensor.AsFloat32();
+    view.count = view.owned.size();
+    return view;
 }
 
 inline const IRTensor &Parameter(const std::map<std::int64_t, IRTensor> &values,
@@ -949,10 +1118,12 @@ inline const IRTensor &Parameter(const std::map<std::int64_t, IRTensor> &values,
     return found->second;
 }
 
-inline void RequireFinitePositiveScale(const std::vector<float> &scale, bool allow_zero)
+inline void RequireFinitePositiveScale(const float *scale, std::size_t count,
+                                       bool allow_zero)
 {
-    for (const float value : scale)
+    for (std::size_t i = 0; i < count; ++i)
     {
+        const float value = scale[i];
         if (!std::isfinite(value) || value < 0.0f || (!allow_zero && value == 0.0f))
         {
             throw QuantizationError(
@@ -963,12 +1134,12 @@ inline void RequireFinitePositiveScale(const std::vector<float> &scale, bool all
     }
 }
 
-inline void RequireAllFinite(const std::vector<float> &values,
+inline void RequireAllFinite(const float *values, std::size_t count,
                              const std::string &message)
 {
-    for (const float value : values)
+    for (std::size_t i = 0; i < count; ++i)
     {
-        if (!std::isfinite(value))
+        if (!std::isfinite(values[i]))
             throw QuantizationError(message);
     }
 }
@@ -1142,7 +1313,7 @@ inline std::vector<float> DequantizeQuantizationFloat32(
         if (spec.has_zero_point || spec.has_codebook || !spec.has_bias)
             throw QuantizationError(
                 "MLX affine quantization requires a bias and no zero point");
-        const std::vector<std::int32_t> raw = detail::DecodeCodes(codes);
+        detail::ValidateCodePayload(codes);
         // CodeRange() is scheme-aware for MLX affine, so uint8 storage for
         // 3/5/6-bit schemes still rejects codes above 2**bits - 1 here.
         const auto code_range = spec.CodeRange();
@@ -1152,36 +1323,73 @@ inline std::vector<float> DequantizeQuantizationFloat32(
         const IRTensor &scale_tensor = detail::Parameter(
             parameters, spec.scale_value_id, "scale");
         detail::RequireMlxParameter(scale_tensor, parameter_shape, "scale");
-        const std::vector<float> scale = scale_tensor.AsFloat32();
-        detail::RequireAllFinite(scale,
+        const detail::Float32View scale =
+            detail::BorrowOrWidenFloat32(scale_tensor, "scale");
+        detail::RequireAllFinite(scale.data(), scale.size(),
                                  "MLX affine scale values must be finite");
         const IRTensor &bias_tensor = detail::Parameter(
             parameters, spec.bias_value_id, "bias");
         detail::RequireMlxParameter(bias_tensor, parameter_shape, "bias");
-        const std::vector<float> bias = bias_tensor.AsFloat32();
-        detail::RequireAllFinite(bias,
+        const detail::Float32View bias =
+            detail::BorrowOrWidenFloat32(bias_tensor, "bias");
+        detail::RequireAllFinite(bias.data(), bias.size(),
                                  "MLX affine bias values must be finite");
         std::vector<float> out(static_cast<std::size_t>(count));
-        const std::int32_t *raw_ptr = raw.data();
+        const std::byte *codes_ptr = codes.data.data();
         const float *scale_ptr = scale.data();
         const float *bias_ptr = bias.data();
         float *out_ptr = out.data();
-        detail::ForEachQuantizedSpan(
-            spec, count, parameter_shape,
-            [raw_ptr, scale_ptr, bias_ptr, out_ptr, low, high](
-                std::size_t begin, std::size_t end,
-                std::size_t parameter_index) {
-                const float s = scale_ptr[parameter_index];
-                const float b = bias_ptr[parameter_index];
-                for (std::size_t i = begin; i < end; ++i)
+        detail::DispatchCodeDtype(
+            codes.dtype,
+            [&](auto tag) {
+                constexpr DataType kDtype = decltype(tag)::value;
+                constexpr auto kBounds = detail::CodeDtypeBounds<kDtype>();
+                const bool needs_range_check =
+                    low > kBounds.first || high < kBounds.second;
+                if (needs_range_check)
                 {
-                    const std::int32_t code = raw_ptr[i];
-                    if (code < low || code > high)
-                        throw QuantizationError("codes outside storage range");
-                    const float product = static_cast<float>(code) * s;
-                    const float value = product + b;
-                    detail::RequireFiniteResult(value);
-                    out_ptr[i] = value;
+                    detail::ForEachQuantizedSpan(
+                        spec, count, parameter_shape,
+                        [codes_ptr, scale_ptr, bias_ptr, out_ptr, low, high](
+                            std::size_t begin, std::size_t end,
+                            std::size_t parameter_index) {
+                            const float s = scale_ptr[parameter_index];
+                            const float b = bias_ptr[parameter_index];
+                            detail::ForEachCodeInSpan<kDtype>(
+                                codes_ptr, begin, end,
+                                [s, b, out_ptr, low, high](std::size_t i,
+                                                           std::int32_t code) {
+                                    if (code < low || code > high)
+                                        throw QuantizationError(
+                                            "codes outside storage range");
+                                    const float product =
+                                        static_cast<float>(code) * s;
+                                    const float value = product + b;
+                                    detail::RequireFiniteResult(value);
+                                    out_ptr[i] = value;
+                                });
+                        });
+                }
+                else
+                {
+                    detail::ForEachQuantizedSpan(
+                        spec, count, parameter_shape,
+                        [codes_ptr, scale_ptr, bias_ptr, out_ptr](
+                            std::size_t begin, std::size_t end,
+                            std::size_t parameter_index) {
+                            const float s = scale_ptr[parameter_index];
+                            const float b = bias_ptr[parameter_index];
+                            detail::ForEachCodeInSpan<kDtype>(
+                                codes_ptr, begin, end,
+                                [s, b, out_ptr](std::size_t i,
+                                                std::int32_t code) {
+                                    const float product =
+                                        static_cast<float>(code) * s;
+                                    const float value = product + b;
+                                    detail::RequireFiniteResult(value);
+                                    out_ptr[i] = value;
+                                });
+                        });
                 }
             });
         return out;
@@ -1194,13 +1402,14 @@ inline std::vector<float> DequantizeQuantizationFloat32(
                 "scaled FP8 supports only symmetric scale multiplication");
         if (codes.data.size() != static_cast<std::size_t>(count))
             throw QuantizationError("FP8 codes payload size mismatch");
+        const std::vector<std::int64_t> scale_shape = spec.ParameterShape();
         const IRTensor &scale_tensor =
             detail::Parameter(parameters, spec.scale_value_id, "scale");
         detail::RequireParameterShape(scale_tensor, DataType::kFloat32,
-                                      spec.ParameterShape(), "scale");
-        const std::vector<float> scale = scale_tensor.AsFloat32();
-        detail::RequireFinitePositiveScale(scale, false);
-        const std::vector<std::int64_t> scale_shape = spec.ParameterShape();
+                                      scale_shape, "scale");
+        const detail::Float32View scale =
+            detail::BorrowFloat32(scale_tensor, "scale");
+        detail::RequireFinitePositiveScale(scale.data(), scale.size(), false);
         std::vector<float> out(static_cast<std::size_t>(count));
         const float *fp8_lut =
             detail::Float8LookupTable(expected_codes_dtype).data();
@@ -1271,12 +1480,12 @@ inline std::vector<float> DequantizeQuantizationFloat32(
                 if (global_tensor.data.size() != sizeof(float))
                     throw QuantizationError(
                         "global scale must be a float32 scalar");
-                const std::vector<float> global = global_tensor.AsFloat32();
-                if (global.size() != 1 || !std::isfinite(global[0]))
+                const float global_value = global_tensor.TypedData<float>()[0];
+                if (!std::isfinite(global_value))
                     throw QuantizationError(
                         "global scale must be a finite float32 scalar");
                 const float divisor = 448.0f * 6.0f;
-                inv = global[0] / divisor;
+                inv = global_value / divisor;
             }
         }
         else
@@ -1330,36 +1539,42 @@ inline std::vector<float> DequantizeQuantizationFloat32(
         }
         else
         {
-            const std::vector<std::int32_t> raw = detail::DecodeCodes(codes);
-            const std::int32_t *raw_ptr = raw.data();
+            detail::ValidateCodePayload(codes);
+            const std::byte *codes_ptr = codes.data.data();
             const bool use_global_scale =
                 spec.scheme == "mlx-nvfp4/v1" && spec.has_global_scale;
-            detail::ForEachQuantizedSpan(
-                spec, count, parameter_shape,
-                [raw_ptr, scale_ptr, out_ptr, use_global_scale, inv](
-                    std::size_t begin, std::size_t end,
-                    std::size_t parameter_index) {
-                    const float s = use_global_scale
-                        ? scale_ptr[parameter_index] * inv
-                        : scale_ptr[parameter_index];
-                    for (std::size_t i = begin; i < end; ++i)
-                    {
-                        const std::int32_t code = raw_ptr[i];
-                        if (code < 0 || code > 15)
-                            throw QuantizationError(
-                                "FP4 codes outside storage range");
-                        const float fp4 =
-                            FP4_E2M1_TABLE[static_cast<std::size_t>(code)];
-                        const float value = fp4 * s;
-                        detail::RequireFiniteResult(value);
-                        out_ptr[i] = value;
-                    }
+            detail::DispatchCodeDtype(
+                codes.dtype,
+                [&](auto tag) {
+                    constexpr DataType kDtype = decltype(tag)::value;
+                    detail::ForEachQuantizedSpan(
+                        spec, count, parameter_shape,
+                        [codes_ptr, scale_ptr, out_ptr, use_global_scale, inv](
+                            std::size_t begin, std::size_t end,
+                            std::size_t parameter_index) {
+                            const float s = use_global_scale
+                                ? scale_ptr[parameter_index] * inv
+                                : scale_ptr[parameter_index];
+                            detail::ForEachCodeInSpan<kDtype>(
+                                codes_ptr, begin, end,
+                                [s, out_ptr](std::size_t i,
+                                             std::int32_t code) {
+                                    if (code < 0 || code > 15)
+                                        throw QuantizationError(
+                                            "FP4 codes outside storage range");
+                                    const float fp4 = FP4_E2M1_TABLE
+                                        [static_cast<std::size_t>(code)];
+                                    const float value = fp4 * s;
+                                    detail::RequireFiniteResult(value);
+                                    out_ptr[i] = value;
+                                });
+                        });
                 });
         }
         return out;
     }
 
-    const std::vector<std::int32_t> raw = detail::DecodeCodes(codes);
+    detail::ValidateCodePayload(codes);
     const auto code_range = spec.CodeRange();
     const std::int64_t low = code_range.first;
     const std::int64_t high = code_range.second;
@@ -1370,26 +1585,48 @@ inline std::vector<float> DequantizeQuantizationFloat32(
             parameters, spec.scale_value_id, "block scale");
         detail::RequireParameterShape(scale_tensor, DataType::kFloat32,
                                       spec.ParameterShape(), "block scale");
-        const std::vector<float> scale = scale_tensor.AsFloat32();
-        detail::RequireFinitePositiveScale(scale, true);
+        const detail::Float32View scale =
+            detail::BorrowFloat32(scale_tensor, "block scale");
+        detail::RequireFinitePositiveScale(scale.data(), scale.size(), true);
         const IRTensor &codebook = detail::Parameter(
             parameters, spec.codebook_value_id, "codebook");
         if (!IsNf4Codebook(codebook))
             throw QuantizationError(
                 "codebook values do not match bitsandbytes-nf4/v1");
 
-        const std::vector<float> book = codebook.AsFloat32();
+        const detail::Float32View book =
+            detail::BorrowFloat32(codebook, "codebook");
         std::vector<float> out(static_cast<std::size_t>(count));
-        for (std::int64_t i = 0; i < count; ++i)
-        {
-            const std::int32_t index = raw[static_cast<std::size_t>(i)];
-            if (index < 0 || index > 15)
-                throw QuantizationError("NF4 codebook index outside [0, 15]");
-            const float value = book[static_cast<std::size_t>(index)] *
-                                scale[static_cast<std::size_t>(i / spec.group_size)];
-            detail::RequireFiniteResult(value);
-            out[static_cast<std::size_t>(i)] = value;
-        }
+        const std::byte *codes_ptr = codes.data.data();
+        const float *scale_ptr = scale.data();
+        const float *book_ptr = book.data();
+        float *out_ptr = out.data();
+        const std::size_t total = static_cast<std::size_t>(count);
+        const std::size_t group_size = static_cast<std::size_t>(spec.group_size);
+        detail::DispatchCodeDtype(
+            codes.dtype,
+            [&](auto tag) {
+                constexpr DataType kDtype = decltype(tag)::value;
+                for (std::size_t begin = 0, block = 0; begin < total; ++block)
+                {
+                    const std::size_t end =
+                        begin + std::min(group_size, total - begin);
+                    const float s = scale_ptr[block];
+                    detail::ForEachCodeInSpan<kDtype>(
+                        codes_ptr, begin, end,
+                        [book_ptr, s, out_ptr](std::size_t i,
+                                               std::int32_t index) {
+                            if (index < 0 || index > 15)
+                                throw QuantizationError(
+                                    "NF4 codebook index outside [0, 15]");
+                            const float value =
+                                book_ptr[static_cast<std::size_t>(index)] * s;
+                            detail::RequireFiniteResult(value);
+                            out_ptr[i] = value;
+                        });
+                    begin = end;
+                }
+            });
         return out;
     }
 
@@ -1402,45 +1639,91 @@ inline std::vector<float> DequantizeQuantizationFloat32(
             parameters, spec.scale_value_id, "block scale");
         detail::RequireParameterShape(scale_tensor, DataType::kFloat32,
                                       spec.ParameterShape(), "block scale");
-        const std::vector<float> scale = scale_tensor.AsFloat32();
-        detail::RequireAllFinite(scale, "LUT block scales must be finite");
+        const detail::Float32View scale =
+            detail::BorrowFloat32(scale_tensor, "block scale");
+        detail::RequireAllFinite(scale.data(), scale.size(),
+                                 "LUT block scales must be finite");
         const IRTensor &codebook = detail::Parameter(
             parameters, spec.codebook_value_id, "codebook");
         detail::RequireParameterShape(
             codebook, DataType::kFloat32, {spec.CodebookLength()}, "codebook");
-        const std::vector<float> book = codebook.AsFloat32();
+        const detail::Float32View book =
+            detail::BorrowFloat32(codebook, "codebook");
         detail::RequireAllFinite(
-            book, "LUT codebook must contain only finite values");
+            book.data(), book.size(),
+            "LUT codebook must contain only finite values");
         if (!spec.has_group_size || spec.group_size < 1)
             throw QuantizationError("group_size must be an integer >= 1");
         std::vector<float> out(static_cast<std::size_t>(count));
-        for (std::int64_t i = 0; i < count; ++i)
-        {
-            const std::int32_t code = raw[static_cast<std::size_t>(i)];
-            if (code < low || code > high)
-                throw QuantizationError("LUT codes outside storage range");
-            const std::int64_t block = i / spec.group_size;
-            if (block < 0 ||
-                static_cast<std::size_t>(block) >= scale.size())
-                throw QuantizationError("LUT block scale index out of range");
-            const float value = book[static_cast<std::size_t>(code)] *
-                                scale[static_cast<std::size_t>(block)];
-            if (!std::isfinite(value))
-                throw QuantizationError(
-                    "LUT dequantization overflow in float32");
-            out[static_cast<std::size_t>(i)] = value;
-        }
+        const std::byte *codes_ptr = codes.data.data();
+        const float *scale_ptr = scale.data();
+        const std::size_t scale_count = scale.size();
+        const float *book_ptr = book.data();
+        float *out_ptr = out.data();
+        const std::size_t total = static_cast<std::size_t>(count);
+        const std::size_t group_size = static_cast<std::size_t>(spec.group_size);
+        detail::DispatchCodeDtype(
+            codes.dtype,
+            [&](auto tag) {
+                constexpr DataType kDtype = decltype(tag)::value;
+                constexpr auto kBounds = detail::CodeDtypeBounds<kDtype>();
+                const bool needs_range_check =
+                    low > kBounds.first || high < kBounds.second;
+                for (std::size_t begin = 0, block = 0; begin < total; ++block)
+                {
+                    if (block >= scale_count)
+                        throw QuantizationError(
+                            "LUT block scale index out of range");
+                    const std::size_t end =
+                        begin + std::min(group_size, total - begin);
+                    const float s = scale_ptr[block];
+                    if (needs_range_check)
+                    {
+                        detail::ForEachCodeInSpan<kDtype>(
+                            codes_ptr, begin, end,
+                            [book_ptr, s, out_ptr, low, high](
+                                std::size_t i, std::int32_t code) {
+                                if (code < low || code > high)
+                                    throw QuantizationError(
+                                        "LUT codes outside storage range");
+                                const float value =
+                                    book_ptr[static_cast<std::size_t>(code)] * s;
+                                if (!std::isfinite(value))
+                                    throw QuantizationError(
+                                        "LUT dequantization overflow in float32");
+                                out_ptr[i] = value;
+                            });
+                    }
+                    else
+                    {
+                        detail::ForEachCodeInSpan<kDtype>(
+                            codes_ptr, begin, end,
+                            [book_ptr, s, out_ptr](std::size_t i,
+                                                   std::int32_t code) {
+                                const float value =
+                                    book_ptr[static_cast<std::size_t>(code)] * s;
+                                if (!std::isfinite(value))
+                                    throw QuantizationError(
+                                        "LUT dequantization overflow in float32");
+                                out_ptr[i] = value;
+                            });
+                    }
+                    begin = end;
+                }
+            });
         return out;
     }
 
+    const std::vector<std::int64_t> scale_shape = spec.ParameterShape();
     const IRTensor &scale_tensor =
         detail::Parameter(parameters, spec.scale_value_id, "scale");
     detail::RequireParameterShape(scale_tensor, DataType::kFloat32,
-                                  spec.ParameterShape(), "scale");
-    const std::vector<float> scale = scale_tensor.AsFloat32();
-    detail::RequireFinitePositiveScale(scale, false);
+                                  scale_shape, "scale");
+    const detail::Float32View scale =
+        detail::BorrowFloat32(scale_tensor, "scale");
+    detail::RequireFinitePositiveScale(scale.data(), scale.size(), false);
 
-    std::vector<float> zero(scale.size(), 0.0f);
+    std::vector<float> zero;
     if (spec.has_zero_point)
     {
         const IRTensor &zero_tensor = detail::Parameter(
@@ -1449,7 +1732,12 @@ inline std::vector<float> DequantizeQuantizationFloat32(
             ? DataType::kUInt8
             : DataType::kInt8;
         detail::RequireParameterShape(zero_tensor, zero_dtype,
-                                      spec.ParameterShape(), "zero point");
+                                      scale_shape, "zero point");
+        if (zero_tensor.data.size() !=
+            static_cast<std::size_t>(zero_tensor.Numel()))
+        {
+            throw QuantizationError("zero point payload size mismatch");
+        }
         zero = zero_tensor.AsFloat32();
         for (const float value : zero)
         {
@@ -1459,27 +1747,107 @@ inline std::vector<float> DequantizeQuantizationFloat32(
         }
     }
 
-    const std::vector<std::int64_t> scale_shape = spec.ParameterShape();
     std::vector<float> out(static_cast<std::size_t>(count));
-    const std::int32_t *raw_ptr = raw.data();
+    const std::byte *codes_ptr = codes.data.data();
     const float *scale_ptr = scale.data();
-    const float *zero_ptr = zero.data();
+    const float *zero_ptr = spec.has_zero_point ? zero.data() : nullptr;
     float *out_ptr = out.data();
-    detail::ForEachQuantizedSpan(
-        spec, count, scale_shape,
-        [raw_ptr, scale_ptr, zero_ptr, out_ptr, low, high](
-            std::size_t begin, std::size_t end,
-            std::size_t parameter_index) {
-            const float s = scale_ptr[parameter_index];
-            const float z = zero_ptr[parameter_index];
-            for (std::size_t i = begin; i < end; ++i)
+    detail::DispatchCodeDtype(
+        codes.dtype,
+        [&](auto tag) {
+            constexpr DataType kDtype = decltype(tag)::value;
+            constexpr auto kBounds = detail::CodeDtypeBounds<kDtype>();
+            const bool needs_range_check =
+                low > kBounds.first || high < kBounds.second;
+            if (zero_ptr != nullptr)
             {
-                const std::int32_t code = raw_ptr[i];
-                if (code < low || code > high)
-                    throw QuantizationError("codes outside storage range");
-                const float value = (static_cast<float>(code) - z) * s;
-                detail::RequireFiniteResult(value);
-                out_ptr[i] = value;
+                if (needs_range_check)
+                {
+                    detail::ForEachQuantizedSpan(
+                        spec, count, scale_shape,
+                        [codes_ptr, scale_ptr, zero_ptr, out_ptr, low, high](
+                            std::size_t begin, std::size_t end,
+                            std::size_t parameter_index) {
+                            const float s = scale_ptr[parameter_index];
+                            const float z = zero_ptr[parameter_index];
+                            detail::ForEachCodeInSpan<kDtype>(
+                                codes_ptr, begin, end,
+                                [s, z, out_ptr, low, high](std::size_t i,
+                                                           std::int32_t code) {
+                                    if (code < low || code > high)
+                                        throw QuantizationError(
+                                            "codes outside storage range");
+                                    const float value =
+                                        (static_cast<float>(code) - z) * s;
+                                    detail::RequireFiniteResult(value);
+                                    out_ptr[i] = value;
+                                });
+                        });
+                }
+                else
+                {
+                    detail::ForEachQuantizedSpan(
+                        spec, count, scale_shape,
+                        [codes_ptr, scale_ptr, zero_ptr, out_ptr](
+                            std::size_t begin, std::size_t end,
+                            std::size_t parameter_index) {
+                            const float s = scale_ptr[parameter_index];
+                            const float z = zero_ptr[parameter_index];
+                            detail::ForEachCodeInSpan<kDtype>(
+                                codes_ptr, begin, end,
+                                [s, z, out_ptr](std::size_t i,
+                                                std::int32_t code) {
+                                    const float value =
+                                        (static_cast<float>(code) - z) * s;
+                                    detail::RequireFiniteResult(value);
+                                    out_ptr[i] = value;
+                                });
+                        });
+                }
+            }
+            else
+            {
+                if (needs_range_check)
+                {
+                    detail::ForEachQuantizedSpan(
+                        spec, count, scale_shape,
+                        [codes_ptr, scale_ptr, out_ptr, low, high](
+                            std::size_t begin, std::size_t end,
+                            std::size_t parameter_index) {
+                            const float s = scale_ptr[parameter_index];
+                            detail::ForEachCodeInSpan<kDtype>(
+                                codes_ptr, begin, end,
+                                [s, out_ptr, low, high](std::size_t i,
+                                                        std::int32_t code) {
+                                    if (code < low || code > high)
+                                        throw QuantizationError(
+                                            "codes outside storage range");
+                                    const float value =
+                                        static_cast<float>(code) * s;
+                                    detail::RequireFiniteResult(value);
+                                    out_ptr[i] = value;
+                                });
+                        });
+                }
+                else
+                {
+                    detail::ForEachQuantizedSpan(
+                        spec, count, scale_shape,
+                        [codes_ptr, scale_ptr, out_ptr](
+                            std::size_t begin, std::size_t end,
+                            std::size_t parameter_index) {
+                            const float s = scale_ptr[parameter_index];
+                            detail::ForEachCodeInSpan<kDtype>(
+                                codes_ptr, begin, end,
+                                [s, out_ptr](std::size_t i,
+                                             std::int32_t code) {
+                                    const float value =
+                                        static_cast<float>(code) * s;
+                                    detail::RequireFiniteResult(value);
+                                    out_ptr[i] = value;
+                                });
+                        });
+                }
             }
         });
     return out;

@@ -187,10 +187,21 @@ public:
     std::vector<float> DequantizeInputToFloat32(const std::string &name) const
     {
         const QuantizationSpec &spec = InputQuantization(name);
-        const IRTensor codes = Input(name);
+        const auto cached = quantized_inputs_.find(name);
+        const IRTensor *codes_ptr = nullptr;
+        IRTensor loaded_codes;
+        if (cached != quantized_inputs_.end())
+        {
+            codes_ptr = &cached->second;
+        }
+        else
+        {
+            loaded_codes = Input(name);
+            codes_ptr = &loaded_codes;
+        }
         try
         {
-            return DequantizeQuantizationFloat32(spec, codes,
+            return DequantizeQuantizationFloat32(spec, *codes_ptr,
                                                  quantization_parameters_);
         }
         catch (const QuantizationError &error)
