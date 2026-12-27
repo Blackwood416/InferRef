@@ -9,6 +9,7 @@ imported, and inputs are never mutated.
 
 from __future__ import annotations
 
+import codecs
 import math
 import struct
 from collections.abc import Mapping
@@ -39,6 +40,13 @@ _SCALAR_METADATA_FORMATS = {
     10: "<Q",
     11: "<q",
     12: "<d",
+}
+_U8 = struct.Struct("<B")
+_U32 = struct.Struct("<I")
+_U64 = struct.Struct("<Q")
+_SCALAR_METADATA_SPECS: dict[int, tuple[struct.Struct, str, int]] = {
+    tag: (compiled := struct.Struct(fmt), fmt[1], compiled.size)
+    for tag, fmt in _SCALAR_METADATA_FORMATS.items()
 }
 _BOOL_METADATA_TYPE = 7
 _STRING_METADATA_TYPE = 8
@@ -85,7 +93,7 @@ class GGUFModel:
     alignment: int
     data_offset: int
     tensors: tuple[GGUFTensorInfo, ...]
-    data: bytes
+    data: bytes | memoryview
 
     def tensor(self, name: str) -> GGUFTensorInfo:
         for info in self.tensors:
@@ -93,15 +101,56 @@ class GGUFModel:
                 return info
         raise QuantizationError(f"GGUF tensor {name!r} was not found")
 
+    def _raw_tensor_view(self, name: str) -> memoryview:
+        info = self.tensor(name)
+        start = self.data_offset + info.offset
+        view = (
+            self.data
+            if isinstance(self.data, memoryview)
+            else memoryview(self.data)
+        )
+        return view[start:start + info.nbytes]
+
     def raw_tensor(self, name: str) -> bytes:
         info = self.tensor(name)
         start = self.data_offset + info.offset
-        return self.data[start:start + info.nbytes]
+        if isinstance(self.data, bytes):
+            return self.data[start:start + info.nbytes]
+        return self.data[start:start + info.nbytes].tobytes()
+
+
+def _as_byte_view(
+    data: bytes | bytearray | memoryview,
+) -> tuple[bytes | memoryview, memoryview]:
+    if isinstance(data, bytes):
+        return data, memoryview(data)
+    if isinstance(data, bytearray):
+        view = memoryview(data).toreadonly()
+        return view, view
+    if isinstance(data, memoryview):
+        if data.c_contiguous:
+            if data.ndim == 1 and data.format == "B":
+                view = data.toreadonly()
+            else:
+                try:
+                    view = data.cast("B").toreadonly()
+                except (TypeError, ValueError):
+                    view = memoryview(data.tobytes())
+        else:
+            view = memoryview(data.tobytes())
+        return view, view
+    raise QuantizationError("GGUF input must be bytes-like")
 
 
 class _GGUFReader:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
+    __slots__ = ("_view", "_bytes", "_size", "_offset")
+
+    def __init__(
+        self, view: memoryview, raw_bytes: bytes | None = None
+    ) -> None:
+        self._view = view
+        self._bytes = raw_bytes
+        self._size = len(view)
         self._offset = 0
 
     @property
@@ -110,34 +159,42 @@ class _GGUFReader:
 
     @property
     def remaining(self) -> int:
-        return len(self._data) - self._offset
+        return self._size - self._offset
+
+    def take_view(self, size: int, label: str) -> memoryview:
+        offset = self._offset
+        if size < 0 or size > self._size - offset:
+            raise QuantizationError(f"truncated GGUF {label}")
+        self._offset = offset + size
+        return self._view[offset:offset + size]
 
     def take(self, size: int, label: str) -> bytes:
-        if size < 0 or size > self.remaining:
-            raise QuantizationError(f"truncated GGUF {label}")
-        start = self._offset
-        self._offset += size
-        return self._data[start:start + size]
+        return self.take_view(size, label).tobytes()
 
-    def unpack(self, fmt: str, label: str):
-        return struct.unpack(fmt, self.take(struct.calcsize(fmt), label))[0]
+    def unpack_struct(self, compiled: struct.Struct, label: str) -> Any:
+        offset = self._offset
+        size = compiled.size
+        if size > self._size - offset:
+            raise QuantizationError(f"truncated GGUF {label}")
+        self._offset = offset + size
+        return compiled.unpack_from(self._view, offset)[0]
 
 
 def _read_string(reader: _GGUFReader, label: str) -> str:
-    length = reader.unpack("<Q", f"{label} length")
-    raw = reader.take(length, label)
+    length = reader.unpack_struct(_U64, f"{label} length")
+    raw = reader.take_view(length, label)
     try:
-        return raw.decode("utf-8")
+        return codecs.utf_8_decode(raw, "strict", True)[0]
     except UnicodeDecodeError:
         raise QuantizationError(f"invalid UTF-8 in GGUF {label}") from None
 
 
 def _read_metadata_value(reader: _GGUFReader, value_type: int, depth: int = 0) -> Any:
-    fmt = _SCALAR_METADATA_FORMATS.get(value_type)
-    if fmt is not None:
-        return reader.unpack(fmt, "metadata value")
+    spec = _SCALAR_METADATA_SPECS.get(value_type)
+    if spec is not None:
+        return reader.unpack_struct(spec[0], "metadata value")
     if value_type == _BOOL_METADATA_TYPE:
-        raw = reader.unpack("<B", "bool metadata value")
+        raw = reader.unpack_struct(_U8, "bool metadata value")
         if raw not in (0, 1):
             raise QuantizationError("GGUF bool metadata value must be 0 or 1")
         return bool(raw)
@@ -146,14 +203,78 @@ def _read_metadata_value(reader: _GGUFReader, value_type: int, depth: int = 0) -
     if value_type == _ARRAY_METADATA_TYPE:
         if depth >= _MAX_ARRAY_DEPTH:
             raise QuantizationError("GGUF metadata arrays are nested too deeply")
-        element_type = reader.unpack("<I", "array element type")
-        count = reader.unpack("<Q", "array count")
+        element_type = reader.unpack_struct(_U32, "array element type")
+        count = reader.unpack_struct(_U64, "array count")
         if element_type not in range(13):
             raise QuantizationError(
                 f"unknown GGUF metadata value type {element_type}"
             )
         if count > reader.remaining:
             raise QuantizationError("truncated GGUF metadata array")
+        if count == 0:
+            return ()
+        element_spec = _SCALAR_METADATA_SPECS.get(element_type)
+        if element_spec is not None:
+            _, fmt_char, item_size = element_spec
+            total_bytes = count * item_size
+            if total_bytes > reader.remaining:
+                raise QuantizationError("truncated GGUF metadata value")
+            offset = reader._offset
+            reader._offset = offset + total_bytes
+            return struct.unpack_from(f"<{count}{fmt_char}", reader._view, offset)
+        if element_type == _BOOL_METADATA_TYPE:
+            slice_view = reader.take_view(count, "bool metadata value")
+            if np.any(np.frombuffer(slice_view, dtype=np.uint8) > 1):
+                raise QuantizationError("GGUF bool metadata value must be 0 or 1")
+            return tuple(map(bool, slice_view))
+        if element_type == _STRING_METADATA_TYPE:
+            if count * 8 > reader.remaining:
+                raise QuantizationError("truncated GGUF metadata string length")
+            size = reader._size
+            offset = reader._offset
+            unpack_u64 = _U64.unpack_from
+            items: list[str] = []
+            append = items.append
+            raw_bytes = reader._bytes
+            try:
+                if raw_bytes is not None:
+                    for _ in range(count):
+                        if offset + 8 > size:
+                            raise QuantizationError(
+                                "truncated GGUF metadata string length"
+                            )
+                        length = unpack_u64(raw_bytes, offset)[0]
+                        offset += 8
+                        end = offset + length
+                        if end > size:
+                            raise QuantizationError(
+                                "truncated GGUF metadata string"
+                            )
+                        append(raw_bytes[offset:end].decode())
+                        offset = end
+                else:
+                    view = reader._view
+                    decode_utf8 = codecs.utf_8_decode
+                    for _ in range(count):
+                        if offset + 8 > size:
+                            raise QuantizationError(
+                                "truncated GGUF metadata string length"
+                            )
+                        length = unpack_u64(view, offset)[0]
+                        offset += 8
+                        end = offset + length
+                        if end > size:
+                            raise QuantizationError(
+                                "truncated GGUF metadata string"
+                            )
+                        append(decode_utf8(view[offset:end], "strict", True)[0])
+                        offset = end
+            except UnicodeDecodeError:
+                raise QuantizationError(
+                    "invalid UTF-8 in GGUF metadata string"
+                ) from None
+            reader._offset = offset
+            return tuple(items)
         return tuple(
             _read_metadata_value(reader, element_type, depth + 1)
             for _ in range(count)
@@ -169,7 +290,7 @@ def _read_metadata(reader: _GGUFReader, count: int) -> dict[str, Any]:
         key = _read_string(reader, "metadata key")
         if key in metadata:
             raise QuantizationError(f"duplicate GGUF metadata key {key!r}")
-        value_type = reader.unpack("<I", "metadata value type")
+        value_type = reader.unpack_struct(_U32, "metadata value type")
         metadata[key] = _read_metadata_value(reader, value_type)
     return metadata
 
@@ -184,16 +305,16 @@ def _read_tensors(reader: _GGUFReader, count: int) -> tuple[GGUFTensorInfo, ...]
         if name in names:
             raise QuantizationError(f"duplicate GGUF tensor name {name!r}")
         names.add(name)
-        rank = reader.unpack("<I", "tensor rank")
+        rank = reader.unpack_struct(_U32, "tensor rank")
         if rank == 0 or rank > _MAX_TENSOR_RANK:
             raise QuantizationError(f"unsupported GGUF tensor rank {rank}")
         if rank * 8 > reader.remaining:
             raise QuantizationError("truncated GGUF tensor dimensions")
         dims = tuple(
-            reader.unpack("<Q", "tensor dimension") for _ in range(rank)
+            reader.unpack_struct(_U64, "tensor dimension") for _ in range(rank)
         )
-        ggml_type = reader.unpack("<I", "tensor ggml type")
-        offset = reader.unpack("<Q", "tensor offset")
+        ggml_type = reader.unpack_struct(_U32, "tensor ggml type")
+        offset = reader.unpack_struct(_U64, "tensor offset")
         layout = _GGML_LAYOUTS.get(ggml_type)
         if layout is None:
             raise QuantizationError(f"unsupported GGUF ggml type {ggml_type}")
@@ -228,20 +349,17 @@ def _read_tensors(reader: _GGUFReader, count: int) -> tuple[GGUFTensorInfo, ...]
 
 def parse_gguf(data: bytes | bytearray | memoryview) -> GGUFModel:
     """Parse and validate a little-endian GGUF v2/v3 file without mutation."""
-    if isinstance(data, memoryview):
-        raw = data.tobytes()
-    elif isinstance(data, (bytes, bytearray)):
-        raw = bytes(data)
-    else:
-        raise QuantizationError("GGUF input must be bytes-like")
-    reader = _GGUFReader(raw)
-    if reader.take(4, "magic") != GGUF_MAGIC:
+    stored_data, view = _as_byte_view(data)
+    reader = _GGUFReader(
+        view, stored_data if isinstance(stored_data, bytes) else None
+    )
+    if reader.take_view(4, "magic") != GGUF_MAGIC:
         raise QuantizationError("bad GGUF magic")
-    version = reader.unpack("<I", "version")
+    version = reader.unpack_struct(_U32, "version")
     if version not in SUPPORTED_GGUF_VERSIONS:
         raise QuantizationError(f"unsupported GGUF version {version}")
-    tensor_count = reader.unpack("<Q", "tensor count")
-    metadata_count = reader.unpack("<Q", "metadata count")
+    tensor_count = reader.unpack_struct(_U64, "tensor count")
+    metadata_count = reader.unpack_struct(_U64, "metadata count")
     metadata = _read_metadata(reader, metadata_count)
     tensors = _read_tensors(reader, tensor_count)
     alignment = metadata.get("general.alignment", DEFAULT_GGUF_ALIGNMENT)
@@ -250,9 +368,10 @@ def parse_gguf(data: bytes | bytearray | memoryview) -> GGUFModel:
             "GGUF general.alignment must be a positive power of two"
         )
     data_offset = (reader.position + alignment - 1) // alignment * alignment
-    if data_offset > len(raw):
+    total_size = len(view)
+    if data_offset > total_size:
         raise QuantizationError("GGUF alignment padding exceeds file size")
-    data_size = len(raw) - data_offset
+    data_size = total_size - data_offset
     for info in tensors:
         if info.offset > data_size or info.nbytes > data_size - info.offset:
             raise QuantizationError(
@@ -264,7 +383,7 @@ def parse_gguf(data: bytes | bytearray | memoryview) -> GGUFModel:
         alignment=alignment,
         data_offset=data_offset,
         tensors=tensors,
-        data=raw,
+        data=stored_data,
     )
 
 
@@ -298,7 +417,7 @@ def import_gguf(
     info = model.tensor(tensor_name)
     layout = _GGML_LAYOUTS[info.ggml_type]
     _check_parameter_ids(layout, zero_point_value_id, codebook_value_id)
-    raw = model.raw_tensor(tensor_name)
+    raw = model._raw_tensor_view(tensor_name)
     if info.ggml_type == 8:
         return _project_q8_0(info, raw, scale_value_id)
     if info.ggml_type == 2:
@@ -366,7 +485,7 @@ def _affine_uint4_spec(
 
 
 def _project_q8_0(
-    info: GGUFTensorInfo, raw: bytes, scale_value_id: int
+    info: GGUFTensorInfo, raw: bytes | memoryview, scale_value_id: int
 ) -> ImportedQuantization:
     blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 34)
     scales = _finite(_fp16_column(blocks, 0), "Q8_0 scale")
@@ -393,7 +512,7 @@ def _project_q8_0(
 
 def _project_q4_0(
     info: GGUFTensorInfo,
-    raw: bytes,
+    raw: bytes | memoryview,
     scale_value_id: int,
     zero_point_value_id: int,
 ) -> ImportedQuantization:
@@ -417,7 +536,7 @@ def _project_q4_0(
 
 def _project_q4_1(
     info: GGUFTensorInfo,
-    raw: bytes,
+    raw: bytes | memoryview,
     scale_value_id: int,
     zero_point_value_id: int,
 ) -> ImportedQuantization:
@@ -477,7 +596,7 @@ def _decode_q4_k_scales(
 
 def _project_q4_k(
     info: GGUFTensorInfo,
-    raw: bytes,
+    raw: bytes | memoryview,
     scale_value_id: int,
     zero_point_value_id: int,
 ) -> ImportedQuantization:
@@ -525,7 +644,7 @@ def _project_q4_k(
 
 def _project_q2_k(
     info: GGUFTensorInfo,
-    raw: bytes,
+    raw: bytes | memoryview,
     scale_value_id: int,
     codebook_value_id: int,
 ) -> ImportedQuantization:

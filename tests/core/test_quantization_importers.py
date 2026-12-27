@@ -489,6 +489,234 @@ def test_gguf_rejects_unknown_metadata_types_and_malformed_values():
         parse_gguf(builders.build_gguf(3, duplicate, [], b""))
 
 
+def test_parse_gguf_metadata_arrays_all_13_element_types_and_nesting():
+    array_cases = [
+        ("arr_u8", 0, [0, 1, 255], int),
+        ("arr_i8", 1, [-128, 0, 127], int),
+        ("arr_u16", 2, [0, 1024, 65535], int),
+        ("arr_i16", 3, [-32768, -1, 32767], int),
+        ("arr_u32", 4, [0, 100_000, 2**32 - 1], int),
+        ("arr_i32", 5, [-(2**31), -7, 2**31 - 1], int),
+        ("arr_f32", 6, [-1.5, 0.0, 2.25], float),
+        ("arr_bool", 7, [False, True, False, True], bool),
+        ("arr_str", 8, ["", "hello", "caf\u00e9", "\U0001f680"], str),
+        ("arr_u64", 10, [0, 2**63, 2**64 - 1], int),
+        ("arr_i64", 11, [-(2**63), 0, 2**63 - 1], int),
+        ("arr_f64", 12, [-3.25, 0.0, 6.5], float),
+    ]
+    metadata_entries = [
+        builders.pack_kv(key, 9, (tag, values))
+        for key, tag, values, _ in array_cases
+    ]
+    metadata_entries.append(
+        builders.pack_kv("arr_nested", 9, (9, [(4, [1, 2]), (4, []), (4, [3])]))
+    )
+    for tag in range(13):
+        metadata_entries.append(builders.pack_kv(f"empty_{tag}", 9, (tag, [])))
+
+    raw = builders.build_gguf(3, metadata_entries, [], b"")
+    for source in (raw, memoryview(raw)):
+        model = parse_gguf(source)
+        for key, _, expected_values, expected_type in array_cases:
+            actual = model.metadata[key]
+            assert actual == tuple(expected_values)
+            assert all(type(elem) is expected_type for elem in actual)
+        nested = model.metadata["arr_nested"]
+        assert nested == ((1, 2), (), (3,))
+        assert all(type(elem) is int for sub in nested for elem in sub)
+        for tag in range(13):
+            assert model.metadata[f"empty_{tag}"] == ()
+
+
+def test_gguf_rejects_malformed_metadata_arrays():
+    # Truncated scalar arrays where count <= remaining but count * item_size > remaining.
+    for tag, count, payload_bytes in ((4, 3, b"\x00" * 8), (10, 2, b"\x00" * 10)):
+        entry = (
+            builders.pack_string("k")
+            + struct.pack("<IIQ", 9, tag, count)
+            + payload_bytes
+        )
+        raw = b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + entry
+        with pytest.raises(QuantizationError, match="truncated"):
+            parse_gguf(raw)
+
+    # Truncated string array: truncated length field and truncated string payload.
+    trunc_len = (
+        b"GGUF"
+        + struct.pack("<IQQ", 3, 0, 1)
+        + builders.pack_string("k")
+        + struct.pack("<IIQ", 9, 8, 2)
+        + struct.pack("<Q", 0)
+        + b"\x00" * 4
+    )
+    trunc_payload = (
+        b"GGUF"
+        + struct.pack("<IQQ", 3, 0, 1)
+        + builders.pack_string("k")
+        + struct.pack("<IIQ", 9, 8, 1)
+        + struct.pack("<Q", 10)
+        + b"abcde"
+    )
+    for raw in (trunc_len, trunc_payload):
+        for source in (raw, memoryview(raw)):
+            with pytest.raises(QuantizationError, match="truncated"):
+                parse_gguf(source)
+
+    # Invalid UTF-8 inside string array (both invalid byte and incomplete multibyte).
+    for bad_bytes in (b"\xff", b"\xc3"):
+        bad_str_array = builders.build_gguf(
+            3,
+            [
+                builders.pack_string("k")
+                + struct.pack("<IIQ", 9, 8, 2)
+                + builders.pack_string("ok")
+                + struct.pack("<Q", len(bad_bytes))
+                + bad_bytes
+            ],
+            [],
+            b"",
+        )
+        for source in (bad_str_array, memoryview(bad_str_array)):
+            with pytest.raises(QuantizationError, match="UTF-8"):
+                parse_gguf(source)
+
+    # Non-binary bytes inside boolean array.
+    for bad_val in (2, 255):
+        bad_bool_array = builders.build_gguf(
+            3,
+            [
+                builders.pack_string("k")
+                + struct.pack("<IIQ", 9, 7, 3)
+                + bytes([0, bad_val, 1])
+            ],
+            [],
+            b"",
+        )
+        with pytest.raises(QuantizationError, match="bool"):
+            parse_gguf(bad_bool_array)
+
+    # Nested arrays at max depth (8) succeed, while depth 9 fails closed.
+    def _nested_array(depth: int):
+        val = (0, [1])
+        for _ in range(depth - 1):
+            val = (9, [val])
+        return val
+
+    ok_nested = builders.build_gguf(
+        3, [builders.pack_kv("k", 9, _nested_array(8))], [], b""
+    )
+    assert parse_gguf(ok_nested).metadata["k"] == ((((((((1,),),),),),),),)
+
+    too_deep = builders.build_gguf(
+        3, [builders.pack_kv("k", 9, _nested_array(9))], [], b""
+    )
+    with pytest.raises(QuantizationError, match="nested too deeply"):
+        parse_gguf(too_deep)
+
+    # Empty array with unknown element type still fails closed.
+    bad_empty = builders.build_gguf(
+        3, [builders.pack_kv("k", 9, (99, []))], [], b""
+    )
+    with pytest.raises(QuantizationError, match="metadata value type"):
+        parse_gguf(bad_empty)
+
+
+def test_parse_and_import_gguf_memoryview_variants_and_zero_copy():
+    fixture = builders.q4_0_fixture()
+    raw = fixture["data"]
+
+    # bytes input keeps bytes on GGUFModel.data and returns bytes from raw_tensor.
+    bytes_model = parse_gguf(raw)
+    assert isinstance(bytes_model.data, bytes)
+    assert isinstance(bytes_model.raw_tensor("weight"), bytes)
+
+    # bytearray input is not mutated, stores a read-only memoryview, and avoids copying.
+    ba = bytearray(raw)
+    snapshot = bytes(ba)
+    ba_model = parse_gguf(ba)
+    assert bytes(ba) == snapshot
+    assert isinstance(ba_model.data, memoryview)
+    assert ba_model.data.readonly is True
+    assert isinstance(ba_model.raw_tensor("weight"), bytes)
+    assert np.shares_memory(
+        np.frombuffer(ba_model.data, dtype=np.uint8),
+        np.frombuffer(ba, dtype=np.uint8),
+    )
+
+    # Contiguous 1-D memoryview avoids full-buffer copy.
+    mv = memoryview(raw)
+    mv_model = parse_gguf(mv)
+    assert isinstance(mv_model.data, memoryview)
+    assert mv_model.data.readonly is True
+    assert isinstance(mv_model.raw_tensor("weight"), bytes)
+    assert mv_model.raw_tensor("weight") == bytes_model.raw_tensor("weight")
+    assert np.shares_memory(
+        np.frombuffer(mv_model.data, dtype=np.uint8),
+        np.frombuffer(mv, dtype=np.uint8),
+    )
+    assert_roundtrip(
+        import_gguf(mv, tensor_name="weight", scale_value_id=10, zero_point_value_id=11),
+        fixture["expected"],
+    )
+
+    # Sliced C-contiguous memoryview avoids copying.
+    padded = b"\xaa\xbb\xcc" + raw + b"\xdd\xee"
+    sliced_mv = memoryview(padded)[3 : 3 + len(raw)]
+    sliced_model = parse_gguf(sliced_mv)
+    assert isinstance(sliced_model.data, memoryview)
+    assert sliced_model.data.readonly is True
+    assert sliced_model.tensors == bytes_model.tensors
+    assert np.shares_memory(
+        np.frombuffer(sliced_model.data, dtype=np.uint8),
+        np.frombuffer(sliced_mv, dtype=np.uint8),
+    )
+    assert_roundtrip(
+        import_gguf(
+            sliced_mv, tensor_name="weight", scale_value_id=10, zero_point_value_id=11
+        ),
+        fixture["expected"],
+    )
+
+    # Multi-dimensional C-contiguous memoryview with non-byte format casts in place.
+    pad_len = (-len(raw)) % 8
+    arr_2d = np.frombuffer(raw + b"\x00" * pad_len, dtype=np.uint32).reshape(-1, 2)
+    mv_2d = memoryview(arr_2d)
+    model_2d = parse_gguf(mv_2d)
+    assert isinstance(model_2d.data, memoryview)
+    assert model_2d.data.readonly is True
+    assert model_2d.tensors == bytes_model.tensors
+    assert np.shares_memory(
+        np.frombuffer(model_2d.data, dtype=np.uint8),
+        arr_2d.view(np.uint8),
+    )
+    assert_roundtrip(
+        import_gguf(
+            mv_2d, tensor_name="weight", scale_value_id=10, zero_point_value_id=11
+        ),
+        fixture["expected"],
+    )
+
+    # Non-contiguous strided memoryview falls back safely without raising.
+    interleaved = np.zeros((len(raw), 2), dtype=np.uint8)
+    interleaved[:, 0] = np.frombuffer(raw, dtype=np.uint8)
+    non_contig_mv = memoryview(interleaved[:, 0])
+    assert non_contig_mv.c_contiguous is False
+    non_contig_model = parse_gguf(non_contig_mv)
+    assert isinstance(non_contig_model.data, memoryview)
+    assert non_contig_model.data.readonly is True
+    assert non_contig_model.tensors == bytes_model.tensors
+    assert non_contig_model.raw_tensor("weight") == bytes_model.raw_tensor("weight")
+    assert_roundtrip(
+        import_gguf(
+            non_contig_mv,
+            tensor_name="weight",
+            scale_value_id=10,
+            zero_point_value_id=11,
+        ),
+        fixture["expected"],
+    )
+
+
 @pytest.mark.parametrize(
     "alignment_entry",
     [
