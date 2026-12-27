@@ -113,6 +113,14 @@ def install_check(artifacts: tuple[Path, Path], version: str) -> None:
                 or doctor.get("runtime", {}).get("inferref") != version
             ):
                 raise ValueError("installed doctor report does not match the package version")
+            mcp_cli = python.parent / (
+                "inferref-mcp.exe" if sys.platform == "win32" else "inferref-mcp"
+            )
+            if not mcp_cli.is_file():
+                raise ValueError(f"installed inferref-mcp console script missing: {mcp_cli}")
+            mcp_help = subprocess.check_output([str(mcp_cli), "--help"], text=True, cwd=root)
+            if "--read-root" not in mcp_help or "--write-root" not in mcp_help:
+                raise ValueError(f"unexpected installed inferref-mcp --help output: {mcp_help!r}")
 
 
 def main() -> None:

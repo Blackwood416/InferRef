@@ -12,13 +12,24 @@ import hashlib
 import io
 import json
 import re
+import subprocess
 import tarfile
+import tempfile
+from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
 PACKAGE_VERSION_RE = re.compile(r'^version\s*=\s*"([^"]+)"', re.MULTILINE)
+SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 SKIP_DIRECTORY_NAMES = {"__pycache__", ".pytest_cache", ".ruff_cache"}
 SKIP_SUFFIXES = {".pyc", ".pyo"}
+CPP_REQUIRED_FILES = ("README.md", "LICENSE", "cpp/CMakeLists.txt")
+SKILL_REQUIRED_FILES = (
+    "inferref/SKILL.md",
+    "inferref/LICENSE",
+    "inferref/agents/openai.yaml",
+)
+SKILL_REQUIRED_DIR = "inferref/references"
 
 
 def source_version(root: Path) -> str:
@@ -126,7 +137,132 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def main() -> None:
+def _extract_archive(archive: Path, destination: Path) -> None:
+    if not archive.is_file():
+        raise ValueError(f"release archive does not exist: {archive}")
+    dest_root = destination.resolve()
+    with tarfile.open(archive, "r:gz") as tar:
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(dest_root, filter="data")
+        else:
+            for member in tar.getmembers():
+                target = (dest_root / member.name).resolve()
+                if not target.is_relative_to(dest_root):
+                    raise ValueError(
+                        f"archive member escapes extraction directory: {member.name!r}"
+                    )
+            tar.extractall(dest_root)
+
+
+def verify_checksums(
+    checksum_file: Path, expected_artifacts: Sequence[Path]
+) -> None:
+    """Verify SHA256SUMS covers every expected artifact with a matching digest."""
+    if not checksum_file.is_file():
+        raise ValueError(f"checksum manifest does not exist: {checksum_file}")
+    entries: dict[str, str] = {}
+    for line_no, raw_line in enumerate(
+        checksum_file.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        if not raw_line:
+            continue
+        match = SHA256_LINE_RE.match(raw_line)
+        if not match:
+            raise ValueError(
+                f"malformed SHA256SUMS line {line_no}: {raw_line!r}"
+            )
+        digest, filename = match.groups()
+        if filename in entries:
+            raise ValueError(f"duplicate SHA256SUMS entry: {filename!r}")
+        entries[filename] = digest
+    if not entries:
+        raise ValueError(f"checksum manifest is empty: {checksum_file}")
+    for artifact in expected_artifacts:
+        if not artifact.is_file():
+            raise ValueError(f"expected artifact does not exist: {artifact}")
+        expected_digest = entries.get(artifact.name)
+        if expected_digest is None:
+            raise ValueError(
+                f"artifact missing from SHA256SUMS: {artifact.name}"
+            )
+        actual_digest = _sha256(artifact)
+        if actual_digest != expected_digest:
+            raise ValueError(
+                f"SHA-256 mismatch for {artifact.name}: "
+                f"manifest has {expected_digest}, actual is {actual_digest}"
+            )
+
+
+def verify_cpp_archive(
+    archive: Path, version: str, *, run_cmake: bool = True
+) -> None:
+    """Extract the C++ SDK tarball outside the checkout and verify layout/tests."""
+    tar_root = f"inferref-cpp-{version}"
+    with tempfile.TemporaryDirectory(prefix="inferref-cpp-verify-") as temporary:
+        tmp_dir = Path(temporary)
+        _extract_archive(archive, tmp_dir)
+        extracted = tmp_dir / tar_root
+        if not extracted.is_dir():
+            raise ValueError(
+                f"expected top-level directory {tar_root!r} missing from {archive.name}"
+            )
+        for rel_path in CPP_REQUIRED_FILES:
+            candidate = extracted / rel_path
+            if not candidate.is_file() or candidate.stat().st_size == 0:
+                raise ValueError(
+                    f"required C++ archive file missing or empty: {tar_root}/{rel_path}"
+                )
+        if run_cmake:
+            commands = (
+                ["cmake", "-S", f"{tar_root}/cpp", "-B", "build"],
+                ["cmake", "--build", "build", "--config", "Release"],
+                ["ctest", "--test-dir", "build", "-C", "Release", "--output-on-failure"],
+            )
+            for command in commands:
+                subprocess.run(command, cwd=tmp_dir, check=True)
+
+
+def verify_skill_archive(archive: Path) -> None:
+    """Extract the Agent skill tarball and verify required files and references."""
+    with tempfile.TemporaryDirectory(prefix="inferref-skill-verify-") as temporary:
+        tmp_dir = Path(temporary)
+        _extract_archive(archive, tmp_dir)
+        for rel_path in SKILL_REQUIRED_FILES:
+            candidate = tmp_dir / rel_path
+            if not candidate.is_file() or candidate.stat().st_size == 0:
+                raise ValueError(
+                    f"required skill archive file missing or empty: {rel_path}"
+                )
+        refs_dir = tmp_dir / SKILL_REQUIRED_DIR
+        if not refs_dir.is_dir():
+            raise ValueError(
+                f"required skill archive directory missing: {SKILL_REQUIRED_DIR}"
+            )
+        if not any(
+            item.is_file() and item.stat().st_size > 0
+            for item in refs_dir.rglob("*")
+        ):
+            raise ValueError(
+                f"required skill archive directory is empty: {SKILL_REQUIRED_DIR}"
+            )
+
+
+def verify_release_assets(
+    cpp_archive: Path,
+    skill_archive: Path,
+    checksum_file: Path,
+    version: str,
+    *,
+    extra_artifacts: Sequence[Path] = (),
+    run_cmake: bool = True,
+) -> None:
+    """Run all release asset verification checks."""
+    verify_checksums(checksum_file, [cpp_archive, skill_archive, *extra_artifacts])
+    verify_cpp_archive(cpp_archive, version, run_cmake=run_cmake)
+    verify_skill_archive(skill_archive)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path("."))
     parser.add_argument("--output", type=Path, default=Path(".scratch/release-assets"))
@@ -138,7 +274,12 @@ def main() -> None:
         default=[],
         help="additional artifact to include in SHA256SUMS (repeatable or glob-expanded)",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="verify SHA256SUMS, C++ SDK build/CTest, and skill archive after building",
+    )
+    args = parser.parse_args(argv)
 
     root = args.source.resolve()
     version = args.version or source_version(root)
@@ -150,11 +291,11 @@ def main() -> None:
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
 
-    assets = [
-        _build_cpp(root, version, output),
-        _build_skill(root, version, output),
-    ]
-    checksum_assets = [*assets, *[path.resolve() for path in args.extra_artifact]]
+    cpp_asset = _build_cpp(root, version, output)
+    skill_asset = _build_skill(root, version, output)
+    assets = [cpp_asset, skill_asset]
+    extra_artifacts = [path.resolve() for path in args.extra_artifact]
+    checksum_assets = [*assets, *extra_artifacts]
     checksum_lines = []
     for path in checksum_assets:
         if not path.is_file():
@@ -162,12 +303,26 @@ def main() -> None:
         checksum_lines.append(f"{_sha256(path)}  {path.name}")
     checksum_file = output / "SHA256SUMS"
     checksum_file.write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+
+    if args.verify:
+        try:
+            verify_release_assets(
+                cpp_asset,
+                skill_asset,
+                checksum_file,
+                version,
+                extra_artifacts=extra_artifacts,
+            )
+        except (ValueError, subprocess.CalledProcessError, OSError) as exc:
+            raise SystemExit(f"release asset verification failed: {exc}") from exc
+
     print(
         json.dumps(
             {
                 "version": version,
                 "assets": [str(path.name) for path in assets],
                 "checksums": str(checksum_file),
+                "verified": args.verify,
             },
             indent=2,
         )
