@@ -20,6 +20,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from examples.quantization import qualify_whole_model_generation as example
 from inferref.alignment import (
     AlignmentRunner,
     AlignmentStore,
@@ -238,9 +239,6 @@ def test_alignment_orchestrator_e2e(tmp_path: Path) -> None:
 def test_whole_model_report_status_cannot_pass_after_failed_comparison(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    example = pytest.importorskip(
-        "examples.quantization.qualify_whole_model_generation"
-    )
     prompt_tokens = [1, 2]
     ref = example.WholeModelGenerationReference(
         prompt_text="prompt",
@@ -312,9 +310,6 @@ def test_whole_model_report_status_cannot_pass_after_failed_comparison(
 
 
 def test_whole_model_report_status_requires_comparisons_and_suite() -> None:
-    example = pytest.importorskip(
-        "examples.quantization.qualify_whole_model_generation"
-    )
     passing = {"adapter_status": "pass", "compare_pass": True}
 
     assert example.derive_report_status(adapter_used=True, steps=[passing]) == "pass"
