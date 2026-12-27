@@ -41,6 +41,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -939,11 +940,11 @@ inline std::vector<std::int32_t> DecodeCodes(const IRTensor &codes)
 }
 
 inline const IRTensor &Parameter(const std::map<std::int64_t, IRTensor> &values,
-                                 std::int64_t value_id, const std::string &label)
+                                 std::int64_t value_id, std::string_view label)
 {
     const auto found = values.find(value_id);
     if (found == values.end())
-        throw QuantizationError("missing " + label + " value ID " +
+        throw QuantizationError("missing " + std::string(label) + " value ID " +
                                 std::to_string(value_id));
     return found->second;
 }

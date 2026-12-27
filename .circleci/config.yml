@@ -501,7 +501,7 @@ jobs:
           name: Configure, build, and self-test
           command: |
             set -euo pipefail
-            cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
+            cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release -DINFERREF_CPP_WERROR=ON
             cmake --build cpp/build --config Release
             ctest --test-dir cpp/build --output-on-failure -C Release
       - run:
@@ -582,7 +582,7 @@ jobs:
                 throw "Visual Studio C++ tools were not found by vswhere"
             }
             $VsDevCmd = Join-Path $VsPath "Common7\Tools\VsDevCmd.bat"
-            $Build = "`"$CMake`" -S cpp -B cpp/build -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release && `"$CMake`" --build cpp/build && `"$CTest`" --test-dir cpp/build --output-on-failure"
+            $Build = "`"$CMake`" -S cpp -B cpp/build -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release -DINFERREF_CPP_WERROR=ON && `"$CMake`" --build cpp/build && `"$CTest`" --test-dir cpp/build --output-on-failure"
             cmd /c "call `"$VsDevCmd`" -arch=x64 -host_arch=x64 >nul && $Build"
             if ($LASTEXITCODE -ne 0) {
                 throw "C++ configure/build/self-test failed"
