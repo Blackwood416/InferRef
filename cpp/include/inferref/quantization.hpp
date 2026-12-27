@@ -1355,7 +1355,7 @@ inline std::vector<float> DequantizeQuantizationFloat32(
                             std::size_t parameter_index) {
                             const float s = scale_ptr[parameter_index];
                             const float b = bias_ptr[parameter_index];
-                            detail::ForEachCodeInSpan<kDtype>(
+                            detail::ForEachCodeInSpan<decltype(tag)::value>(
                                 codes_ptr, begin, end,
                                 [s, b, out_ptr, low, high](std::size_t i,
                                                            std::int32_t code) {
@@ -1379,7 +1379,7 @@ inline std::vector<float> DequantizeQuantizationFloat32(
                             std::size_t parameter_index) {
                             const float s = scale_ptr[parameter_index];
                             const float b = bias_ptr[parameter_index];
-                            detail::ForEachCodeInSpan<kDtype>(
+                            detail::ForEachCodeInSpan<decltype(tag)::value>(
                                 codes_ptr, begin, end,
                                 [s, b, out_ptr](std::size_t i,
                                                 std::int32_t code) {
@@ -1546,7 +1546,6 @@ inline std::vector<float> DequantizeQuantizationFloat32(
             detail::DispatchCodeDtype(
                 codes.dtype,
                 [&](auto tag) {
-                    constexpr DataType kDtype = decltype(tag)::value;
                     detail::ForEachQuantizedSpan(
                         spec, count, parameter_shape,
                         [codes_ptr, scale_ptr, out_ptr, use_global_scale, inv](
@@ -1555,7 +1554,7 @@ inline std::vector<float> DequantizeQuantizationFloat32(
                             const float s = use_global_scale
                                 ? scale_ptr[parameter_index] * inv
                                 : scale_ptr[parameter_index];
-                            detail::ForEachCodeInSpan<kDtype>(
+                            detail::ForEachCodeInSpan<decltype(tag)::value>(
                                 codes_ptr, begin, end,
                                 [s, out_ptr](std::size_t i,
                                              std::int32_t code) {
@@ -1770,7 +1769,7 @@ inline std::vector<float> DequantizeQuantizationFloat32(
                             std::size_t parameter_index) {
                             const float s = scale_ptr[parameter_index];
                             const float z = zero_ptr[parameter_index];
-                            detail::ForEachCodeInSpan<kDtype>(
+                            detail::ForEachCodeInSpan<decltype(tag)::value>(
                                 codes_ptr, begin, end,
                                 [s, z, out_ptr, low, high](std::size_t i,
                                                            std::int32_t code) {
@@ -1793,7 +1792,7 @@ inline std::vector<float> DequantizeQuantizationFloat32(
                             std::size_t parameter_index) {
                             const float s = scale_ptr[parameter_index];
                             const float z = zero_ptr[parameter_index];
-                            detail::ForEachCodeInSpan<kDtype>(
+                            detail::ForEachCodeInSpan<decltype(tag)::value>(
                                 codes_ptr, begin, end,
                                 [s, z, out_ptr](std::size_t i,
                                                 std::int32_t code) {
@@ -1815,7 +1814,7 @@ inline std::vector<float> DequantizeQuantizationFloat32(
                             std::size_t begin, std::size_t end,
                             std::size_t parameter_index) {
                             const float s = scale_ptr[parameter_index];
-                            detail::ForEachCodeInSpan<kDtype>(
+                            detail::ForEachCodeInSpan<decltype(tag)::value>(
                                 codes_ptr, begin, end,
                                 [s, out_ptr, low, high](std::size_t i,
                                                         std::int32_t code) {
@@ -1837,7 +1836,7 @@ inline std::vector<float> DequantizeQuantizationFloat32(
                             std::size_t begin, std::size_t end,
                             std::size_t parameter_index) {
                             const float s = scale_ptr[parameter_index];
-                            detail::ForEachCodeInSpan<kDtype>(
+                            detail::ForEachCodeInSpan<decltype(tag)::value>(
                                 codes_ptr, begin, end,
                                 [s, out_ptr](std::size_t i,
                                              std::int32_t code) {
