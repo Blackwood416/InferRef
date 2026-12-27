@@ -570,3 +570,185 @@ def test_scenario_drift_dequantizes_quantized_state(tmp_path: Path) -> None:
     assert metrics["max_abs_error"] == 0.0
     assert metrics["l2_drift"] == 0.0
     assert "diagnostic" not in metrics
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16"])
+def test_read_drift_state_reads_float_tensor_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dtype: str
+) -> None:
+    import numpy as np
+
+    from inferref.scenario.run import _read_drift_state
+    from inferref.scenario.schema import ScenarioStep
+
+    path = tmp_path / f"kv_{dtype}.irtensor"
+    arr = np.array([[1.25, -2.5], [3.0, 0.5]], dtype=np.float32 if dtype == "float32" else np.float16)
+    codec.write_array(path, arr, dtype=dtype)
+
+    step = ScenarioStep(
+        id="prefill",
+        testcase_ref="case",
+        testcase=tmp_path,
+        output_bindings={"cache_out": "state.kv"},
+    )
+    read_calls = 0
+    real_read = codec.read
+
+    def counting_read(*args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(codec, "read", counting_read)
+    result = _read_drift_state(
+        path, tmp_path, step, "kv", "scenario_drift_state_invalid", "state slot 'kv'"
+    )
+    assert read_calls == 1
+    assert result.dtype == np.float32
+    assert np.allclose(result, arr.astype(np.float32))
+
+
+def test_run_scenario_validates_testcase_once_per_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inferref.agent.executor as executor_mod
+    import inferref.scenario.run as run_mod
+
+    validate_calls: list[Path] = []
+    real_require = run_mod.require_valid_testcase
+
+    def counting_require(testcase_path, *args, **kwargs):
+        validate_calls.append(Path(testcase_path).resolve())
+        return real_require(testcase_path, *args, **kwargs)
+
+    monkeypatch.setattr(run_mod, "require_valid_testcase", counting_require)
+    monkeypatch.setattr(executor_mod, "require_valid_testcase", counting_require)
+
+    report = run_scenario(SCENARIO_FIXTURE, _adapter(tmp_path), tmp_path / "runs")
+    assert report["status"] == "pass"
+    # kv-chain has 3 steps; each step should validate its effective testcase exactly once.
+    assert len(report["steps"]) == 3
+    assert len(validate_calls) == 3
+    assert len(set(validate_calls)) == 3
+
+
+def test_apply_output_bindings_parses_engine_manifest_once_and_skips_testcase_reread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+
+    from inferref.compare.tolerance import TolerancePolicy
+    from inferref.scenario.run import _apply_output_bindings
+    from inferref.scenario.schema import ScenarioStep
+
+    effective = tmp_path / "effective"
+    (effective / "reference").mkdir(parents=True)
+    engine_dir = tmp_path / "engine"
+    (engine_dir / "outputs").mkdir(parents=True)
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+
+    manifest_outputs = []
+    testcase_outputs = []
+    bindings = {}
+    for idx in range(6):
+        name = f"out_{idx}"
+        payload = f"outputs/{name}.irtensor"
+        arr = np.array([float(idx)], dtype=np.float32)
+        codec.write_array(engine_dir / payload, arr)
+        codec.write_array(effective / "reference" / f"{name}.irtensor", arr)
+        manifest_outputs.append({"name": name, "payload": payload})
+        testcase_outputs.append({"name": name, "value_id": idx})
+        bindings[name] = f"scenario.outputs.{name}"
+
+    manifest_path = engine_dir / "manifest.json"
+    manifest_path.write_text(json.dumps({"outputs": manifest_outputs}), encoding="utf-8")
+    testcase_manifest = {"outputs": testcase_outputs}
+    # Intentionally omit effective/testcase.json to prove manifest parameter skips re-reading it.
+
+    step = ScenarioStep(
+        id="multi",
+        testcase_ref="case",
+        testcase=effective,
+        output_bindings=bindings,
+    )
+
+    manifest_reads = 0
+    real_read_text = Path.read_text
+
+    def counting_read_text(self: Path, *args, **kwargs):
+        nonlocal manifest_reads
+        if self == manifest_path:
+            manifest_reads += 1
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    state_status, bindings_error = _apply_output_bindings(
+        step,
+        effective,
+        engine_dir,
+        run_root,
+        {},
+        state_mode="reference",
+        compare_state=False,
+        engine_ran=True,
+        policy=TolerancePolicy(),
+        ignore_stride=False,
+        strict_layout=False,
+        manifest=testcase_manifest,
+    )
+    assert state_status == "not_applicable"
+    assert bindings_error is None
+    assert manifest_reads == 1
+    for idx in range(6):
+        assert (run_root / "outputs" / f"out_{idx}.irtensor").is_file()
+
+
+def test_find_engine_output_manifest_edge_cases(tmp_path: Path) -> None:
+    from inferref.scenario.run import _find_engine_output, _load_engine_output_index
+
+    engine_dir = tmp_path / "engine"
+    (engine_dir / "outputs").mkdir(parents=True)
+    first_file = engine_dir / "outputs" / "first.irtensor"
+    second_file = engine_dir / "outputs" / "second.irtensor"
+    candidate_file = engine_dir / "escaped.irtensor"
+    fallback_file = engine_dir / "fallback.irtensor"
+    for path in (first_file, second_file, candidate_file, fallback_file):
+        path.write_bytes(b"data")
+
+    (engine_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "outputs": [
+                    {"name": "dup", "payload": None},
+                    {"name": "dup", "payload": "outputs/first.irtensor"},
+                    {"name": "dup", "payload": "outputs/second.irtensor"},
+                    {"name": "escaped", "payload": "../outside.irtensor"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    index = _load_engine_output_index(engine_dir)
+    assert index == {
+        "dup": "outputs/first.irtensor",
+        "escaped": "../outside.irtensor",
+    }
+    # First valid string payload wins for duplicate names.
+    assert _find_engine_output(engine_dir, "dup", None, manifest_outputs=index) == first_file.resolve()
+    # Direct helper call without manifest_outputs still works.
+    assert _find_engine_output(engine_dir, "dup", None) == first_file.resolve()
+    # PathBoundaryError on a matched manifest payload returns None without candidate fallback.
+    assert _find_engine_output(engine_dir, "escaped", None, manifest_outputs=index) is None
+    # Unlisted output falls back to candidate filename.
+    assert _find_engine_output(engine_dir, "fallback", None, manifest_outputs=index) == fallback_file.resolve()
+
+    # Malformed manifest.json falls back to candidate filenames.
+    malformed_dir = tmp_path / "malformed"
+    malformed_dir.mkdir()
+    (malformed_dir / "manifest.json").write_text("{not valid json", encoding="utf-8")
+    malformed_candidate = malformed_dir / "fallback.irtensor"
+    malformed_candidate.write_bytes(b"data")
+    assert _find_engine_output(malformed_dir, "fallback", None) == malformed_candidate.resolve()
+
