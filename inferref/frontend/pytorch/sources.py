@@ -104,7 +104,7 @@ class SourceMapper:
             # Drop the live frame reference immediately so locals cannot be retained.
             frame = None
         else:
-            raw = traceback.extract_stack()
+            raw: list[traceback.FrameSummary] = traceback.extract_stack()
             if skip:
                 if skip < 0 or skip >= len(raw):
                     return None

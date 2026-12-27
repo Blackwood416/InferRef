@@ -128,7 +128,7 @@ class NumericComparator:
         for name, ref_artifact in reference.items():
             if name not in actual:
                 all_passed = False
-                diag = {
+                diag: dict[str, Any] = {
                     "output": name,
                     "code": "missing_output_role",
                     "message": f"engine produced no output for role {name!r}",

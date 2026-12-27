@@ -200,12 +200,12 @@ def validate_suite(
     non_runnable: list[str] = []
     for case in suite.cases:
         if case.kind == "scenario":
-            validation = validate_scenario(case.testcase)
-            if not validation["runnable"]:
+            scenario_validation = validate_scenario(case.testcase)
+            if not scenario_validation["runnable"]:
                 non_runnable.append(case.id)
         else:
-            validation = validate_testcase(case.testcase)
-            if not validation.reproducible:
+            testcase_validation = validate_testcase(case.testcase)
+            if not testcase_validation.reproducible:
                 non_runnable.append(case.id)
     runnable = not non_runnable
     return {

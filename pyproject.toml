@@ -100,53 +100,27 @@ python_version = "3.10"
 ignore_missing_imports = true
 
 # Baseline type-checking gate: all clean subpackages (including inferref.adapter,
-# inferref.inspect, inferref.tensor) and fixed modules (inferref.alignment.matrix,
-# inferref.agent.build) are enforced today. Remaining modules with pre-existing
-# errors are tracked here until resolved.
+# inferref.inspect, inferref.tensor) and fixed modules are enforced today.
+# Remaining modules with pre-existing errors are tracked here until resolved
+# (guarded by `.circleci/check_ci.py mypy-ratchet`).
 [[tool.mypy.overrides]]
 module = [
     "inferref.agent.evaluation",
     "inferref.agent.evaluation_host",
     "inferref.agent.process_policy",
-    "inferref.agent.protocol",
     "inferref.agent.service",
     "inferref.alignment.boundaries",
-    "inferref.alignment.hashing",
-    "inferref.alignment.narrowing",
-    "inferref.alignment.report",
     "inferref.alignment.runner",
-    "inferref.alignment.store",
-    "inferref.alignment.two_d",
-    "inferref.alignment.verify",
     "inferref.cli.align",
-    "inferref.cli.main",
-    "inferref.comparators.moe",
-    "inferref.comparators.numeric",
-    "inferref.compare.compare",
-    "inferref.comparison.schema",
     "inferref.contracts.builtin",
     "inferref.contracts.registry",
-    "inferref.doctor",
     "inferref.frontend.mlx.hierarchical",
-    "inferref.frontend.pytorch.session",
-    "inferref.frontend.pytorch.sources",
-    "inferref.ir.tensor_value",
     "inferref.ir.values",
-    "inferref.quantization.dependencies",
     "inferref.quantization.importers.gguf",
     "inferref.quantization.kv_cache",
-    "inferref.quantization.nf4",
-    "inferref.quantization.reference",
-    "inferref.quantization.spec",
-    "inferref.region.boundary",
-    "inferref.region.recommend",
     "inferref.scenario.run",
     "inferref.scenario.schema",
-    "inferref.scenario.validate",
-    "inferref.semantic.cache_update",
-    "inferref.semantic.run",
     "inferref.semantic.source_function",
-    "inferref.suite.schema",
     "inferref.testcase.validate",
 ]
 ignore_errors = true

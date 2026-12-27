@@ -532,10 +532,10 @@ def _adapter_binary_context(adapter_or_mapping: Any) -> tuple[tuple[str, ...], P
     raw_paths = raw.get("binary_paths", ())
     if isinstance(raw_paths, str) or not isinstance(raw_paths, (list, tuple)):
         raise HashingError("adapter binary_paths must be a string array")
-    source = raw.get("source")
+    raw_source = raw.get("source")
     directory = (
-        Path(source).parent
-        if isinstance(source, str) and source
+        Path(raw_source).parent
+        if isinstance(raw_source, str) and raw_source
         else Path.cwd()
     )
     configured_cwd = raw.get("cwd")

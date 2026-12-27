@@ -344,11 +344,19 @@ def compare_testcase(
     resolved_strict_layout = bool(effective_comparison.config.get("strict_layout", strict_layout)) if hasattr(effective_comparison, "config") else strict_layout
     resolved_ignore_stride = bool(effective_comparison.config.get("ignore_stride", ignore_stride)) if hasattr(effective_comparison, "config") else ignore_stride
 
+    effective_comparison_dict: dict[str, Any] | None
+    if hasattr(effective_comparison, "to_dict"):
+        effective_comparison_dict = effective_comparison.to_dict()
+    elif isinstance(effective_comparison, dict):
+        effective_comparison_dict = effective_comparison
+    else:
+        effective_comparison_dict = None
+
     report = ComparisonReport(
         reference=str(testcase_dir),
         actual=str(engine_dir),
         tolerance=resolved_policy.to_dict(),
-        effective_comparison=effective_comparison.to_dict() if hasattr(effective_comparison, "to_dict") else effective_comparison,
+        effective_comparison=effective_comparison_dict,
     )
 
     # An engine may declare its outputs explicitly; otherwise we probe filenames.

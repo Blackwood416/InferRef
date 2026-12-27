@@ -11,7 +11,7 @@ from inferref.region.analysis import RegionDetails, analyze_region
 
 @dataclass(frozen=True)
 class RegionRecommendation:
-    region_id: str
+    region_id: int | str
     region_name: str
     score: int
     details: RegionDetails
@@ -106,7 +106,14 @@ def recommend_regions(
             recommendations.append(rec)
 
     # Sort deterministically by score descending, then name ascending
-    recommendations.sort(key=lambda r: (-r.score, r.region_name, r.region_id))
+    recommendations.sort(
+        key=lambda r: (
+            -r.score,
+            r.region_name,
+            r.region_id if isinstance(r.region_id, int) else -1,
+            str(r.region_id),
+        )
+    )
     if top is not None and top > 0:
         recommendations = recommendations[:top]
     return recommendations

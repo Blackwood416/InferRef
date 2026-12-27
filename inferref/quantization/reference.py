@@ -127,16 +127,16 @@ def _apply_parameter_inplace(
         prefix = (slice(None),) * axis
         if full_groups:
             buf_full = (
-                buf if rem == 0 else buf[(*prefix, slice(0, split))]
+                buf if rem == 0 else buf[prefix + (slice(0, split),)]
             ).reshape(*head, full_groups, group_size, *tail)
             param_full = np.expand_dims(
-                param if rem == 0 else param[(*prefix, slice(0, full_groups))],
+                param if rem == 0 else param[prefix + (slice(0, full_groups),)],
                 axis=axis + 1,
             )
             ufunc(buf_full, param_full, out=buf_full)
         if rem:
-            buf_tail = buf[(*prefix, slice(split, None))]
-            param_tail = param[(*prefix, slice(full_groups, full_groups + 1))]
+            buf_tail = buf[prefix + (slice(split, None),)]
+            param_tail = param[prefix + (slice(full_groups, full_groups + 1),)]
             ufunc(buf_tail, param_tail, out=buf_tail)
         return
     if spec.scheme in FP8_SCHEMES and spec.granularity == "per_block":

@@ -152,7 +152,7 @@ class CacheUpdateDetector:
         scope_ordinals: dict[tuple[str, str], int] = {}
 
         detections: list[Detection] = []
-        for semantic_name, run, base_scope, source, mutations, concats in pending:
+        for semantic_name, run, base_scope, source_label, mutations, concats in pending:
             scope_key = (semantic_name, base_scope)
             ordinal = scope_ordinals.get(scope_key, 0)
             scope_ordinals[scope_key] = ordinal + 1
@@ -160,7 +160,7 @@ class CacheUpdateDetector:
             if scope_counts[scope_key] > 1:
                 scope = f"{scope}#{ordinal}"
             confidence = CONFIDENCE_VERY_STRONG if mutations else CONFIDENCE_STRONG
-            evidence = f"cache source {source}; {mutations} storage mutation(s)"
+            evidence = f"cache source {source_label}; {mutations} storage mutation(s)"
             if concats:
                 evidence += f", {concats} tensor concatenation(s)"
             detections.append(

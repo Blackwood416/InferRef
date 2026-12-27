@@ -295,6 +295,7 @@ class QuantizationSpec:
                         object.__setattr__(self, "block_shape", (1, self.logical_shape[1]))
             else:
                 _integer(self.axis, "axis")
+                assert self.axis is not None
                 if self.axis >= len(self.logical_shape):
                     raise QuantizationError("axis must be less than the logical rank")
                 if self.granularity == "per_axis":

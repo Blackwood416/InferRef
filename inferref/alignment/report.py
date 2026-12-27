@@ -40,7 +40,7 @@ def generate_alignment_report(
     inventory = inventory_boundaries(pkg)
 
     narrowing = compute_narrowing(inventory, evidence_by_b)
-    candidates: list[Any] = []
+    candidates: tuple[Any, ...] = ()
     if narrowing.smallest_confirmed_failure:
         notes = [ev for ev in store.evidence.values() if ev.type == "manual_note"]
         candidates, _ = classify_failure_domain(

@@ -137,6 +137,7 @@ def ordered_step_ids(snapshot: AlignmentSnapshot) -> list[str]:
 def _resolve_inventory_scope(
     inventory: BoundaryInventory, scope: str
 ) -> Any:
+    candidates: tuple[str, ...]
     if scope.startswith("operator:"):
         op_id = scope[len("operator:") :]
         candidates = (f"op:{op_id}", op_id)

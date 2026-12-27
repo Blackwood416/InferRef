@@ -784,6 +784,7 @@ def cmd_region_detect(args: argparse.Namespace) -> int:
     result = apply_detections(package, detections)
     package.save_regions()
     # Annotations live in graph.json, so the whole package is rewritten.
+    assert package.root is not None
     package.save(package.root)
 
     lines = [

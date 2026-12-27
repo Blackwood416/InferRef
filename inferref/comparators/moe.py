@@ -379,7 +379,7 @@ class TopKIndexSetComparator:
             view = codec.read(artifact.path)
             if view.dtype not in ("float32", "float16", "bfloat16"):
                 return None
-            logits = view.as_float32().reshape(view.shape)
+            logits: np.ndarray = view.as_float32().reshape(view.shape)
         except Exception:
             return None
         if logits.ndim != 2 or logits.shape[0] != tokens:
