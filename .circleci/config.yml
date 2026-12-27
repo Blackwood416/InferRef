@@ -123,9 +123,13 @@ commands:
 
   frontend-checks-linux:
     parameters:
+      torch:
+        type: string
       hf-suite:
         type: string
         default: ""
+      frontend-max-skips:
+        type: integer
     steps:
       - run:
           name: Report versions and assert frontend capabilities
@@ -140,13 +144,33 @@ commands:
                 python .circleci/check_ci.py junit-results test-results/hf/results.xml --min-tests 5 --max-skips 0 --label "<< parameters.hf-suite >>"
                 ;;
               qwen35-*)
-                python -m pytest tests/frontend/test_hf_hybrid_cache.py -q --junitxml=test-results/hf/results.xml
-                python .circleci/check_ci.py junit-results test-results/hf/results.xml --min-tests 3 --max-skips 0 --label "<< parameters.hf-suite >>"
+                python -m pytest tests/frontend/test_hf_hybrid_cache.py -q --junitxml=test-results/hf/hybrid-cache.xml
+                python .circleci/check_ci.py junit-results test-results/hf/hybrid-cache.xml --min-tests 3 --max-skips 0 --label "<< parameters.hf-suite >>-hybrid-cache"
+                python -m pytest tests/frontend/test_hf_kv_cache.py -q --junitxml=test-results/hf/kv-cache.xml
+                python .circleci/check_ci.py junit-results test-results/hf/kv-cache.xml --min-tests 5 --max-skips 0 --label "<< parameters.hf-suite >>-kv-cache"
+                python -m pytest tests/frontend/test_semantic_hf.py -q -s --junitxml=test-results/hf/semantic.xml
+                python .circleci/check_ci.py junit-results test-results/hf/semantic.xml --min-tests 5 --max-skips 0 --label "<< parameters.hf-suite >>-semantic"
                 ;;
               "")
                 ;;
               *)
                 echo "unknown HF suite: << parameters.hf-suite >>" >&2
+                exit 2
+                ;;
+            esac
+      - run:
+          name: Run required FP8 capture tests
+          command: |
+            set -euo pipefail
+            case "<< parameters.torch >>" in
+              current)
+                python -m pytest tests/frontend/test_float8_capture.py -q --junitxml=test-results/fp8/results.xml
+                python .circleci/check_ci.py junit-results test-results/fp8/results.xml --min-tests 12 --max-skips 0 --label frontend-linux-fp8
+                ;;
+              min)
+                ;;
+              *)
+                echo "unsupported torch selector: << parameters.torch >>" >&2
                 exit 2
                 ;;
             esac
@@ -157,7 +181,7 @@ commands:
             python -m pytest tests/core -q --junitxml=test-results/core/results.xml
             python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 2 --label frontend-linux-core
             python -m pytest tests/frontend -q --junitxml=test-results/frontend/results.xml
-            python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips 28 --label frontend-linux-frontend
+            python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips << parameters.frontend-max-skips >> --label frontend-linux-frontend
       - run:
           name: Run documented end-to-end loop
           command: |
@@ -180,9 +204,13 @@ commands:
 
   frontend-checks-windows:
     parameters:
+      torch:
+        type: string
       hf-suite:
         type: string
         default: ""
+      frontend-max-skips:
+        type: integer
     steps:
       - run:
           name: Report versions and assert frontend capabilities
@@ -200,13 +228,35 @@ commands:
                 "$PY" .circleci/check_ci.py junit-results test-results/hf/results.xml --min-tests 5 --max-skips 0 --label "<< parameters.hf-suite >>"
                 ;;
               qwen35-*)
-                "$PY" -m pytest tests/frontend/test_hf_hybrid_cache.py -q --junitxml=test-results/hf/results.xml
-                "$PY" .circleci/check_ci.py junit-results test-results/hf/results.xml --min-tests 3 --max-skips 0 --label "<< parameters.hf-suite >>"
+                "$PY" -m pytest tests/frontend/test_hf_hybrid_cache.py -q --junitxml=test-results/hf/hybrid-cache.xml
+                "$PY" .circleci/check_ci.py junit-results test-results/hf/hybrid-cache.xml --min-tests 3 --max-skips 0 --label "<< parameters.hf-suite >>-hybrid-cache"
+                "$PY" -m pytest tests/frontend/test_hf_kv_cache.py -q --junitxml=test-results/hf/kv-cache.xml
+                "$PY" .circleci/check_ci.py junit-results test-results/hf/kv-cache.xml --min-tests 5 --max-skips 0 --label "<< parameters.hf-suite >>-kv-cache"
+                "$PY" -m pytest tests/frontend/test_semantic_hf.py -q -s --junitxml=test-results/hf/semantic.xml
+                "$PY" .circleci/check_ci.py junit-results test-results/hf/semantic.xml --min-tests 5 --max-skips 0 --label "<< parameters.hf-suite >>-semantic"
                 ;;
               "")
                 ;;
               *)
                 echo "unknown HF suite: << parameters.hf-suite >>" >&2
+                exit 2
+                ;;
+            esac
+      - run:
+          name: Run required FP8 capture tests
+          shell: bash.exe
+          command: |
+            set -euo pipefail
+            PY="./.venv/Scripts/python.exe"
+            case "<< parameters.torch >>" in
+              current)
+                "$PY" -m pytest tests/frontend/test_float8_capture.py -q --junitxml=test-results/fp8/results.xml
+                "$PY" .circleci/check_ci.py junit-results test-results/fp8/results.xml --min-tests 12 --max-skips 0 --label frontend-windows-fp8
+                ;;
+              min)
+                ;;
+              *)
+                echo "unsupported torch selector: << parameters.torch >>" >&2
                 exit 2
                 ;;
             esac
@@ -218,7 +268,7 @@ commands:
             ./.venv/Scripts/python.exe -m pytest tests/core -q --junitxml=test-results/core/results.xml
             ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2550 --max-skips 12 --label frontend-windows-core
             ./.venv/Scripts/python.exe -m pytest tests/frontend -q --junitxml=test-results/frontend/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips 28 --label frontend-windows-frontend
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips << parameters.frontend-max-skips >> --label frontend-windows-frontend
       - run:
           name: Run documented end-to-end loop
           shell: bash.exe
@@ -435,6 +485,8 @@ jobs:
       hf-suite:
         type: string
         default: ""
+      frontend-max-skips:
+        type: integer
     docker:
       - image: cimg/python:<< parameters.python >>
     steps:
@@ -443,7 +495,9 @@ jobs:
           torch: << parameters.torch >>
           transformers: << parameters.transformers >>
       - frontend-checks-linux:
+          torch: << parameters.torch >>
           hf-suite: << parameters.hf-suite >>
+          frontend-max-skips: << parameters.frontend-max-skips >>
       - store_test_results:
           path: test-results
       - store_artifacts:
@@ -467,6 +521,8 @@ jobs:
       hf-suite:
         type: string
         default: ""
+      frontend-max-skips:
+        type: integer
     executor:
       name: win/default
       size: medium
@@ -478,7 +534,9 @@ jobs:
           torch: << parameters.torch >>
           transformers: << parameters.transformers >>
       - frontend-checks-windows:
+          torch: << parameters.torch >>
           hf-suite: << parameters.hf-suite >>
+          frontend-max-skips: << parameters.frontend-max-skips >>
       - store_test_results:
           path: test-results
       - store_artifacts:
@@ -679,6 +737,7 @@ workflows:
               ignore: /.*/
           python: "3.10"
           torch: min
+          frontend-max-skips: 24
       - frontend-linux:
           name: frontend-linux-py3.12-torch-current
           filters:
@@ -688,6 +747,7 @@ workflows:
               ignore: /.*/
           python: "3.12"
           torch: current
+          frontend-max-skips: 12
       - frontend-linux:
           name: frontend-linux-py3.13-torch-current
           filters:
@@ -697,6 +757,7 @@ workflows:
               ignore: /.*/
           python: "3.13"
           torch: current
+          frontend-max-skips: 12
       - frontend-linux:
           name: frontend-linux-generic-min
           filters:
@@ -708,6 +769,7 @@ workflows:
           torch: min
           transformers: "4.40.*"
           hf-suite: generic-min
+          frontend-max-skips: 23
       - frontend-linux:
           name: frontend-linux-qwen35-fixed
           filters:
@@ -719,6 +781,7 @@ workflows:
           torch: current
           transformers: "5.14.1"
           hf-suite: qwen35-fixed
+          frontend-max-skips: 9
       - frontend-linux:
           name: frontend-linux-qwen35-latest
           filters:
@@ -730,6 +793,7 @@ workflows:
           torch: current
           transformers: latest
           hf-suite: qwen35-latest
+          frontend-max-skips: 9
       - cpp-linux:
           filters:
             branches:
@@ -756,6 +820,7 @@ workflows:
           torch: current
           transformers: "4.57.6"
           hf-suite: generic-windows-fixed
+          frontend-max-skips: 11
       - cpp-windows:
           name: cpp-windows-daily
           filters:
@@ -802,6 +867,7 @@ workflows:
               only: /^v.*/
           python: "3.10"
           torch: min
+          frontend-max-skips: 24
       - frontend-windows:
           name: frontend-windows-py3.12-torch-current-tag
           filters:
@@ -811,6 +877,7 @@ workflows:
               only: /^v.*/
           python: "3.12"
           torch: current
+          frontend-max-skips: 12
       - frontend-windows:
           name: frontend-windows-generic-fixed-tag
           filters:
@@ -822,6 +889,7 @@ workflows:
           torch: current
           transformers: "4.57.6"
           hf-suite: generic-windows-fixed
+          frontend-max-skips: 11
       - cpp-windows:
           name: cpp-windows-tag
           filters:

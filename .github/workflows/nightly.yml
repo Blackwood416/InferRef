@@ -45,8 +45,10 @@ jobs:
       - name: Frontend suite
         run: |
           set -euo pipefail
+          python -m pytest tests/frontend/test_float8_capture.py -q --junitxml=test-results/fp8/results.xml
+          python .circleci/check_ci.py junit-results test-results/fp8/results.xml --min-tests 12 --max-skips 0 --label nightly-fp8
           python -m pytest tests/frontend -q --junitxml=test-results/frontend/results.xml
-          python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips 16 --label nightly-frontend
+          python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips 12 --label nightly-frontend
 
       - name: Run documented end-to-end loop
         run: |
