@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 PACKAGE_VERSION_RE = re.compile(r'^version\s*=\s*"([^"]+)"', re.MULTILINE)
-SKIP_DIRECTORY_NAMES = {"__pycache__", ".pytest_cache", ".ruff_cache"}
+SKIP_DIRECTORY_NAMES = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
 SKIP_SUFFIXES = {".pyc", ".pyo"}
 
 
