@@ -47,7 +47,7 @@ def pack_subbyte(values: np.ndarray, dtype: str) -> bytes:
     return packed.tobytes()
 
 
-def unpack_subbyte(payload: bytes, dtype: str, numel: int) -> np.ndarray:
+def unpack_subbyte(payload: bytes | bytearray | memoryview, dtype: str, numel: int) -> np.ndarray:
     """Unpack canonical little-endian bytes into logical codes for ``dtype``."""
     if dtype not in PACKED_DTYPES:
         raise ValueError(f"not a packed dtype: {dtype}")
@@ -82,7 +82,7 @@ def pack_nibbles(values: np.ndarray, dtype: str) -> bytes:
     return pack_subbyte(values, dtype)
 
 
-def unpack_nibbles(payload: bytes, dtype: str, numel: int) -> np.ndarray:
+def unpack_nibbles(payload: bytes | bytearray | memoryview, dtype: str, numel: int) -> np.ndarray:
     """Unpack INT4/UINT4 codes; 2-bit dtypes are intentionally rejected here."""
     if dtype not in {"int4", "uint4"}:
         raise ValueError(f"unpack_nibbles supports only int4/uint4, got {dtype!r}")
