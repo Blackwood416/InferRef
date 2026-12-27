@@ -68,9 +68,9 @@ def _to_float32(array: Any, dtype: str) -> np.ndarray:
     arr = np.asarray(array)
     if dtype == "bfloat16":
         if arr.dtype == np.dtype("uint16"):
-            return bfloat16_bytes_to_float32(arr).astype(np.float32)
-        return arr.astype(np.float32)
-    return arr.astype(np.float32)
+            return bfloat16_bytes_to_float32(arr).astype(np.float32, copy=False)
+        return arr.astype(np.float32, copy=False)
+    return arr.astype(np.float32, copy=False)
 
 
 def _cast_from_float32(values: np.ndarray, dtype: str) -> np.ndarray:
@@ -183,36 +183,29 @@ def moe_topk_route_combine_reference(
     experts32 = _to_float32(experts, resolved)
 
     # Descending logit order with ties broken by the lower expert index.
-    indices = np.empty((tokens, selected), dtype=np.int32)
-    for token in range(tokens):
-        order = np.lexsort(
-            (np.arange(experts_count, dtype=np.int64), -logits32[token])
-        )
-        indices[token] = order[:selected].astype(np.int32)
+    indices = np.argsort(-logits32, axis=1, kind="stable")[:, :selected].astype(
+        np.int32
+    )
 
     # Numerically stable full float32 softmax over all E logits.
     row_max = np.max(logits32, axis=1, keepdims=True)
     shifted = logits32 - row_max
-    exponentials = np.exp(shifted).astype(np.float32)
+    exponentials = np.exp(shifted)
     denominator = np.sum(exponentials, axis=1, keepdims=True, dtype=np.float32)
-    probabilities = (exponentials / denominator).astype(np.float32)
+    probabilities = exponentials / denominator
 
-    weights = np.take_along_axis(probabilities, indices, axis=1).astype(np.float32)
+    weights = np.take_along_axis(probabilities, indices, axis=1)
     if normalize:
         weights = renormalize_topk_weights(weights)
 
     combined = np.zeros((tokens, hidden_size), dtype=np.float32)
     for slot in range(selected):
-        contribution = (
-            weights[:, slot : slot + 1].astype(np.float32)
-            * experts32[:, slot, :].astype(np.float32)
-        ).astype(np.float32)
-        combined = (combined + contribution).astype(np.float32)
+        combined += weights[:, slot : slot + 1] * experts32[:, slot, :]
 
     return {
         "output": _cast_from_float32(combined, resolved),
         "topk_indices": indices,
-        "topk_weights": weights.astype(np.float32),
+        "topk_weights": weights.astype(np.float32, copy=False),
     }
 
 
@@ -476,7 +469,6 @@ class TopKIndexSetComparator:
             )
 
         tokens = int(ref_data.shape[0])
-        logits = self._load_logits(reference, actual, logits_role, tokens)
 
         diagnostics: list[dict[str, Any]] = []
         first_failure: dict[str, Any] | None = None
@@ -484,70 +476,96 @@ class TopKIndexSetComparator:
         near_tie_flips = 0
         gross_flips = 0
 
-        for token in range(tokens):
-            ref_row = [int(value) for value in ref_data[token]]
-            act_row = [int(value) for value in act_data[token]]
-            ref_set = set(ref_row)
-            act_set = set(act_row)
-            if ref_set == act_set:
-                if ref_row != act_row:
-                    order_changed_tokens.append(token)
-                continue
-            missing = sorted(ref_set - act_set)
-            unexpected = sorted(act_set - ref_set)
-            margin: float | None = None
-            if (
-                logits is not None
-                and missing
-                and unexpected
-                and logits.shape[1] > 0
-                and all(
-                    0 <= index < logits.shape[1]
-                    for index in [*missing, *unexpected]
-                )
-            ):
-                largest_unexpected = np.max(logits[token, unexpected])
-                smallest_missing = np.min(logits[token, missing])
-                diff = np.float32(largest_unexpected) - np.float32(
-                    smallest_missing
-                )
-                margin = float(np.float32(np.abs(diff)))
-            classification = (
-                "near_tie"
-                if margin is not None and margin < near_tie_margin
-                else "gross"
-            )
-            if classification == "near_tie":
-                near_tie_flips += 1
-            else:
-                gross_flips += 1
-            message = (
-                f"routing_flip at token {token}: missing_indices={missing}, "
-                f"unexpected_indices={unexpected}, logit_margin={margin!r}, "
-                f"classification={classification}"
-            )
-            diagnostic = {
-                "output": TOPK_INDICES_ROLE,
-                "code": "routing_flip",
-                "token": token,
-                "missing_indices": missing,
-                "unexpected_indices": unexpected,
-                "logit_margin": margin,
-                "classification": classification,
-                "message": message,
-            }
-            diagnostics.append(diagnostic)
-            if first_failure is None:
-                first_failure = {
-                    "output": TOPK_INDICES_ROLE,
-                    "code": "routing_flip",
-                    "token": token,
-                    "missing_indices": missing,
-                    "unexpected_indices": unexpected,
-                    "logit_margin": margin,
-                    "classification": classification,
-                    "message": message,
-                }
+        exact_match = np.all(ref_data == act_data, axis=1)
+        diff_tokens = np.flatnonzero(~exact_match)
+
+        if diff_tokens.size > 0:
+            ref_sorted = np.sort(ref_data[diff_tokens], axis=1)
+            act_sorted = np.sort(act_data[diff_tokens], axis=1)
+            has_dup = np.any(
+                ref_sorted[:, 1:] == ref_sorted[:, :-1], axis=1
+            ) | np.any(act_sorted[:, 1:] == act_sorted[:, :-1], axis=1)
+            same_sorted = np.all(ref_sorted == act_sorted, axis=1)
+            order_only_mask = (~has_dup) & same_sorted
+            order_changed_tokens = diff_tokens[order_only_mask].tolist()
+
+            fallback_tokens = diff_tokens[~order_only_mask]
+            if fallback_tokens.size > 0:
+                logits: np.ndarray | None = None
+                logits_loaded = False
+                fallback_order_changed: list[int] = []
+                for token in fallback_tokens.tolist():
+                    ref_row = [int(value) for value in ref_data[token]]
+                    act_row = [int(value) for value in act_data[token]]
+                    ref_set = set(ref_row)
+                    act_set = set(act_row)
+                    if ref_set == act_set:
+                        if ref_row != act_row:
+                            fallback_order_changed.append(token)
+                        continue
+                    if not logits_loaded:
+                        logits = self._load_logits(
+                            reference, actual, logits_role, tokens
+                        )
+                        logits_loaded = True
+                    missing = sorted(ref_set - act_set)
+                    unexpected = sorted(act_set - ref_set)
+                    margin: float | None = None
+                    if (
+                        logits is not None
+                        and missing
+                        and unexpected
+                        and logits.shape[1] > 0
+                        and all(
+                            0 <= index < logits.shape[1]
+                            for index in [*missing, *unexpected]
+                        )
+                    ):
+                        largest_unexpected = np.max(logits[token, unexpected])
+                        smallest_missing = np.min(logits[token, missing])
+                        diff = np.float32(largest_unexpected) - np.float32(
+                            smallest_missing
+                        )
+                        margin = float(np.float32(np.abs(diff)))
+                    classification = (
+                        "near_tie"
+                        if margin is not None and margin < near_tie_margin
+                        else "gross"
+                    )
+                    if classification == "near_tie":
+                        near_tie_flips += 1
+                    else:
+                        gross_flips += 1
+                    message = (
+                        f"routing_flip at token {token}: missing_indices={missing}, "
+                        f"unexpected_indices={unexpected}, logit_margin={margin!r}, "
+                        f"classification={classification}"
+                    )
+                    diagnostic = {
+                        "output": TOPK_INDICES_ROLE,
+                        "code": "routing_flip",
+                        "token": token,
+                        "missing_indices": missing,
+                        "unexpected_indices": unexpected,
+                        "logit_margin": margin,
+                        "classification": classification,
+                        "message": message,
+                    }
+                    diagnostics.append(diagnostic)
+                    if first_failure is None:
+                        first_failure = {
+                            "output": TOPK_INDICES_ROLE,
+                            "code": "routing_flip",
+                            "token": token,
+                            "missing_indices": missing,
+                            "unexpected_indices": unexpected,
+                            "logit_margin": margin,
+                            "classification": classification,
+                            "message": message,
+                        }
+                if fallback_order_changed:
+                    order_changed_tokens.extend(fallback_order_changed)
+                    order_changed_tokens.sort()
 
         metrics: dict[str, Any] = {
             "tokens_compared": tokens,
