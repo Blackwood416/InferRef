@@ -102,9 +102,12 @@ def build_fixture_matrix(
 
     # Combine input evidence list with prospective evidence
     combined_evidence: list[Evidence] = list(evidence_list)
+    seen_ids: set[Any] = {getattr(e, "id", None) for e in combined_evidence}
     for p_ev in prospective_list:
-        if not any(getattr(e, "id", None) == getattr(p_ev, "id", None) for e in combined_evidence):
+        p_id = getattr(p_ev, "id", None)
+        if p_id not in seen_ids:
             combined_evidence.append(p_ev)
+            seen_ids.add(p_id)
 
     # When event log is provided, project only committed evidence (referenced by events)
     # and explicit prospective evidence. Uncommitted / crash-orphaned evidence files are excluded.
@@ -118,17 +121,18 @@ def build_fixture_matrix(
         filtered_evidence = combined_evidence
 
     evidence_index = {getattr(ev, "id", str(i)): i for i, ev in enumerate(filtered_evidence)}
-
-    def _ev_order_key(ev: Evidence) -> tuple[int, float, int, str]:
+    prospective_seq = (max_event_seq + 1) if max_event_seq > 0 else 1
+    order_keys: list[tuple[int, float, int, str]] = []
+    for ev in filtered_evidence:
         ev_id = getattr(ev, "id", "")
         if ev_id in prospective_ids:
-            s = (max_event_seq + 1) if max_event_seq > 0 else 1
+            s = prospective_seq
         else:
             s = evidence_seq.get(ev_id, 0)
         t = _parse_timestamp(ev.created_at) if hasattr(ev, "created_at") else None
         ts = t.timestamp() if t is not None else 0.0
         idx = evidence_index.get(ev_id, 0)
-        return (s, ts, idx, ev_id)
+        order_keys.append((s, ts, idx, ev_id))
 
     # Determine active engine identity from parameter, or latest numerical evidence
     active_engine: dict[str, Any] | None = None
@@ -136,10 +140,9 @@ def build_fixture_matrix(
         active_engine = normalize_engine_identity(active_engine_identity)
     else:
         # Find the latest numerical evidence's engine identity
-        latest_key = None
-        for ev in filtered_evidence:
+        latest_key: tuple[int, float, int, str] | None = None
+        for ev, k in zip(filtered_evidence, order_keys):
             if ev.type == "numerical_comparison":
-                k = _ev_order_key(ev)
                 if latest_key is None or k > latest_key:
                     latest_key = k
                     active_engine = normalize_engine_identity(ev.provenance.get("engine_identity"))
@@ -149,10 +152,11 @@ def build_fixture_matrix(
     required_kinds = set(session.required_fixture_kinds or ["reference_derived"])
 
     current_evidence: dict[tuple[Any, ...], Evidence] = {}
+    current_order_keys: dict[tuple[Any, ...], tuple[int, float, int, str]] = {}
     historical_evidence: dict[tuple[Any, ...], list[Evidence]] = {}
 
     # Separate current vs historical evidence
-    for ev in filtered_evidence:
+    for ev, ev_key in zip(filtered_evidence, order_keys):
         if ev.type != "numerical_comparison":
             continue
         boundary = ev.subject["boundary"]
@@ -174,28 +178,37 @@ def build_fixture_matrix(
 
         if is_current:
             existing = current_evidence.get(cell_key)
-            if existing is None or _ev_order_key(ev) > _ev_order_key(existing):
+            if existing is None or ev_key > current_order_keys[cell_key]:
                 if existing is not None:
                     historical_evidence.setdefault(cell_key, []).append(existing)
                 current_evidence[cell_key] = ev
+                current_order_keys[cell_key] = ev_key
             else:
                 historical_evidence.setdefault(cell_key, []).append(ev)
         else:
             historical_evidence.setdefault(cell_key, []).append(ev)
 
     all_boundary_ids = set(known_boundaries)
-    for boundary_key in current_evidence:
-        all_boundary_ids.add(boundary_key[0])
-    for boundary_key in historical_evidence:
-        all_boundary_ids.add(boundary_key[0])
+    current_by_boundary: dict[str, list[Evidence]] = {}
+    for boundary_key, ev in current_evidence.items():
+        boundary = boundary_key[0]
+        all_boundary_ids.add(boundary)
+        current_by_boundary.setdefault(boundary, []).append(ev)
+
+    boundaries_with_history: set[str] = set()
+    for boundary_key, evs in historical_evidence.items():
+        boundary = boundary_key[0]
+        all_boundary_ids.add(boundary)
+        if evs:
+            boundaries_with_history.add(boundary)
 
     boundary_states: dict[str, str] = {}
     for boundary in sorted(all_boundary_ids):
         # Current evidence for this boundary across all comparability cells
-        current_for_b = [ev for k, ev in current_evidence.items() if k[0] == boundary]
-        hist_for_b = [ev for k, evs in historical_evidence.items() if k[0] == boundary for ev in evs]
+        current_for_b = current_by_boundary.get(boundary, ())
+        has_history = boundary in boundaries_with_history
 
-        if not current_for_b and not hist_for_b:
+        if not current_for_b and not has_history:
             boundary_states[boundary] = "untested"
             continue
 
