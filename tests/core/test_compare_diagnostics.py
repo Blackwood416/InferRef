@@ -693,11 +693,9 @@ def test_detect_group_boundary_short_circuits_error_pass(
     assert result["evidence"]["source"] == "ratio"
 
 
-def test_group_boundary_large_tensor_performance_regression() -> None:
-    import time
-
-    from inferref.compare import diagnostics as diag
-
+def _make_large_group_boundary_arrays() -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]:
     rng = np.random.default_rng(7)
     shape = (512, 512)
     reference = rng.uniform(0.5, 2.0, size=shape).astype(np.float32)
@@ -708,10 +706,80 @@ def test_group_boundary_large_tensor_performance_regression() -> None:
     )
     actual_periodic = reference * mult
     actual_noise = reference + rng.normal(0.0, 0.1, size=shape).astype(np.float32)
+    return (
+        reference,
+        actual_periodic,
+        actual_noise,
+        reference.astype(np.float64),
+        actual_periodic.astype(np.float64),
+        actual_noise.astype(np.float64),
+    )
 
-    ref64 = reference.astype(np.float64)
-    per64 = actual_periodic.astype(np.float64)
-    noi64 = actual_noise.astype(np.float64)
+
+def test_group_boundary_large_tensor_performance_regression(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inferref.compare import diagnostics as diag
+
+    reference, actual_periodic, actual_noise, ref64, per64, noi64 = (
+        _make_large_group_boundary_arrays()
+    )
+
+    classify_calls = 0
+    error_change_calls = 0
+    real_classify_boundary = diag._classify_boundary
+    real_error_change_indices = diag._error_change_indices
+
+    def _counting_classify_boundary(
+        index: int, group_size: int, last_dim: int | None, ndim: int
+    ) -> str | None:
+        nonlocal classify_calls
+        classify_calls += 1
+        return real_classify_boundary(index, group_size, last_dim, ndim)
+
+    def _counting_error_change_indices(error: np.ndarray) -> np.ndarray:
+        nonlocal error_change_calls
+        error_change_calls += 1
+        return real_error_change_indices(error)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(diag, "_classify_boundary", _counting_classify_boundary)
+        mp.setattr(diag, "_error_change_indices", _counting_error_change_indices)
+
+        periodic_result = diag._detect_group_boundary(
+            ref64, per64, 32, atol=1e-6, tail_only=False, mismatch_count=ref64.size
+        )
+        assert periodic_result is not None
+        assert periodic_result["pattern_id"] == "group_boundary_periodic"
+        # Vectorized alignment check only classifies the capped evidence sample.
+        assert 0 < classify_calls <= diag._MAX_EVIDENCE_SLICES
+        # Ratio pass matches periodic input and short-circuits _error_change_indices.
+        assert error_change_calls == 0
+
+        classify_calls = 0
+        noise_result = diag._detect_group_boundary(
+            ref64, noi64, 32, atol=1e-6, tail_only=False, mismatch_count=ref64.size
+        )
+        assert noise_result is None
+        assert classify_calls == 0
+
+    # End-to-end classify_failure sanity check with group_size=32
+    results = classify_failure(reference, actual_periodic, group_size=32)
+    assert any(item["pattern_id"] == "group_boundary_periodic" for item in results)
+    assert classify_failure(reference, actual_noise, group_size=32) == []
+
+
+@pytest.mark.benchmark
+def test_group_boundary_large_tensor_benchmark() -> None:
+    import statistics
+    import time
+
+    from inferref.compare import diagnostics as diag
+
+    _reference, _actual_periodic, _actual_noise, ref64, per64, noi64 = (
+        _make_large_group_boundary_arrays()
+    )
+    trials = 5
 
     # Warmup
     diag._detect_group_boundary(
@@ -721,29 +789,29 @@ def test_group_boundary_large_tensor_performance_regression() -> None:
         ref64, noi64, 32, atol=1e-6, tail_only=False, mismatch_count=ref64.size
     )
 
-    t0 = time.perf_counter()
-    periodic_result = diag._detect_group_boundary(
-        ref64, per64, 32, atol=1e-6, tail_only=False, mismatch_count=ref64.size
-    )
-    periodic_elapsed = time.perf_counter() - t0
+    periodic_samples: list[float] = []
+    noise_samples: list[float] = []
+    for _ in range(trials):
+        t0 = time.perf_counter()
+        periodic_result = diag._detect_group_boundary(
+            ref64, per64, 32, atol=1e-6, tail_only=False, mismatch_count=ref64.size
+        )
+        periodic_samples.append(time.perf_counter() - t0)
+        assert periodic_result is not None
+        assert periodic_result["pattern_id"] == "group_boundary_periodic"
 
-    t1 = time.perf_counter()
-    noise_result = diag._detect_group_boundary(
-        ref64, noi64, 32, atol=1e-6, tail_only=False, mismatch_count=ref64.size
-    )
-    noise_elapsed = time.perf_counter() - t1
+        t1 = time.perf_counter()
+        noise_result = diag._detect_group_boundary(
+            ref64, noi64, 32, atol=1e-6, tail_only=False, mismatch_count=ref64.size
+        )
+        noise_samples.append(time.perf_counter() - t1)
+        assert noise_result is None
 
-    assert periodic_result is not None
-    assert periodic_result["pattern_id"] == "group_boundary_periodic"
-    assert noise_result is None
+    periodic_elapsed = statistics.median(periodic_samples)
+    noise_elapsed = statistics.median(noise_samples)
     # Python element loops take >500 ms on 512x512; vectorized path takes <25 ms.
     assert periodic_elapsed < 0.25, f"periodic group check too slow: {periodic_elapsed:.3f}s"
     assert noise_elapsed < 0.25, f"noise group check too slow: {noise_elapsed:.3f}s"
-
-    # End-to-end classify_failure sanity check with group_size=32
-    results = classify_failure(reference, actual_periodic, group_size=32)
-    assert any(item["pattern_id"] == "group_boundary_periodic" for item in results)
-    assert classify_failure(reference, actual_noise, group_size=32) == []
 
 
 def _baseline_correlation(first: np.ndarray, second: np.ndarray) -> float | None:

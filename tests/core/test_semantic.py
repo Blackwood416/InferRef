@@ -563,227 +563,226 @@ def test_fill_span_does_not_call_ops_in_execution_order(monkeypatch) -> None:
     assert split_invocations(package.graph, [1, 4], max_gap=3) == [(1, 2, 3, 4)]
 
 
-def test_semantic_detect_scaling_and_baseline_parity(monkeypatch) -> None:
-    """Synthetic Transformer regression test: detect() matches linear-scan baseline
-    identically (detections, regions, annotations) and scales near-linearly from 8 to 96 layers."""
-    import time
-
-    import inferref.semantic.invocations as inv_mod
-
-    def _build_transformer(num_layers: int) -> TracePackage:
-        modules: list[ModuleRecord] = [
-            ModuleRecord(
-                id=1,
-                path="model",
-                type="transformers.models.llama.modeling_llama.LlamaModel",
+def _build_synthetic_transformer(num_layers: int) -> TracePackage:
+    modules: list[ModuleRecord] = [
+        ModuleRecord(
+            id=1,
+            path="model",
+            type="transformers.models.llama.modeling_llama.LlamaModel",
+        ),
+    ]
+    sources: list[SourceRecord] = [
+        SourceRecord(
+            id=1,
+            primary=SourceFrame("modeling_llama.py", 120, "apply_rotary_pos_emb"),
+            stack=(
+                SourceFrame("modeling_llama.py", 120, "apply_rotary_pos_emb"),
+                SourceFrame("modeling_llama.py", 350, "forward"),
             ),
-        ]
-        sources: list[SourceRecord] = [
-            SourceRecord(
-                id=1,
-                primary=SourceFrame("modeling_llama.py", 120, "apply_rotary_pos_emb"),
-                stack=(
-                    SourceFrame("modeling_llama.py", 120, "apply_rotary_pos_emb"),
-                    SourceFrame("modeling_llama.py", 350, "forward"),
-                ),
+        ),
+        SourceRecord(
+            id=2,
+            primary=SourceFrame("transformers/cache_utils.py", 210, "update"),
+            stack=(
+                SourceFrame("transformers/cache_utils.py", 210, "update"),
+                SourceFrame("modeling_llama.py", 360, "forward"),
             ),
-            SourceRecord(
-                id=2,
-                primary=SourceFrame("transformers/cache_utils.py", 210, "update"),
-                stack=(
-                    SourceFrame("transformers/cache_utils.py", 210, "update"),
-                    SourceFrame("modeling_llama.py", 360, "forward"),
-                ),
+        ),
+        SourceRecord(
+            id=3,
+            primary=SourceFrame(
+                "modeling_llama.py", 400, "scaled_dot_product_attention"
             ),
-            SourceRecord(
-                id=3,
-                primary=SourceFrame(
+            stack=(
+                SourceFrame(
                     "modeling_llama.py", 400, "scaled_dot_product_attention"
                 ),
-                stack=(
-                    SourceFrame(
-                        "modeling_llama.py", 400, "scaled_dot_product_attention"
-                    ),
-                ),
             ),
-        ]
+        ),
+    ]
 
-        ops: list[OperatorRecord] = []
-        values: list[TensorValueRecord] = [
+    ops: list[OperatorRecord] = []
+    values: list[TensorValueRecord] = [
+        TensorValueRecord(
+            id=1,
+            dtype="float32",
+            shape=(2, 2),
+            stride=(2, 1),
+            storage_id=1,
+            storage_version=0,
+        )
+    ]
+    next_mid = 2
+    next_op_id = 1
+    next_val_id = 2
+    prev_vid = 1
+
+    def _add_op(
+        op_name: str,
+        mstack: tuple[int, ...],
+        sid: int | None = None,
+        mutate: bool = False,
+    ) -> None:
+        nonlocal next_op_id, next_val_id, prev_vid
+        out_vid = next_val_id
+        next_val_id += 1
+        values.append(
             TensorValueRecord(
-                id=1,
+                id=out_vid,
                 dtype="float32",
                 shape=(2, 2),
                 stride=(2, 1),
-                storage_id=1,
-                storage_version=0,
+                storage_id=out_vid,
+                storage_version=1 if mutate else 0,
             )
-        ]
-        next_mid = 2
-        next_op_id = 1
-        next_val_id = 2
-        prev_vid = 1
-
-        def _add_op(
-            op_name: str,
-            mstack: tuple[int, ...],
-            sid: int | None = None,
-            mutate: bool = False,
-        ) -> None:
-            nonlocal next_op_id, next_val_id, prev_vid
-            out_vid = next_val_id
-            next_val_id += 1
-            values.append(
-                TensorValueRecord(
-                    id=out_vid,
-                    dtype="float32",
-                    shape=(2, 2),
-                    stride=(2, 1),
-                    storage_id=out_vid,
-                    storage_version=1 if mutate else 0,
-                )
-            )
-            effects = (
-                Effects(mutated_storages=(StorageMutation(out_vid, 0, 1),))
-                if mutate
-                else Effects()
-            )
-            ops.append(
-                OperatorRecord(
-                    id=next_op_id,
-                    execution_index=next_op_id - 1,
-                    namespace="aten",
-                    op=op_name,
-                    overload="default",
-                    positional_args=(TensorRef(prev_vid),),
-                    result=TensorRef(out_vid),
-                    module_stack=mstack,
-                    source_id=sid,
-                    effects=effects,
-                )
-            )
-            next_op_id += 1
-            prev_vid = out_vid
-
-        for layer in range(num_layers):
-            prefix = f"model.layers.{layer}"
-            mids = list(range(next_mid, next_mid + 12))
-            next_mid += 12
-            (
-                layer_mid,
-                norm1_mid,
-                attn_mid,
-                q_mid,
-                k_mid,
-                v_mid,
-                o_mid,
-                norm2_mid,
-                mlp_mid,
-                gate_mid,
-                up_mid,
-                down_mid,
-            ) = mids
-            modules.extend(
-                [
-                    ModuleRecord(
-                        id=layer_mid,
-                        path=prefix,
-                        type="transformers.models.llama.modeling_llama.LlamaDecoderLayer",
-                    ),
-                    ModuleRecord(
-                        id=norm1_mid,
-                        path=f"{prefix}.input_layernorm",
-                        type="transformers.models.llama.modeling_llama.LlamaRMSNorm",
-                    ),
-                    ModuleRecord(
-                        id=attn_mid,
-                        path=f"{prefix}.self_attn",
-                        type="transformers.models.llama.modeling_llama.LlamaAttention",
-                    ),
-                    ModuleRecord(
-                        id=q_mid,
-                        path=f"{prefix}.self_attn.q_proj",
-                        type="torch.nn.modules.linear.Linear",
-                    ),
-                    ModuleRecord(
-                        id=k_mid,
-                        path=f"{prefix}.self_attn.k_proj",
-                        type="torch.nn.modules.linear.Linear",
-                    ),
-                    ModuleRecord(
-                        id=v_mid,
-                        path=f"{prefix}.self_attn.v_proj",
-                        type="torch.nn.modules.linear.Linear",
-                    ),
-                    ModuleRecord(
-                        id=o_mid,
-                        path=f"{prefix}.self_attn.o_proj",
-                        type="torch.nn.modules.linear.Linear",
-                    ),
-                    ModuleRecord(
-                        id=norm2_mid,
-                        path=f"{prefix}.post_attention_layernorm",
-                        type="transformers.models.llama.modeling_llama.LlamaRMSNorm",
-                    ),
-                    ModuleRecord(
-                        id=mlp_mid,
-                        path=f"{prefix}.mlp",
-                        type="transformers.models.llama.modeling_llama.LlamaMLP",
-                    ),
-                    ModuleRecord(
-                        id=gate_mid,
-                        path=f"{prefix}.mlp.gate_proj",
-                        type="torch.nn.modules.linear.Linear",
-                    ),
-                    ModuleRecord(
-                        id=up_mid,
-                        path=f"{prefix}.mlp.up_proj",
-                        type="torch.nn.modules.linear.Linear",
-                    ),
-                    ModuleRecord(
-                        id=down_mid,
-                        path=f"{prefix}.mlp.down_proj",
-                        type="torch.nn.modules.linear.Linear",
-                    ),
-                ]
-            )
-            for op_name in ("pow", "mean", "add", "rsqrt", "mul"):
-                _add_op(op_name, (1, layer_mid, norm1_mid))
-            for proj_mid in (q_mid, k_mid, v_mid):
-                for op_name in ("t", "mm", "view"):
-                    _add_op(op_name, (1, layer_mid, attn_mid, proj_mid))
-            for op_name in ("mul", "neg", "cat", "mul", "add", "mul", "cat", "add"):
-                _add_op(op_name, (1, layer_mid, attn_mid), sid=1)
-            _add_op("slice", (1, layer_mid, attn_mid), sid=2)
-            _add_op("copy_", (1, layer_mid, attn_mid), sid=2, mutate=True)
-            _add_op("slice", (1, layer_mid, attn_mid), sid=2)
-            _add_op("copy_", (1, layer_mid, attn_mid), sid=2, mutate=True)
-            for op_name in ("bmm", "mul", "softmax", "bmm", "transpose", "contiguous"):
-                _add_op(op_name, (1, layer_mid, attn_mid), sid=3)
-            for op_name in ("t", "mm", "view"):
-                _add_op(op_name, (1, layer_mid, attn_mid, o_mid))
-            _add_op("add", (1, layer_mid))
-            for op_name in ("pow", "mean", "add", "rsqrt", "mul"):
-                _add_op(op_name, (1, layer_mid, norm2_mid))
-            for proj_mid in (gate_mid, up_mid):
-                for op_name in ("t", "mm", "view"):
-                    _add_op(op_name, (1, layer_mid, mlp_mid, proj_mid))
-            _add_op("silu", (1, layer_mid, mlp_mid))
-            _add_op("mul", (1, layer_mid, mlp_mid))
-            for op_name in ("t", "mm", "view"):
-                _add_op(op_name, (1, layer_mid, mlp_mid, down_mid))
-            _add_op("add", (1, layer_mid))
-
-        graph = Graph(
-            operators=ops,
-            values=values,
-            inputs=[GraphIO("x", TensorRef(1))],
-            outputs=[GraphIO("y", TensorRef(prev_vid))],
         )
-        graph.recompute_links()
-        return TracePackage(
-            manifest=Manifest(), graph=graph, modules=modules, sources=sources
+        effects = (
+            Effects(mutated_storages=(StorageMutation(out_vid, 0, 1),))
+            if mutate
+            else Effects()
         )
+        ops.append(
+            OperatorRecord(
+                id=next_op_id,
+                execution_index=next_op_id - 1,
+                namespace="aten",
+                op=op_name,
+                overload="default",
+                positional_args=(TensorRef(prev_vid),),
+                result=TensorRef(out_vid),
+                module_stack=mstack,
+                source_id=sid,
+                effects=effects,
+            )
+        )
+        next_op_id += 1
+        prev_vid = out_vid
+
+    for layer in range(num_layers):
+        prefix = f"model.layers.{layer}"
+        mids = list(range(next_mid, next_mid + 12))
+        next_mid += 12
+        (
+            layer_mid,
+            norm1_mid,
+            attn_mid,
+            q_mid,
+            k_mid,
+            v_mid,
+            o_mid,
+            norm2_mid,
+            mlp_mid,
+            gate_mid,
+            up_mid,
+            down_mid,
+        ) = mids
+        modules.extend(
+            [
+                ModuleRecord(
+                    id=layer_mid,
+                    path=prefix,
+                    type="transformers.models.llama.modeling_llama.LlamaDecoderLayer",
+                ),
+                ModuleRecord(
+                    id=norm1_mid,
+                    path=f"{prefix}.input_layernorm",
+                    type="transformers.models.llama.modeling_llama.LlamaRMSNorm",
+                ),
+                ModuleRecord(
+                    id=attn_mid,
+                    path=f"{prefix}.self_attn",
+                    type="transformers.models.llama.modeling_llama.LlamaAttention",
+                ),
+                ModuleRecord(
+                    id=q_mid,
+                    path=f"{prefix}.self_attn.q_proj",
+                    type="torch.nn.modules.linear.Linear",
+                ),
+                ModuleRecord(
+                    id=k_mid,
+                    path=f"{prefix}.self_attn.k_proj",
+                    type="torch.nn.modules.linear.Linear",
+                ),
+                ModuleRecord(
+                    id=v_mid,
+                    path=f"{prefix}.self_attn.v_proj",
+                    type="torch.nn.modules.linear.Linear",
+                ),
+                ModuleRecord(
+                    id=o_mid,
+                    path=f"{prefix}.self_attn.o_proj",
+                    type="torch.nn.modules.linear.Linear",
+                ),
+                ModuleRecord(
+                    id=norm2_mid,
+                    path=f"{prefix}.post_attention_layernorm",
+                    type="transformers.models.llama.modeling_llama.LlamaRMSNorm",
+                ),
+                ModuleRecord(
+                    id=mlp_mid,
+                    path=f"{prefix}.mlp",
+                    type="transformers.models.llama.modeling_llama.LlamaMLP",
+                ),
+                ModuleRecord(
+                    id=gate_mid,
+                    path=f"{prefix}.mlp.gate_proj",
+                    type="torch.nn.modules.linear.Linear",
+                ),
+                ModuleRecord(
+                    id=up_mid,
+                    path=f"{prefix}.mlp.up_proj",
+                    type="torch.nn.modules.linear.Linear",
+                ),
+                ModuleRecord(
+                    id=down_mid,
+                    path=f"{prefix}.mlp.down_proj",
+                    type="torch.nn.modules.linear.Linear",
+                ),
+            ]
+        )
+        for op_name in ("pow", "mean", "add", "rsqrt", "mul"):
+            _add_op(op_name, (1, layer_mid, norm1_mid))
+        for proj_mid in (q_mid, k_mid, v_mid):
+            for op_name in ("t", "mm", "view"):
+                _add_op(op_name, (1, layer_mid, attn_mid, proj_mid))
+        for op_name in ("mul", "neg", "cat", "mul", "add", "mul", "cat", "add"):
+            _add_op(op_name, (1, layer_mid, attn_mid), sid=1)
+        _add_op("slice", (1, layer_mid, attn_mid), sid=2)
+        _add_op("copy_", (1, layer_mid, attn_mid), sid=2, mutate=True)
+        _add_op("slice", (1, layer_mid, attn_mid), sid=2)
+        _add_op("copy_", (1, layer_mid, attn_mid), sid=2, mutate=True)
+        for op_name in ("bmm", "mul", "softmax", "bmm", "transpose", "contiguous"):
+            _add_op(op_name, (1, layer_mid, attn_mid), sid=3)
+        for op_name in ("t", "mm", "view"):
+            _add_op(op_name, (1, layer_mid, attn_mid, o_mid))
+        _add_op("add", (1, layer_mid))
+        for op_name in ("pow", "mean", "add", "rsqrt", "mul"):
+            _add_op(op_name, (1, layer_mid, norm2_mid))
+        for proj_mid in (gate_mid, up_mid):
+            for op_name in ("t", "mm", "view"):
+                _add_op(op_name, (1, layer_mid, mlp_mid, proj_mid))
+        _add_op("silu", (1, layer_mid, mlp_mid))
+        _add_op("mul", (1, layer_mid, mlp_mid))
+        for op_name in ("t", "mm", "view"):
+            _add_op(op_name, (1, layer_mid, mlp_mid, down_mid))
+        _add_op("add", (1, layer_mid))
+
+    graph = Graph(
+        operators=ops,
+        values=values,
+        inputs=[GraphIO("x", TensorRef(1))],
+        outputs=[GraphIO("y", TensorRef(prev_vid))],
+    )
+    graph.recompute_links()
+    return TracePackage(
+        manifest=Manifest(), graph=graph, modules=modules, sources=sources
+    )
+
+
+def test_semantic_detect_scaling_and_baseline_parity(monkeypatch) -> None:
+    """Synthetic Transformer regression test: detect() matches linear-scan baseline
+    identically (detections, regions, annotations) and scales linearly from 8 to 96 layers."""
+    import inferref.semantic.invocations as inv_mod
 
     def _baseline_fill_span(graph: Graph, run: list[int]) -> tuple[int, ...]:
         first = graph.op(run[0]).execution_index
@@ -796,27 +795,85 @@ def test_semantic_detect_scaling_and_baseline_parity(monkeypatch) -> None:
             if first <= op.execution_index <= last
         )
 
-    pkg_8 = _build_transformer(8)
-    pkg_96 = _build_transformer(96)
+    sorts_by_graph: dict[int, int] = {}
+    span_ids_by_graph: dict[int, int] = {}
+    in_fill_span = 0
 
-    # Measure new implementation (warmed once) and verify near-linear scaling.
-    new_8 = detect(pkg_8)
-    t0 = time.perf_counter()
-    new_8 = detect(pkg_8)
-    dt_8 = time.perf_counter() - t0
+    real_ensure_ops_order = Graph._ensure_ops_order
+    real_ops_in_execution_order = Graph.ops_in_execution_order
+    real_op_ids_in_execution_span = Graph.op_ids_in_execution_span
+    real_fill_span = inv_mod._fill_span
 
-    new_96 = detect(pkg_96)
-    t0 = time.perf_counter()
-    new_96 = detect(pkg_96)
-    dt_96 = time.perf_counter() - t0
+    def _counting_ensure_ops_order(self: Graph):
+        stamp = self._ops_order_stamp
+        is_cache_miss = (
+            self._ops_order_cache is None
+            or self._op_exec_indices_cache is None
+            or self._op_exec_ids_cache is None
+            or stamp is None
+            or stamp[0] is not self.operators
+            or stamp[1] != len(self.operators)
+        )
+        if is_cache_miss:
+            sorts_by_graph[id(self)] = sorts_by_graph.get(id(self), 0) + 1
+        return real_ensure_ops_order(self)
+
+    def _guarded_ops_in_execution_order(self: Graph):
+        if in_fill_span > 0:
+            raise AssertionError(
+                "_fill_span must not call Graph.ops_in_execution_order"
+            )
+        return real_ops_in_execution_order(self)
+
+    def _counting_op_ids_in_execution_span(
+        self: Graph, first_execution_index: int, last_execution_index: int
+    ) -> tuple[int, ...]:
+        result = real_op_ids_in_execution_span(
+            self, first_execution_index, last_execution_index
+        )
+        span_ids_by_graph[id(self)] = span_ids_by_graph.get(id(self), 0) + len(result)
+        return result
+
+    def _tracking_fill_span(graph: Graph, run: list[int]) -> tuple[int, ...]:
+        nonlocal in_fill_span
+        in_fill_span += 1
+        try:
+            return real_fill_span(graph, run)
+        finally:
+            in_fill_span -= 1
+
+    pkg_8 = _build_synthetic_transformer(8)
+    pkg_96 = _build_synthetic_transformer(96)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Graph, "_ensure_ops_order", _counting_ensure_ops_order)
+        mp.setattr(Graph, "ops_in_execution_order", _guarded_ops_in_execution_order)
+        mp.setattr(
+            Graph, "op_ids_in_execution_span", _counting_op_ids_in_execution_span
+        )
+        mp.setattr(inv_mod, "_fill_span", _tracking_fill_span)
+
+        new_8 = detect(pkg_8)
+        new_96 = detect(pkg_96)
+
+        span_ids_8 = span_ids_by_graph.get(id(pkg_8.graph), 0)
+        span_ids_96 = span_ids_by_graph.get(id(pkg_96.graph), 0)
+
+        # A second detect() call must reuse the cached operator ordering.
+        assert detect(pkg_8) == new_8
+        assert detect(pkg_96) == new_96
 
     assert len(new_8) == 120
     assert len(new_96) == 1440
-    # 12x depth should scale near-linearly (well below the ~60-80x quadratic baseline).
-    assert dt_96 / max(dt_8, 1e-6) < 25.0
+    # Operator ordering is sorted at most once per graph across repeated detect() calls.
+    assert sorts_by_graph.get(id(pkg_8.graph), 0) <= 1
+    assert sorts_by_graph.get(id(pkg_96.graph), 0) <= 1
+    # Span lookups scale strictly linearly (12x) from 8 to 96 layers.
+    assert span_ids_8 > 0
+    assert span_ids_96 == 12 * span_ids_8
 
     # Verify exact parity of Detection tuples, regions, and annotations vs baseline.
-    pkg_8_ref = _build_transformer(8)
+    pkg_8_ref = _build_synthetic_transformer(8)
     with monkeypatch.context() as mp:
         mp.setattr(inv_mod, "_fill_span", _baseline_fill_span)
         ref_8 = detect(pkg_8_ref)
@@ -830,6 +887,36 @@ def test_semantic_detect_scaling_and_baseline_parity(monkeypatch) -> None:
     assert [op.annotations for op in pkg_8.graph.operators] == [
         op.annotations for op in pkg_8_ref.graph.operators
     ]
+
+
+@pytest.mark.benchmark
+def test_semantic_detect_scaling_benchmark() -> None:
+    import statistics
+    import time
+
+    trials = 5
+    pkg_8 = _build_synthetic_transformer(8)
+    pkg_96 = _build_synthetic_transformer(96)
+
+    # Warmup
+    assert len(detect(pkg_8)) == 120
+    assert len(detect(pkg_96)) == 1440
+
+    samples_8: list[float] = []
+    samples_96: list[float] = []
+    for _ in range(trials):
+        t0 = time.perf_counter()
+        detect(pkg_8)
+        samples_8.append(time.perf_counter() - t0)
+
+        t0 = time.perf_counter()
+        detect(pkg_96)
+        samples_96.append(time.perf_counter() - t0)
+
+    dt_8 = statistics.median(samples_8)
+    dt_96 = statistics.median(samples_96)
+    # 12x depth should scale near-linearly (well below the ~60-80x quadratic baseline).
+    assert dt_96 / max(dt_8, 1e-6) < 25.0
 
 
 # -- orchestration ---------------------------------------------------------
