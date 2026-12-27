@@ -328,7 +328,7 @@ def test_docs_match_circleci_lint_and_test_commands() -> None:
         mypy_match.group(1).strip(),
         "pytest tests/docs",
         'pytest tests/core -m "slow and not cpp"',
-        "pytest tests/core -m cpp",
+        "pytest tests/core tests/agent/test_cpp_lut_benchmark.py -m cpp",
     ]
     for cmd in required_commands:
         assert cmd in circleci_text, f"Expected CI command not found in .circleci/config.yml: {cmd}"

@@ -21,12 +21,12 @@ their documented hardware. Do not turn a missing environment into a pass claim.
 Slow tests are excluded by default; run them explicitly with
 `uv run --no-sync python -m pytest tests/core -m "slow and not cpp"`, and run
 C++ pytest integration tests with
-`uv run --no-sync python -m pytest tests/core -m cpp`.
+`uv run --no-sync python -m pytest tests/core tests/agent/test_cpp_lut_benchmark.py -m cpp`.
 
 Before submitting, run the relevant tests, the full core suite,
 `uv run --no-sync python -m pytest tests/docs`,
 `uv run --no-sync ruff check inferref tests scripts .circleci examples`,
-`uv run --no-sync mypy inferref`, and
+`uv run --no-sync mypy inferref scripts .circleci`, and
 `uv run --no-sync python scripts/check_agent_workflow_skill.py`.
 For packaging changes, follow [distribution checks](docs/DISTRIBUTION.md).
 

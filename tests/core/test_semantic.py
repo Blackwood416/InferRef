@@ -1147,7 +1147,12 @@ def test_detector_entry_point_is_explicit_and_validated(monkeypatch) -> None:
         def select(self, *, group):
             return self if group == registry.ENTRY_POINT_GROUP else []
 
-    monkeypatch.setattr(registry.metadata, "entry_points", lambda: Entries([Entry()]))
+    def fake_entry_points(*, group: str | None = None, **kwargs: object) -> Entries:
+        if group is None or group == registry.ENTRY_POINT_GROUP:
+            return Entries([Entry()])
+        return Entries()
+
+    monkeypatch.setattr(registry.metadata, "entry_points", fake_entry_points)
 
     # Installed plugins do not alter the default detector set.
     assert [item.name for item in select(None)] == [

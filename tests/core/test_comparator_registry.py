@@ -66,7 +66,12 @@ class MockEntries(list):
 
 
 def _install_entry_points(monkeypatch: pytest.MonkeyPatch, entries: list[MockEntry]) -> None:
-    monkeypatch.setattr(comparator_registry.metadata, "entry_points", lambda: MockEntries(entries))
+    def fake_entry_points(*, group: str | None = None, **kwargs: object) -> MockEntries:
+        if group is None or group == comparator_registry.ENTRY_POINT_GROUP:
+            return MockEntries(entries)
+        return MockEntries()
+
+    monkeypatch.setattr(comparator_registry.metadata, "entry_points", fake_entry_points)
 
 
 @pytest.fixture(autouse=True)

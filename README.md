@@ -929,7 +929,7 @@ python -m pytest tests/core -m "slow and not cpp" -q    # slow core acceptance t
 python -m pytest tests/core -m cpp -q                   # C++ pytest integration suites
 python -m pytest tests/core tests/agent/test_cpp_lut_benchmark.py -m cpp -q  # full CI C++ selection
 ruff check inferref tests scripts .circleci examples    # pinned in .[dev]
-mypy inferref                                           # pinned in .[dev]
+mypy inferref scripts .circleci                           # pinned in .[dev]
 ctest --test-dir cpp/build --output-on-failure
 ```
 
