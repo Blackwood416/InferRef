@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -13,7 +14,17 @@ from inferref.alignment.hashing import tree_sha256
 from inferref.ir.package import TracePackage
 from inferref.ir.region import RegionRecord
 from inferref.testcase.extract import extract_operator, extract_region
-from inferref.testcase.validate import require_valid_testcase
+from inferref.testcase.validate import TestcaseValidationResult, require_valid_testcase
+
+
+@dataclass(frozen=True)
+class CachedTestcase:
+    """Validated content-addressed testcase entry returned by TestcaseCache."""
+
+    path: Path
+    tree_sha256: str
+    reused: bool
+    validation: TestcaseValidationResult
 
 
 class TestcaseCache:
@@ -32,6 +43,15 @@ class TestcaseCache:
 
         Returns (testcase_path, tree_sha256, reused: bool).
         """
+        cached = self.get_or_extract_validated(package, boundary)
+        return cached.path, cached.tree_sha256, cached.reused
+
+    def get_or_extract_validated(
+        self,
+        package: TracePackage,
+        boundary: Boundary,
+    ) -> CachedTestcase:
+        """Obtain a validated testcase and its validation result for a boundary."""
         clean_key = boundary.id.replace(":", "_")
 
         # Check existing testcases matching prefix
@@ -42,7 +62,12 @@ class TestcaseCache:
                     if validation.reproducible:
                         tree_sha = tree_sha256(candidate_dir)
                         if candidate_dir.name.endswith(tree_sha[:16]):
-                            return candidate_dir, tree_sha, True
+                            return CachedTestcase(
+                                path=candidate_dir,
+                                tree_sha256=tree_sha,
+                                reused=True,
+                                validation=validation,
+                            )
                 except Exception as exc:
                     logger.debug("Failed validating candidate testcase cache %s: %s", candidate_dir, exc)
                     continue
@@ -87,15 +112,27 @@ class TestcaseCache:
 
             tree_sha = tree_sha256(staging_dir)
             final_dir = self.root / f"{clean_key}-{tree_sha[:16]}"
+            rerooted = replace(validation, root=final_dir.resolve())
             if final_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
-                return final_dir, tree_sha, True
+                return CachedTestcase(
+                    path=final_dir,
+                    tree_sha256=tree_sha,
+                    reused=True,
+                    validation=rerooted,
+                )
 
             staging_dir.rename(final_dir)
-            return final_dir, tree_sha, False
+            return CachedTestcase(
+                path=final_dir,
+                tree_sha256=tree_sha,
+                reused=False,
+                validation=rerooted,
+            )
         finally:
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
+
     def import_external(
         self,
         external_path: Path,
@@ -105,6 +142,15 @@ class TestcaseCache:
 
         Returns (imported_path, tree_sha256, reused: bool).
         """
+        cached = self.import_external_validated(external_path, boundary)
+        return cached.path, cached.tree_sha256, cached.reused
+
+    def import_external_validated(
+        self,
+        external_path: Path,
+        boundary: Boundary,
+    ) -> CachedTestcase:
+        """Import an external testcase into the cache and return its validation result."""
         ext_p = Path(external_path).resolve()
         validation = require_valid_testcase(ext_p)
         if not validation.reproducible:
@@ -117,7 +163,12 @@ class TestcaseCache:
             try:
                 cached_val = require_valid_testcase(final_dir)
                 if cached_val.reproducible and tree_sha256(final_dir) == tree_sha:
-                    return final_dir, tree_sha, True
+                    return CachedTestcase(
+                        path=final_dir,
+                        tree_sha256=tree_sha,
+                        reused=True,
+                        validation=cached_val,
+                    )
             except Exception as exc:
                 logger.debug(
                     "Cached external testcase %s is invalid or modified, re-importing: %s",
@@ -138,7 +189,12 @@ class TestcaseCache:
             if final_dir.exists():
                 shutil.rmtree(final_dir, ignore_errors=True)
             staging_dir.rename(final_dir)
-            return final_dir, tree_sha, False
+            return CachedTestcase(
+                path=final_dir,
+                tree_sha256=tree_sha,
+                reused=False,
+                validation=replace(staged_val, root=final_dir.resolve()),
+            )
         finally:
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
