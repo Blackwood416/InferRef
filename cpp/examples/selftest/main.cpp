@@ -172,6 +172,368 @@ void TestCompare()
     Check(!strict.passed, "stride-only difference fails under --strict-layout");
 }
 
+bool DoubleBitsEqual(double a, double b)
+{
+    if (std::isnan(a) && std::isnan(b))
+    {
+        return true;
+    }
+    std::uint64_t abits = 0;
+    std::uint64_t bbits = 0;
+    std::memcpy(&abits, &a, sizeof(abits));
+    std::memcpy(&bbits, &b, sizeof(bbits));
+    return abits == bbits;
+}
+
+bool MetricsBitEqual(const inferref::Metrics &a, const inferref::Metrics &b)
+{
+    return a.exact_match == b.exact_match &&
+           DoubleBitsEqual(a.max_abs_error, b.max_abs_error) &&
+           DoubleBitsEqual(a.max_rel_error, b.max_rel_error) &&
+           DoubleBitsEqual(a.mean_abs_error, b.mean_abs_error) &&
+           DoubleBitsEqual(a.rmse, b.rmse) &&
+           DoubleBitsEqual(a.cosine_similarity, b.cosine_similarity) &&
+           a.nan_count == b.nan_count &&
+           a.inf_count == b.inf_count &&
+           a.mismatch_count == b.mismatch_count &&
+           a.element_count == b.element_count &&
+           a.has_first_mismatch == b.has_first_mismatch &&
+           a.first_mismatch_flat_index == b.first_mismatch_flat_index &&
+           a.first_mismatch_index == b.first_mismatch_index &&
+           DoubleBitsEqual(a.first_mismatch_reference, b.first_mismatch_reference) &&
+           DoubleBitsEqual(a.first_mismatch_actual, b.first_mismatch_actual);
+}
+
+std::vector<std::int64_t> ContiguousStride(const std::vector<std::int64_t> &shape)
+{
+    std::vector<std::int64_t> stride(shape.size(), 1);
+    std::int64_t acc = 1;
+    for (std::size_t i = shape.size(); i-- > 0;)
+    {
+        stride[i] = acc;
+        acc *= shape[i];
+    }
+    return stride;
+}
+
+template <typename T>
+inferref::IRTensor MakeTypedTensor(inferref::DataType dtype,
+                                   const std::vector<std::int64_t> &shape,
+                                   const std::vector<T> &values)
+{
+    inferref::IRTensor tensor;
+    tensor.dtype = dtype;
+    tensor.shape = shape;
+    tensor.stride = ContiguousStride(shape);
+    tensor.data.resize(values.size() * sizeof(T));
+    if (!tensor.data.empty())
+    {
+        std::memcpy(tensor.data.data(), values.data(), tensor.data.size());
+    }
+    return tensor;
+}
+
+inferref::IRTensor MakeRawTensor(inferref::DataType dtype,
+                                 const std::vector<std::int64_t> &shape,
+                                 const std::vector<std::uint8_t> &raw_bytes)
+{
+    inferref::IRTensor tensor;
+    tensor.dtype = dtype;
+    tensor.shape = shape;
+    tensor.stride = ContiguousStride(shape);
+    tensor.data.resize(raw_bytes.size());
+    for (std::size_t i = 0; i < raw_bytes.size(); ++i)
+    {
+        tensor.data[i] = static_cast<std::byte>(raw_bytes[i]);
+    }
+    return tensor;
+}
+
+void CheckStreamingParity(const std::string &label,
+                          const inferref::IRTensor &ref,
+                          const inferref::IRTensor &act)
+{
+    const inferref::Tolerance tol = inferref::Tolerance::ForDataType(ref.dtype);
+    const inferref::Metrics expected =
+        inferref::ComputeMetrics(ref.AsFloat32(), act.AsFloat32(), ref.shape, tol);
+    const inferref::ComparisonResult actual = inferref::CompareTensors(ref, act);
+    Check(MetricsBitEqual(actual.metrics, expected), label + " bit-identical metrics");
+}
+
+void WriteRawBytes(const std::string &path, const std::vector<std::byte> &bytes)
+{
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!bytes.empty())
+    {
+        out.write(reinterpret_cast<const char *>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+}
+
+bool ExpectReadIRTensorError(const std::string &path, const std::vector<std::byte> &bytes)
+{
+    WriteRawBytes(path, bytes);
+    bool threw = false;
+    try
+    {
+        (void)inferref::ReadIRTensor(path);
+    }
+    catch (const inferref::IRTensorError &)
+    {
+        threw = true;
+    }
+    std::remove(path.c_str());
+    return threw;
+}
+
+void TestStreamingCompareAllDtypes()
+{
+    std::printf("streaming CompareTensors parity across all DataTypes\n");
+    const std::vector<std::int64_t> shape_2x3 = {2, 3};
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    // float32 including NaN, +Inf, -Inf, and mismatch coordinates.
+    {
+        const auto ref = MakeTypedTensor<float>(
+            inferref::DataType::kFloat32, {2, 3, 2},
+            {1.0f, -2.0f, 0.0f, qnan, pinf, ninf, 3.5f, 4.0f, pinf, -0.5f, 10.0f, -7.25f});
+        const auto act = MakeTypedTensor<float>(
+            inferref::DataType::kFloat32, {2, 3, 2},
+            {1.0f, -2.0f, 0.0f, qnan, pinf, ninf, 3.5f, 4.5f, ninf, qnan, 10.0f, -7.25f});
+        CheckStreamingParity("float32 NaN/Inf/3D mismatch", ref, act);
+        const auto res = inferref::CompareTensors(ref, act);
+        Check(res.metrics.has_first_mismatch &&
+                  res.metrics.first_mismatch_flat_index == 7 &&
+                  res.metrics.first_mismatch_index == std::vector<std::int64_t>({1, 0, 1}),
+              "float32 3D first-mismatch coordinates [1, 0, 1]");
+        Check(res.metrics.nan_count == 2 && res.metrics.inf_count == 3,
+              "float32 NaN/Inf counts");
+    }
+
+    // float16 including NaN, +Inf, -Inf, subnormals.
+    {
+        const std::vector<std::uint16_t> r_bits = {
+            inferref::EncodeFloat16(0.0f),
+            inferref::EncodeFloat16(std::ldexp(1.0f, -24)),
+            inferref::EncodeFloat16(1.5f),
+            inferref::EncodeFloat16(qnan),
+            inferref::EncodeFloat16(pinf),
+            inferref::EncodeFloat16(ninf),
+        };
+        const std::vector<std::uint16_t> a_bits = {
+            inferref::EncodeFloat16(0.0f),
+            inferref::EncodeFloat16(std::ldexp(1.0f, -24)),
+            inferref::EncodeFloat16(2.0f),
+            inferref::EncodeFloat16(qnan),
+            inferref::EncodeFloat16(pinf),
+            inferref::EncodeFloat16(pinf),
+        };
+        CheckStreamingParity("float16",
+                             MakeTypedTensor<std::uint16_t>(inferref::DataType::kFloat16, shape_2x3, r_bits),
+                             MakeTypedTensor<std::uint16_t>(inferref::DataType::kFloat16, shape_2x3, a_bits));
+    }
+
+    // bfloat16 including NaN, +Inf, -Inf.
+    {
+        const std::vector<std::uint16_t> r_bits = {
+            inferref::EncodeBFloat16(1.5f),
+            inferref::EncodeBFloat16(-3.25f),
+            inferref::EncodeBFloat16(qnan),
+            inferref::EncodeBFloat16(pinf),
+            inferref::EncodeBFloat16(ninf),
+            inferref::EncodeBFloat16(0.0f),
+        };
+        const std::vector<std::uint16_t> a_bits = {
+            inferref::EncodeBFloat16(1.5f),
+            inferref::EncodeBFloat16(-4.0f),
+            inferref::EncodeBFloat16(qnan),
+            inferref::EncodeBFloat16(pinf),
+            inferref::EncodeBFloat16(ninf),
+            inferref::EncodeBFloat16(0.5f),
+        };
+        CheckStreamingParity("bfloat16",
+                             MakeTypedTensor<std::uint16_t>(inferref::DataType::kBFloat16, shape_2x3, r_bits),
+                             MakeTypedTensor<std::uint16_t>(inferref::DataType::kBFloat16, shape_2x3, a_bits));
+    }
+
+    // float64 (verifies float32-widened narrowing parity).
+    {
+        const double dnan = std::numeric_limits<double>::quiet_NaN();
+        const double dinf = std::numeric_limits<double>::infinity();
+        CheckStreamingParity(
+            "float64",
+            MakeTypedTensor<double>(inferref::DataType::kFloat64, shape_2x3,
+                                    {1.0000000001, -2.5, dnan, dinf, -dinf, 3.141592653589793}),
+            MakeTypedTensor<double>(inferref::DataType::kFloat64, shape_2x3,
+                                    {1.0000000002, -2.0, dnan, dinf, -dinf, 3.141592653589793}));
+    }
+
+    // float8_e4m3fn and float8_e5m2 (including NaN and Inf encodings).
+    {
+        CheckStreamingParity(
+            "float8_e4m3fn",
+            MakeRawTensor(inferref::DataType::kFloat8E4M3FN, shape_2x3, {0x00, 0x38, 0x7E, 0x7F, 0xB8, 0xFF}),
+            MakeRawTensor(inferref::DataType::kFloat8E4M3FN, shape_2x3, {0x00, 0x39, 0x7E, 0x7F, 0xB8, 0x38}));
+        CheckStreamingParity(
+            "float8_e5m2",
+            MakeRawTensor(inferref::DataType::kFloat8E5M2, shape_2x3, {0x00, 0x3C, 0x7C, 0xFC, 0x7D, 0xBC}),
+            MakeRawTensor(inferref::DataType::kFloat8E5M2, shape_2x3, {0x00, 0x3C, 0x7C, 0x7C, 0x7E, 0xBD}));
+    }
+
+    // Packed int4 / uint4 with odd length (5 elements -> 3 bytes, high nibble 0).
+    {
+        CheckStreamingParity(
+            "int4 odd length",
+            MakeRawTensor(inferref::DataType::kInt4, {5}, {0x87, 0xF1, 0x05}),
+            MakeRawTensor(inferref::DataType::kInt4, {5}, {0x87, 0xE1, 0x05}));
+        CheckStreamingParity(
+            "uint4 odd length",
+            MakeRawTensor(inferref::DataType::kUInt4, {5}, {0xF0, 0x89, 0x0E}),
+            MakeRawTensor(inferref::DataType::kUInt4, {5}, {0xF0, 0x89, 0x0D}));
+    }
+
+    // Packed int2 / uint2 with odd/partial lengths (1, 2, 3, 5, 6, 7).
+    {
+        for (std::int64_t len : {1, 2, 3, 5, 6, 7})
+        {
+            const std::size_t nbytes = static_cast<std::size_t>((len * 2 + 7) / 8);
+            std::vector<std::uint8_t> r_bytes(nbytes, 0xE4);
+            std::vector<std::uint8_t> a_bytes(nbytes, 0xE4);
+            const std::uint8_t tail_mask = inferref::PackedTailMask(inferref::DataType::kInt2, static_cast<std::uint64_t>(len));
+            r_bytes.back() &= static_cast<std::uint8_t>(~tail_mask);
+            a_bytes.back() &= static_cast<std::uint8_t>(~tail_mask);
+            a_bytes.back() ^= 0x01u;
+            CheckStreamingParity("int2 len=" + std::to_string(len),
+                                 MakeRawTensor(inferref::DataType::kInt2, {len}, r_bytes),
+                                 MakeRawTensor(inferref::DataType::kInt2, {len}, a_bytes));
+            CheckStreamingParity("uint2 len=" + std::to_string(len),
+                                 MakeRawTensor(inferref::DataType::kUInt2, {len}, r_bytes),
+                                 MakeRawTensor(inferref::DataType::kUInt2, {len}, a_bytes));
+        }
+    }
+
+    // bool and all 8/16/32/64-bit signed & unsigned integer types.
+    CheckStreamingParity("bool",
+                         MakeRawTensor(inferref::DataType::kBool, shape_2x3, {0, 1, 1, 0, 1, 0}),
+                         MakeRawTensor(inferref::DataType::kBool, shape_2x3, {0, 1, 0, 0, 1, 1}));
+    CheckStreamingParity("int8",
+                         MakeTypedTensor<std::int8_t>(inferref::DataType::kInt8, shape_2x3, {-128, -1, 0, 1, 42, 127}),
+                         MakeTypedTensor<std::int8_t>(inferref::DataType::kInt8, shape_2x3, {-128, -1, 0, 2, 42, 127}));
+    CheckStreamingParity("int16",
+                         MakeTypedTensor<std::int16_t>(inferref::DataType::kInt16, shape_2x3, {-32768, -5, 0, 7, 1024, 32767}),
+                         MakeTypedTensor<std::int16_t>(inferref::DataType::kInt16, shape_2x3, {-32768, -5, 1, 7, 1024, 32767}));
+    CheckStreamingParity("int32",
+                         MakeTypedTensor<std::int32_t>(inferref::DataType::kInt32, shape_2x3, {-100000, -1, 0, 16777217, 100, 200}),
+                         MakeTypedTensor<std::int32_t>(inferref::DataType::kInt32, shape_2x3, {-100000, -1, 0, 16777216, 101, 200}));
+    CheckStreamingParity("int64",
+                         MakeTypedTensor<std::int64_t>(inferref::DataType::kInt64, shape_2x3, {-10000000000LL, -1, 0, 1, 9999999999LL, 42}),
+                         MakeTypedTensor<std::int64_t>(inferref::DataType::kInt64, shape_2x3, {-10000000000LL, -1, 0, 2, 9999999999LL, 42}));
+    CheckStreamingParity("uint8",
+                         MakeTypedTensor<std::uint8_t>(inferref::DataType::kUInt8, shape_2x3, {0, 1, 2, 127, 200, 255}),
+                         MakeTypedTensor<std::uint8_t>(inferref::DataType::kUInt8, shape_2x3, {0, 1, 2, 128, 200, 255}));
+    CheckStreamingParity("uint16",
+                         MakeTypedTensor<std::uint16_t>(inferref::DataType::kUInt16, shape_2x3, {0, 1, 500, 1000, 32768, 65535}),
+                         MakeTypedTensor<std::uint16_t>(inferref::DataType::kUInt16, shape_2x3, {0, 1, 500, 1001, 32768, 65535}));
+    CheckStreamingParity("uint32",
+                         MakeTypedTensor<std::uint32_t>(inferref::DataType::kUInt32, shape_2x3, {0u, 1u, 1000u, 16777217u, 1000000u, 4000000000u}),
+                         MakeTypedTensor<std::uint32_t>(inferref::DataType::kUInt32, shape_2x3, {0u, 1u, 1000u, 16777216u, 1000001u, 4000000000u}));
+    CheckStreamingParity("uint64",
+                         MakeTypedTensor<std::uint64_t>(inferref::DataType::kUInt64, shape_2x3, {0ull, 1ull, 42ull, 10000000000ull, 99999999999ull, 7ull}),
+                         MakeTypedTensor<std::uint64_t>(inferref::DataType::kUInt64, shape_2x3, {0ull, 1ull, 43ull, 10000000000ull, 99999999999ull, 7ull}));
+
+    // Empty tensor parity.
+    CheckStreamingParity("empty float32",
+                         MakeTypedTensor<float>(inferref::DataType::kFloat32, {0}, {}),
+                         MakeTypedTensor<float>(inferref::DataType::kFloat32, {0}, {}));
+
+    // Unsupported dtypes (complex64, complex128) must throw IRTensorError.
+    for (auto unsupported : {inferref::DataType::kComplex64, inferref::DataType::kComplex128})
+    {
+        inferref::IRTensor t;
+        t.dtype = unsupported;
+        t.shape = {1};
+        t.stride = {1};
+        t.data.resize(inferref::DataTypeSize(unsupported));
+        bool threw = false;
+        try
+        {
+            (void)inferref::CompareTensors(t, t);
+        }
+        catch (const inferref::IRTensorError &)
+        {
+            threw = true;
+        }
+        Check(threw, std::string("CompareTensors rejects ") + inferref::DataTypeName(unsupported));
+    }
+
+    // Non-zero packed tail bits rejected by CompareTensors.
+    {
+        const auto good = MakeRawTensor(inferref::DataType::kInt4, {3}, {0x12, 0x03});
+        const auto bad = MakeRawTensor(inferref::DataType::kInt4, {3}, {0x12, 0xF3});
+        bool threw = false;
+        try
+        {
+            (void)inferref::CompareTensors(good, bad);
+        }
+        catch (const inferref::IRTensorError &)
+        {
+            threw = true;
+        }
+        Check(threw, "CompareTensors rejects non-zero packed tail bits");
+    }
+}
+
+void TestReadIRTensorValidation(const std::string &temp_path)
+{
+    std::printf("ReadIRTensor direct-stream validation and rejection parity\n");
+
+    // Truncated (< 34 bytes).
+    Check(ExpectReadIRTensorError(temp_path, std::vector<std::byte>(10, std::byte{0})),
+          "ReadIRTensor rejects file < 34 bytes");
+
+    // Build a valid 1D int4 tensor of length 3 (header_size = 64, payload = 2).
+    const auto packed_ok = MakeRawTensor(inferref::DataType::kInt4, {3}, {0x21, 0x03});
+    inferref::WriteIRTensor(temp_path, packed_ok);
+    std::ifstream in(temp_path, std::ios::binary | std::ios::ate);
+    const std::size_t full_size = static_cast<std::size_t>(in.tellg());
+    in.seekg(0, std::ios::beg);
+    std::vector<std::byte> wire(full_size);
+    in.read(reinterpret_cast<char *>(wire.data()), static_cast<std::streamsize>(full_size));
+    in.close();
+    std::remove(temp_path.c_str());
+
+    // Truncated variable header (between 34 and 64 bytes).
+    Check(ExpectReadIRTensorError(temp_path, std::vector<std::byte>(wire.begin(), wire.begin() + 40)),
+          "ReadIRTensor rejects truncated variable header");
+
+    // Truncated payload (missing last byte).
+    Check(ExpectReadIRTensorError(temp_path, std::vector<std::byte>(wire.begin(), wire.end() - 1)),
+          "ReadIRTensor rejects truncated payload");
+
+    // Bad magic.
+    {
+        auto bad = wire;
+        bad[0] = std::byte{'X'};
+        Check(ExpectReadIRTensorError(temp_path, bad), "ReadIRTensor rejects bad magic");
+    }
+
+    // Non-zero packed tail bits on disk.
+    {
+        auto bad = wire;
+        bad.back() = std::byte{0xF3};
+        Check(ExpectReadIRTensorError(temp_path, bad), "ReadIRTensor rejects non-zero packed tail bits");
+    }
+
+    // Non-zero reserved field.
+    {
+        auto bad = wire;
+        bad[16] = std::byte{1};
+        Check(ExpectReadIRTensorError(temp_path, bad), "ReadIRTensor rejects non-zero reserved field");
+    }
+}
+
 void TestJsonParser()
 {
     std::printf("JSON parser and contract extraction\n");
@@ -315,6 +677,8 @@ int main(int argc, char **argv)
     TestFloat16();
     TestFloatEncoders();
     TestCompare();
+    TestStreamingCompareAllDtypes();
+    TestReadIRTensorValidation("inferref_selftest_validation_tmp.irtensor");
     TestJsonParser();
     TestKvIndexBounds();
     if (argc > 1)
