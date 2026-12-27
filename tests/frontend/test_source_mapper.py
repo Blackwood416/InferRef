@@ -361,14 +361,8 @@ def test_fallback_when_sys_getframe_unavailable(
     assert calls == {"abspath": 0, "relpath": 0}
 
 
-def test_capture_benchmark_significantly_faster_than_baseline() -> None:
-    depth = 25
-    calls = 1_000
-
-    fast = SourceMapper()
-    baseline = _BaselineSourceMapper()
-
-    def _leaf(mapper, i: int) -> int | None:
+def _capture_four_sites_at_depth(mapper, depth: int, index: int) -> int | None:
+    def _leaf(i: int) -> int | None:
         k = i % 4
         if k == 0:
             return mapper.capture(skip=1)
@@ -378,32 +372,118 @@ def test_capture_benchmark_significantly_faster_than_baseline() -> None:
             return mapper.capture(skip=1)
         return mapper.capture(skip=1)
 
-    def _recurse(mapper, d: int, i: int) -> int | None:
+    def _recurse(d: int, i: int) -> int | None:
         if d <= 0:
-            return _leaf(mapper, i)
-        return _recurse(mapper, d - 1, i)
+            return _leaf(i)
+        return _recurse(d - 1, i)
+
+    return _recurse(depth, index)
+
+
+def test_capture_hot_path_avoids_extract_stack_and_reuses_caches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inferref.frontend.pytorch.sources as sources_mod
+
+    depth = 25
+    calls = 1_000
+    fast = SourceMapper(embed_source_text=True)
+
+    def _forbid_extract_stack(*args, **kwargs):
+        raise AssertionError("SourceMapper.capture must not fall back to traceback.extract_stack")
+
+    monkeypatch.setattr(traceback, "extract_stack", _forbid_extract_stack)
+
+    counts = {
+        "is_framework_frame": 0,
+        "abspath": 0,
+        "relpath": 0,
+        "getline": 0,
+    }
+    real_is_framework_frame = sources_mod._is_framework_frame
+    real_abspath = os.path.abspath
+    real_relpath = os.path.relpath
+    real_getline = linecache.getline
+
+    def _counting_is_framework(filename: str) -> bool:
+        counts["is_framework_frame"] += 1
+        return real_is_framework_frame(filename)
+
+    def _counting_abspath(path: str) -> str:
+        counts["abspath"] += 1
+        return real_abspath(path)
+
+    def _counting_relpath(path: str, start: str = os.curdir) -> str:
+        counts["relpath"] += 1
+        return real_relpath(path, start)
+
+    def _counting_getline(filename: str, lineno: int, module_globals=None) -> str:
+        counts["getline"] += 1
+        return real_getline(filename, lineno, module_globals)
+
+    warmed_ids: list[int | None] = []
+    # Run warmup and measured calls from the same call site so the outer stack
+    # frame above depth=25 is identical and _raw_key_cache holds exactly 4 keys.
+    for phase, n_calls in (("warmup", 4), ("measured", calls)):
+        if phase == "measured":
+            assert all(source_id is not None for source_id in warmed_ids)
+            assert len(set(warmed_ids)) == 4
+            assert len(fast._raw_key_cache) == 4
+            monkeypatch.setattr(sources_mod, "_is_framework_frame", _counting_is_framework)
+            monkeypatch.setattr(os.path, "abspath", _counting_abspath)
+            monkeypatch.setattr(os.path, "relpath", _counting_relpath)
+            monkeypatch.setattr(linecache, "getline", _counting_getline)
+        for i in range(n_calls):
+            source_id = _capture_four_sites_at_depth(fast, depth, i)
+            if phase == "warmup":
+                warmed_ids.append(source_id)
+            else:
+                assert source_id == warmed_ids[i % 4]
+
+    assert counts == {
+        "is_framework_frame": 0,
+        "abspath": 0,
+        "relpath": 0,
+        "getline": 0,
+    }
+    assert len(fast._raw_key_cache) == 4
+    assert len(fast.records()) == 4
+
+
+@pytest.mark.benchmark
+def test_capture_benchmark_significantly_faster_than_baseline() -> None:
+    import statistics
+
+    depth = 25
+    calls = 1_000
+    trials = 5
+
+    fast = SourceMapper()
+    baseline = _BaselineSourceMapper()
 
     # Warm up both mappers.
     for i in range(4):
-        _recurse(fast, depth, i)
-        _recurse(baseline, depth, i)
+        _capture_four_sites_at_depth(fast, depth, i)
+        _capture_four_sites_at_depth(baseline, depth, i)
 
-    t0 = time.perf_counter()
-    for i in range(calls):
-        _recurse(fast, depth, i)
-    fast_elapsed = time.perf_counter() - t0
+    fast_samples: list[float] = []
+    baseline_samples: list[float] = []
+    for _ in range(trials):
+        t0 = time.perf_counter()
+        for i in range(calls):
+            _capture_four_sites_at_depth(fast, depth, i)
+        fast_samples.append(time.perf_counter() - t0)
 
-    t1 = time.perf_counter()
-    for i in range(calls):
-        _recurse(baseline, depth, i)
-    baseline_elapsed = time.perf_counter() - t1
+        t1 = time.perf_counter()
+        for i in range(calls):
+            _capture_four_sites_at_depth(baseline, depth, i)
+        baseline_samples.append(time.perf_counter() - t1)
 
+    fast_elapsed = statistics.median(fast_samples)
+    baseline_elapsed = statistics.median(baseline_samples)
     speedup = baseline_elapsed / fast_elapsed
-    # Windows CI runs with a slower interpreter/AV stack; keep a reduced but
-    # still meaningful speedup floor there.
-    minimum_speedup = 1.5 if sys.platform == "win32" else 5.0
-    assert speedup >= minimum_speedup, (
-        f"Expected SourceMapper.capture to be >={minimum_speedup:g}x faster than baseline at depth={depth}, "
+    assert speedup >= 5.0, (
+        f"Expected SourceMapper.capture to be >=5x faster than baseline at depth={depth}, "
         f"got {speedup:.2f}x (fast={fast_elapsed * 1e6 / calls:.2f} us/call, "
         f"baseline={baseline_elapsed * 1e6 / calls:.2f} us/call)"
     )
