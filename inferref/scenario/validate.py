@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from inferref.scenario.schema import (
@@ -14,7 +15,7 @@ from inferref.testcase.validate import validate_testcase
 
 
 def validate_scenario(
-    path: str, *, allow_nonreproducible: bool = False
+    path: str | Path, *, allow_nonreproducible: bool = False
 ) -> dict[str, Any]:
     """Validate one scenario, separating structure from runnability.
 
@@ -48,12 +49,12 @@ def validate_scenario(
         }
 
     non_runnable: list[str] = []
-    issues: list[dict[str, Any]] = []
+    validation_issues: list[dict[str, Any]] = []
     for step in scenario.steps:
         validation = validate_testcase(step.testcase)
         if not validation.reproducible:
             non_runnable.append(step.id)
-            issues.append(
+            validation_issues.append(
                 {
                     "severity": "warning",
                     "code": "scenario_testcase_nonreproducible",
@@ -74,7 +75,7 @@ def validate_scenario(
         "runnable": runnable,
         "non_runnable_steps": non_runnable,
         "allow_nonreproducible": allow_nonreproducible,
-        "issues": issues,
+        "issues": validation_issues,
         "scenario_id": scenario.id,
         "steps": len(scenario.steps),
     }

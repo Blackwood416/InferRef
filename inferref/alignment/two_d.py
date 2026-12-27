@@ -100,6 +100,7 @@ def _inventory_id_from_scope(
 ) -> str | None:
     """Resolve a ``region:<id>`` / ``operator:<id>`` scope to an inventory ID."""
 
+    candidates: tuple[str, ...]
     if scope.startswith("operator:"):
         op_id = scope[len("operator:") :]
         candidates = (f"op:{op_id}", op_id)

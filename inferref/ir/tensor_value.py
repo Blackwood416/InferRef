@@ -269,7 +269,7 @@ class TensorValueRecord(Record):
 
     def layout_signature(self) -> tuple[Any, ...]:
         """Shape/layout signature used for testcase dedup (SPEC §24)."""
-        signature = (
+        signature: tuple[Any, ...] = (
             self.dtype,
             self.rank,
             self.shape,

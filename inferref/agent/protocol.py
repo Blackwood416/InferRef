@@ -226,6 +226,7 @@ class AdapterCapabilities:
                 "capabilities.max_rank must be a non-negative integer"
             )
         raw_contracts = data.get("contracts")
+        contracts: tuple[str, ...] | None
         if raw_contracts is None:
             contracts = None
         elif isinstance(raw_contracts, list) and not raw_contracts:

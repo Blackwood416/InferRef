@@ -15,7 +15,7 @@ from __future__ import annotations
 import platform
 import sys
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -78,7 +78,8 @@ class TraceSession:
     package: TracePackage | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
-        self.output = Path(self.output)
+        self._output_path: Path = Path(self.output)
+        self.output = self._output_path
         self._policy = normalise_policy(self.capture_tensors)
         self._modules = ModuleTracker(scope=self.scope, exclude=tuple(self.exclude))
         self._modules.on_root = self._on_root_module
@@ -89,7 +90,7 @@ class TraceSession:
         )
         self._params = ParameterIndex()
         self._capture = TensorCapture(
-            root=self.output, policy=self._policy, max_elements=self.max_capture_elements
+            root=self._output_path, policy=self._policy, max_elements=self.max_capture_elements
         )
         self._recorder = TraceRecorder(
             identity=self.identity,
@@ -149,7 +150,7 @@ class TraceSession:
         if self._entered:
             raise RuntimeError("TraceSession is not reentrant")
         self._entered = True
-        self.output.mkdir(parents=True, exist_ok=True)
+        self._output_path.mkdir(parents=True, exist_ok=True)
         if self.seed is not None:
             torch.manual_seed(self.seed)
         if self.module_map:
@@ -165,7 +166,7 @@ class TraceSession:
             self.package = self.build()
             if self.semantic_analysis:
                 self._run_semantic_analysis(self.package)
-            self.package.save(self.output)
+            self.package.save(self._output_path)
 
     def _run_semantic_analysis(self, package: TracePackage) -> None:
         """Annotate and regionise the trace (SPEC §17).
@@ -181,9 +182,13 @@ class TraceSession:
             detections = detect(package)
             apply_detections(package, detections)
         except Exception as exc:  # pragma: no cover - defensive
-            package.manifest.determinism.warnings += (
-                f"semantic analysis failed ({type(exc).__name__}: {exc}); "
-                "the physical trace is unaffected",
+            package.manifest.determinism = replace(
+                package.manifest.determinism,
+                warnings=package.manifest.determinism.warnings
+                + (
+                    f"semantic analysis failed ({type(exc).__name__}: {exc}); "
+                    "the physical trace is unaffected",
+                ),
             )
 
     # -- explicit graph boundary -----------------------------------------
@@ -229,7 +234,7 @@ class TraceSession:
             sources=self._sources.records() if self.source_map else [],
             regions=[],
             storages=self.identity.storage_records(),
-            root=self.output,
+            root=self._output_path,
         )
 
     def _infer_graph_inputs(self, graph: Graph) -> list[GraphIO]:

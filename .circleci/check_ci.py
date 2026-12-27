@@ -8,8 +8,13 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import re
+import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
 
 
 def assert_no_torch(message: str) -> None:
@@ -135,6 +140,173 @@ def verify_junit_results(
     )
 
 
+def _load_pyproject(path: Path) -> dict[str, Any]:
+    if sys.version_info >= (3, 11):
+        import tomllib
+
+        with path.open("rb") as handle:
+            return tomllib.load(handle)
+    import tomli
+
+    with path.open("rb") as handle:
+        return tomli.load(handle)
+
+
+def _resolve_module_path(base_dir: Path, module_name: str) -> Path | None:
+    parts = module_name.split(".")
+    file_candidate = base_dir.joinpath(*parts).with_suffix(".py")
+    if file_candidate.is_file():
+        return file_candidate.resolve()
+    pkg_candidate = base_dir.joinpath(*parts, "__init__.py")
+    if pkg_candidate.is_file():
+        return pkg_candidate.resolve()
+    return None
+
+
+def verify_mypy_ratchet(
+    pyproject: str,
+    *,
+    max_suppressed: int,
+    targets: list[str] | None = None,
+) -> None:
+    if max_suppressed < 0:
+        raise SystemExit(
+            f"mypy-ratchet: --max-suppressed must be non-negative, got {max_suppressed}"
+        )
+
+    pyproject_path = Path(pyproject).resolve()
+    try:
+        data = _load_pyproject(pyproject_path)
+    except Exception as exc:
+        raise SystemExit(
+            f"mypy-ratchet: failed to load {pyproject!r}: {exc}"
+        ) from exc
+
+    mypy_cfg = data.get("tool", {}).get("mypy", {})
+    overrides = mypy_cfg.get("overrides", [])
+    if not isinstance(overrides, list):
+        raise SystemExit("mypy-ratchet: [tool.mypy.overrides] must be a list of tables")
+
+    suppressed: list[str] = []
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for entry in overrides:
+        if not isinstance(entry, dict) or not entry.get("ignore_errors"):
+            continue
+        raw_modules = entry.get("module", [])
+        if isinstance(raw_modules, str):
+            raw_modules = [raw_modules]
+        if not isinstance(raw_modules, list):
+            continue
+        for mod in raw_modules:
+            if not isinstance(mod, str):
+                continue
+            if mod in seen:
+                duplicates.append(mod)
+            else:
+                seen.add(mod)
+                suppressed.append(mod)
+
+    if duplicates:
+        raise SystemExit(
+            "mypy-ratchet: duplicate module(s) in [[tool.mypy.overrides]]: "
+            + ", ".join(sorted(set(duplicates)))
+        )
+
+    if len(suppressed) > max_suppressed:
+        raise SystemExit(
+            f"mypy-ratchet: {len(suppressed)} module(s) suppressed with ignore_errors = true, "
+            f"exceeding ceiling of {max_suppressed}. Fix type errors instead of adding new "
+            f"suppressions."
+        )
+
+    if not suppressed:
+        print(f"mypy-ratchet: 0 suppressed module(s) (ceiling={max_suppressed}), 0 stale")
+        return
+
+    base_dir = pyproject_path.parent
+    module_paths: dict[str, Path] = {}
+    missing_modules: list[str] = []
+    for mod in suppressed:
+        resolved = _resolve_module_path(base_dir, mod)
+        if resolved is None:
+            missing_modules.append(mod)
+        else:
+            module_paths[mod] = resolved
+
+    if missing_modules:
+        raise SystemExit(
+            "mypy-ratchet: stale suppression(s) for missing module(s): "
+            + ", ".join(missing_modules)
+        )
+
+    py_version = str(mypy_cfg.get("python_version", "3.10"))
+    ignore_missing = bool(mypy_cfg.get("ignore_missing_imports", True))
+    effective_targets = targets if targets else ["inferref"]
+
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".toml", encoding="utf-8", delete=False
+    ) as tmp:
+        tmp.write("[tool.mypy]\n")
+        tmp.write(f'python_version = "{py_version}"\n')
+        tmp.write(f"ignore_missing_imports = {'true' if ignore_missing else 'false'}\n")
+        tmp_cfg_path = Path(tmp.name)
+
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mypy",
+                "--config-file",
+                str(tmp_cfg_path),
+                "--no-error-summary",
+                "--hide-error-context",
+                *effective_targets,
+            ],
+            cwd=base_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        tmp_cfg_path.unlink(missing_ok=True)
+
+    error_files: set[Path] = set()
+    error_pattern = re.compile(r"^(.+?):(\d+)(?::\d+)?: error:")
+    for line in proc.stdout.splitlines():
+        match = error_pattern.match(line)
+        if match:
+            raw_path = Path(match.group(1))
+            resolved_err = (
+                raw_path.resolve()
+                if raw_path.is_absolute()
+                else (base_dir / raw_path).resolve()
+            )
+            error_files.add(resolved_err)
+
+    if proc.returncode not in (0, 1) and not error_files:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise SystemExit(
+            f"mypy-ratchet: mypy exited with status {proc.returncode}: {detail}"
+        )
+
+    stale_clean = [
+        mod for mod, path in module_paths.items() if path not in error_files
+    ]
+    if stale_clean:
+        raise SystemExit(
+            "mypy-ratchet: suppressed module(s) already pass mypy with 0 errors "
+            "(remove them from [[tool.mypy.overrides]] and lower --max-suppressed): "
+            + ", ".join(stale_clean)
+        )
+
+    print(
+        f"mypy-ratchet: {len(suppressed)} suppressed module(s) "
+        f"(ceiling={max_suppressed}), 0 stale"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -154,6 +326,11 @@ def main() -> None:
     junit.add_argument("--max-skips", type=int, required=True)
     junit.add_argument("--label", default="")
 
+    ratchet = sub.add_parser("mypy-ratchet")
+    ratchet.add_argument("--pyproject", default="pyproject.toml")
+    ratchet.add_argument("--max-suppressed", type=int, required=True)
+    ratchet.add_argument("--target", action="append", dest="targets")
+
     args = parser.parse_args()
     if args.command == "no-torch":
         assert_no_torch(args.message)
@@ -170,6 +347,12 @@ def main() -> None:
             min_tests=args.min_tests,
             max_skips=args.max_skips,
             label=args.label,
+        )
+    elif args.command == "mypy-ratchet":
+        verify_mypy_ratchet(
+            args.pyproject,
+            max_suppressed=args.max_suppressed,
+            targets=args.targets,
         )
     else:
         check_frontend(args.hf_suite)

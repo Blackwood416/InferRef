@@ -1060,14 +1060,14 @@ def main() -> int:
         mask = (1 << bits) - 1
         per_byte = 8 // bits
         signed = dtype.startswith("int")
-        values = []
+        raw_values: list[int] = []
         for byte in range(256):
             for slot in range(per_byte):
                 code = (byte >> (bits * slot)) & mask
                 if signed and code >= (1 << (bits - 1)):
                     code -= 1 << bits
-                values.append(code)
-        values = np.array(values, dtype=carrier)
+                raw_values.append(code)
+        values = np.array(raw_values, dtype=carrier)
         scalar = {"int2": 1, "uint2": 3}.get(dtype, 7)
         for label, codes in (("pairs", values), ("odd", values[:31]),
                              ("scalar", np.array(scalar, dtype=carrier)),

@@ -153,3 +153,93 @@ def test_bnb_results_preserves_zero_skip_and_min_eight_behavior(tmp_path: Path) 
 
     with_skip = _write_junit(tmp_path / "skip.xml", passed=8, skipped=1)
     assert _run_check_ci("bnb-results", str(with_skip)).returncode != 0
+
+
+def _write_mypy_fixture(
+    root: Path,
+    *,
+    modules: dict[str, str],
+    suppressed: list[str],
+) -> Path:
+    pkg = root / "samplepkg"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    for mod_name, source in modules.items():
+        (pkg / f"{mod_name}.py").write_text(source, encoding="utf-8")
+    suppressed_toml = ", ".join(f'"samplepkg.{m}"' for m in suppressed)
+    pyproject = root / "pyproject.toml"
+    pyproject.write_text(
+        "[tool.mypy]\n"
+        'python_version = "3.10"\n'
+        "ignore_missing_imports = true\n\n"
+        "[[tool.mypy.overrides]]\n"
+        f"module = [{suppressed_toml}]\n"
+        "ignore_errors = true\n",
+        encoding="utf-8",
+    )
+    return pyproject
+
+
+def test_mypy_ratchet_passes_when_within_ceiling_and_non_stale(tmp_path: Path) -> None:
+    pyproject = _write_mypy_fixture(
+        tmp_path,
+        modules={"broken": "x: int = 'not-an-int'\n"},
+        suppressed=["broken"],
+    )
+    res = _run_check_ci(
+        "mypy-ratchet",
+        "--pyproject",
+        str(pyproject),
+        "--max-suppressed",
+        "1",
+        "--target",
+        "samplepkg",
+    )
+    assert res.returncode == 0, res.stderr
+    assert "1 suppressed module(s) (ceiling=1), 0 stale" in res.stdout
+
+
+def test_mypy_ratchet_fails_when_ceiling_exceeded(tmp_path: Path) -> None:
+    pyproject = _write_mypy_fixture(
+        tmp_path,
+        modules={
+            "broken_a": "x: int = 'a'\n",
+            "broken_b": "y: int = 'b'\n",
+        },
+        suppressed=["broken_a", "broken_b"],
+    )
+    res = _run_check_ci(
+        "mypy-ratchet",
+        "--pyproject",
+        str(pyproject),
+        "--max-suppressed",
+        "1",
+        "--target",
+        "samplepkg",
+    )
+    assert res.returncode != 0
+    assert "exceeding ceiling of 1" in res.stderr
+
+
+def test_mypy_ratchet_fails_on_stale_clean_module(tmp_path: Path) -> None:
+    pyproject = _write_mypy_fixture(
+        tmp_path,
+        modules={
+            "broken": "x: int = 'a'\n",
+            "clean": "x: int = 1\n",
+        },
+        suppressed=["broken", "clean"],
+    )
+    res = _run_check_ci(
+        "mypy-ratchet",
+        "--pyproject",
+        str(pyproject),
+        "--max-suppressed",
+        "2",
+        "--target",
+        "samplepkg",
+    )
+    assert res.returncode != 0
+    assert "already pass mypy with 0 errors" in res.stderr
+    assert "samplepkg.clean" in res.stderr
+

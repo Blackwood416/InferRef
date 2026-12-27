@@ -196,17 +196,17 @@ def run_doctor(
         )
     )
     contract_plugins = contract_plugin_statuses(load=verify_plugins)
-    for plugin in contract_plugins:
+    for contract_plugin in contract_plugins:
         checks.append(
             DoctorCheck(
-                f"contract.plugin.{plugin.entry_point}",
-                "pass" if plugin.status == "loaded" else "warn",
+                f"contract.plugin.{contract_plugin.entry_point}",
+                "pass" if contract_plugin.status == "loaded" else "warn",
                 (
-                    f"{plugin.distribution or 'unknown distribution'} "
-                    f"{plugin.version or ''}: {plugin.status}"
+                    f"{contract_plugin.distribution or 'unknown distribution'} "
+                    f"{contract_plugin.version or ''}: {contract_plugin.status}"
                 ).strip(),
-                plugin.to_dict(),
-                remediation=plugin.error,
+                contract_plugin.to_dict(),
+                remediation=contract_plugin.error,
             )
         )
 
@@ -220,17 +220,17 @@ def run_doctor(
         )
     )
     comparator_plugins = comparator_plugin_statuses(load=verify_plugins)
-    for plugin in comparator_plugins:
+    for comparator_plugin in comparator_plugins:
         checks.append(
             DoctorCheck(
-                f"comparator.plugin.{plugin.entry_point}",
-                "pass" if plugin.status == "loaded" else "warn",
+                f"comparator.plugin.{comparator_plugin.entry_point}",
+                "pass" if comparator_plugin.status == "loaded" else "warn",
                 (
-                    f"{plugin.distribution or 'unknown distribution'} "
-                    f"{plugin.version or ''}: {plugin.status}"
+                    f"{comparator_plugin.distribution or 'unknown distribution'} "
+                    f"{comparator_plugin.version or ''}: {comparator_plugin.status}"
                 ).strip(),
-                plugin.to_dict(),
-                remediation=plugin.error,
+                comparator_plugin.to_dict(),
+                remediation=comparator_plugin.error,
             )
         )
 
@@ -310,6 +310,7 @@ def _probe_mlx() -> dict[str, Any]:
             except Exception:
                 pass
         try:
+            assert mx is not None
             device = mx.default_device()
             backend = _normalise_mlx_backend(device, mx)
             backend_ok = backend is not None
@@ -546,7 +547,9 @@ def _mlx_checks(
     mx_module = mlx_state.get("_mx")
     if mx_module is None:
         try:
-            import mlx.core as mx_module
+            import mlx.core as imported_mx
+
+            mx_module = imported_mx
         except Exception:
             mx_module = None
     if mx_module is None or not callable(getattr(mx_module, "array", None)) or not callable(

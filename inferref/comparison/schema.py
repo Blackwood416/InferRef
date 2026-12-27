@@ -6,6 +6,7 @@ testcases, suite cases, scenario steps, and CLI/Agent requests.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -72,7 +73,7 @@ class ComparisonSpec:
         format_version: str = COMPARISON_SPEC_VERSION,
         comparator: str | None = None,
         config: dict[str, Any] | None = None,
-        outputs: dict[str, OutputComparisonSpec | dict[str, Any]] | None = None,
+        outputs: Mapping[str, OutputComparisonSpec | dict[str, Any]] | None = None,
         tolerances: dict[str, Any] | None = None,
         tensor_layout: str | bool | None = None,
         output_roles: list[str] | None = None,

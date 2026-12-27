@@ -65,7 +65,11 @@ def detect(
 
     Nothing is written; the package is not modified.
     """
-    chosen = list(detectors) if detectors is not None else select(detector_names)
+    chosen = (
+        list(detectors)
+        if detectors is not None
+        else select(tuple(detector_names) if detector_names is not None else None)
+    )
 
     found: list[Detection] = []
     for detector in chosen:

@@ -227,12 +227,14 @@ def compute_narrowing(
         latest_ff = dict(first_failure)
 
     if not current_failure and failing_boundaries:
+        def _boundary_size(bid: str) -> int:
+            boundary = inventory.resolve(bid)
+            return len(boundary.node_ids) if boundary is not None else 0
+
         # Pick the failing boundary with the largest node set (e.g. root/parent)
         sorted_failures = sorted(
             failing_boundaries,
-            key=lambda bid: (
-                len(inventory.resolve(bid).node_ids) if inventory.resolve(bid) else 0
-            ),
+            key=_boundary_size,
             reverse=True,
         )
         current_failure = sorted_failures[0]

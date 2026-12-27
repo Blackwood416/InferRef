@@ -740,7 +740,7 @@ class AlignmentStore:
         STILL_ACTIVE = 259
         ERROR_ACCESS_DENIED = 5
 
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = getattr(ctypes, "windll").kernel32
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
             err = kernel32.GetLastError()

@@ -33,6 +33,8 @@ def nf4_parameters(spec: QuantizationSpec, values):
     scale = _parameter(values, spec.scale_value_id, "float32", spec.parameter_shape, "block scale")
     if not np.all(np.isfinite(scale) & (scale >= 0)):
         raise QuantizationError("NF4 block scales must be finite and nonnegative")
+    if spec.codebook_value_id is None:
+        raise QuantizationError("NF4 requires a codebook_value_id")
     book = _parameter(values, spec.codebook_value_id, "float32", (16,), "codebook")
     if not np.array_equal(book, np.asarray(NF4_CODEBOOK, dtype=np.float32)):
         raise QuantizationError("codebook values do not match bitsandbytes-nf4/v1")
@@ -117,8 +119,12 @@ def _import_nf4_codes(packed: np.ndarray, spec: QuantizationSpec, scales, codebo
         return codec.decode(codec.encode(dtype=dtype, shape=array.shape,
                                           stride=codec.contiguous_stride(array.shape), payload=array.tobytes()))
 
-    parameters = {spec.scale_value_id: tensor(scales, "float32"),
-                  spec.codebook_value_id: tensor(codebook, "float32")}
+    if spec.codebook_value_id is None:
+        raise QuantizationError("NF4 requires a codebook_value_id")
+    parameters: dict[int, codec.TensorView] = {
+        spec.scale_value_id: tensor(scales, "float32"),
+        spec.codebook_value_id: tensor(codebook, "float32"),
+    }
     codes = codec.decode(codec.encode(dtype="uint4", shape=spec.logical_shape,
                                       stride=codec.contiguous_stride(spec.logical_shape),
                                       payload=codec.pack_nibbles(indices, "uint4")))

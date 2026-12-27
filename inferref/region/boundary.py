@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 
 from inferref.ir.graph import Graph
+from inferref.ir.operator import OperatorRecord
 
 
 def derive_boundary(
@@ -31,6 +32,7 @@ def derive_boundary(
     if not inside:
         return [], []
 
+    ops_inside: tuple[OperatorRecord, ...]
     if len(inside) == 1:
         (single_id,) = inside
         ops_inside = (graph.op(single_id),)
