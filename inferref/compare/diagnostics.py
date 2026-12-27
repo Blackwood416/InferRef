@@ -9,6 +9,7 @@ order fixed by the 0.13 specification (section 9.4).
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -90,6 +91,185 @@ def _mismatch_mask(
     return ~close
 
 
+@dataclass
+class _DiagnosticContext:
+    """Lazy shared context of precomputed arrays, masks, and ratios for diagnostics."""
+
+    reference: np.ndarray
+    actual: np.ndarray
+    atol: float
+    rtol: float
+    mismatch: np.ndarray | None = None
+    mismatch_count: int | None = None
+    first_mismatch: int | None = None
+    reference_finite: np.ndarray | None = None
+    actual_finite: np.ndarray | None = None
+    all_finite: bool | None = None
+    finite_both: np.ndarray | None = None
+    abs_reference: np.ndarray | None = None
+    _ratio_computed: bool = False
+    _ratio_max_abs_reference: float = 0.0
+    _ratio_scale_epsilon: float = 0.0
+    _ratio_indices: np.ndarray | None = None
+    _ratios: np.ndarray | None = None
+
+    @classmethod
+    def from_precomputed(
+        cls,
+        reference: np.ndarray,
+        actual: np.ndarray,
+        *,
+        atol: float,
+        rtol: float,
+        mismatch: np.ndarray | None = None,
+        mismatch_count: int | None = None,
+        first_mismatch: int | None = None,
+        reference_finite: np.ndarray | None = None,
+        actual_finite: np.ndarray | None = None,
+        all_finite: bool | None = None,
+        abs_reference: np.ndarray | None = None,
+    ) -> _DiagnosticContext:
+        return cls(
+            reference=np.ascontiguousarray(reference, dtype=np.float64),
+            actual=np.ascontiguousarray(actual, dtype=np.float64),
+            atol=atol,
+            rtol=rtol,
+            mismatch=mismatch,
+            mismatch_count=mismatch_count,
+            first_mismatch=first_mismatch,
+            reference_finite=reference_finite,
+            actual_finite=actual_finite,
+            all_finite=all_finite,
+            abs_reference=abs_reference,
+        )
+
+    def get_mismatch(self) -> np.ndarray:
+        if self.mismatch is None:
+            self.mismatch = _mismatch_mask(
+                self.reference, self.actual, self.atol, self.rtol
+            )
+        return self.mismatch
+
+    def get_mismatch_count(self) -> int:
+        if self.mismatch_count is None:
+            self.mismatch_count = int(self.get_mismatch().sum())
+        return self.mismatch_count
+
+    def get_first_mismatch(self) -> int:
+        if self.first_mismatch is None:
+            self.first_mismatch = int(np.argmax(self.get_mismatch().reshape(-1)))
+        return self.first_mismatch
+
+    def get_reference_finite(self) -> np.ndarray:
+        if self.reference_finite is None:
+            self.reference_finite = np.isfinite(self.reference)
+        return self.reference_finite
+
+    def get_actual_finite(self) -> np.ndarray:
+        if self.actual_finite is None:
+            self.actual_finite = np.isfinite(self.actual)
+        return self.actual_finite
+
+    def is_all_finite(self) -> bool:
+        if self.all_finite is None:
+            ref_fin = self.get_reference_finite()
+            act_fin = self.get_actual_finite()
+            self.all_finite = bool(ref_fin.all()) and bool(act_fin.all())
+        return self.all_finite
+
+    def get_finite_both(self) -> np.ndarray:
+        if self.finite_both is None:
+            self.finite_both = self.get_reference_finite() & self.get_actual_finite()
+        return self.finite_both
+
+    def get_abs_reference(self) -> np.ndarray:
+        if self.abs_reference is None:
+            self.abs_reference = np.abs(self.reference)
+        return self.abs_reference
+
+    def get_group_ratio_data(
+        self,
+    ) -> tuple[float, float, np.ndarray | None, np.ndarray]:
+        if not self._ratio_computed:
+            flat_reference = self.reference.reshape(-1)
+            flat_actual = self.actual.reshape(-1)
+            if self.is_all_finite():
+                abs_ref_flat = self.get_abs_reference().reshape(-1)
+                max_abs_reference = (
+                    float(abs_ref_flat.max()) if abs_ref_flat.size else 0.0
+                )
+                scale_epsilon = max(self.atol, 1e-6 * max_abs_reference, 1e-12)
+                valid = abs_ref_flat > scale_epsilon
+            else:
+                ref_finite_flat = self.get_reference_finite().reshape(-1)
+                finite_reference = flat_reference[ref_finite_flat]
+                max_abs_reference = (
+                    float(np.max(np.abs(finite_reference)))
+                    if finite_reference.size
+                    else 0.0
+                )
+                scale_epsilon = max(self.atol, 1e-6 * max_abs_reference, 1e-12)
+                finite_both_flat = self.get_finite_both().reshape(-1)
+                valid = finite_both_flat & (np.abs(flat_reference) > scale_epsilon)
+
+            if bool(valid.all()):
+                ratio_indices: np.ndarray | None = None
+                ratios = (
+                    flat_actual / flat_reference
+                    if flat_reference.size
+                    else np.empty(0, dtype=np.float64)
+                )
+            else:
+                ratio_indices = np.flatnonzero(valid)
+                ratios = (
+                    flat_actual[ratio_indices] / flat_reference[ratio_indices]
+                    if ratio_indices.size
+                    else np.empty(0, dtype=np.float64)
+                )
+            self._ratio_max_abs_reference = max_abs_reference
+            self._ratio_scale_epsilon = scale_epsilon
+            self._ratio_indices = ratio_indices
+            self._ratios = ratios
+            self._ratio_computed = True
+        assert self._ratios is not None
+        return (
+            self._ratio_max_abs_reference,
+            self._ratio_scale_epsilon,
+            self._ratio_indices,
+            self._ratios,
+        )
+
+    def get_uniform_ratio_data(
+        self,
+    ) -> tuple[float, np.ndarray | None, np.ndarray] | None:
+        if self.is_all_finite():
+            if self.reference.size == 0:
+                return None
+            _, scale_epsilon, ratio_indices, ratios = self.get_group_ratio_data()
+            return scale_epsilon, ratio_indices, ratios
+
+        flat_reference = self.reference.reshape(-1)
+        flat_actual = self.actual.reshape(-1)
+        finite_both_flat = self.get_finite_both().reshape(-1)
+        if not finite_both_flat.any():
+            return None
+        max_abs_reference = float(np.max(np.abs(flat_reference[finite_both_flat])))
+        scale_epsilon = max(self.atol, 1e-6 * max_abs_reference, 1e-12)
+        if self._ratio_computed and self._ratio_scale_epsilon == scale_epsilon:
+            assert self._ratios is not None
+            return scale_epsilon, self._ratio_indices, self._ratios
+        valid = finite_both_flat & (np.abs(flat_reference) > scale_epsilon)
+        if bool(valid.all()):
+            return scale_epsilon, None, flat_actual / flat_reference
+        indices = np.flatnonzero(valid)
+        ratios = (
+            flat_actual[indices] / flat_reference[indices]
+            if indices.size
+            else np.empty(0, dtype=np.float64)
+        )
+        return scale_epsilon, indices, ratios
+
+
 def _entry(
     pattern_id: str, confidence: float, evidence: dict[str, Any]
 ) -> dict[str, Any]:
@@ -167,9 +347,17 @@ def _detect_nan_inf(
     reference: np.ndarray,
     actual: np.ndarray,
     mismatch_count: int,
+    *,
+    context: _DiagnosticContext | None = None,
 ) -> dict[str, Any] | None:
-    reference_finite = np.isfinite(reference)
-    actual_nonfinite = ~np.isfinite(actual)
+    if context is not None:
+        if context.is_all_finite():
+            return None
+        reference_finite = context.get_reference_finite()
+        actual_nonfinite = ~context.get_actual_finite()
+    else:
+        reference_finite = np.isfinite(reference)
+        actual_nonfinite = ~np.isfinite(actual)
     bad = reference_finite & actual_nonfinite
     if not bad.any():
         return None
@@ -198,16 +386,21 @@ def _detect_nan_inf(
 
 
 def _detect_sign_inversion(
-    reference: np.ndarray, actual: np.ndarray
+    reference: np.ndarray,
+    actual: np.ndarray,
+    *,
+    context: _DiagnosticContext | None = None,
 ) -> dict[str, Any] | None:
     if reference.size < 2:
         return None
-    reference = np.asarray(reference, dtype=np.float64)
-    actual = np.asarray(actual, dtype=np.float64)
-
-    finite_ref = np.isfinite(reference)
-    finite_act = np.isfinite(actual)
-    all_finite = bool(finite_ref.all()) and bool(finite_act.all())
+    if context is None:
+        reference = np.asarray(reference, dtype=np.float64)
+        actual = np.asarray(actual, dtype=np.float64)
+        finite_ref = np.isfinite(reference)
+        finite_act = np.isfinite(actual)
+        all_finite = bool(finite_ref.all()) and bool(finite_act.all())
+    else:
+        all_finite = context.is_all_finite()
     if all_finite:
         finite: np.ndarray | None = None
         finite_count = int(reference.size)
@@ -221,7 +414,11 @@ def _detect_sign_inversion(
         )
         reference_finite: np.ndarray | None = None
     else:
-        finite = finite_ref & finite_act
+        finite = (
+            context.get_finite_both()
+            if context is not None
+            else (finite_ref & finite_act)
+        )
         finite_count = int(finite.sum())
         if finite_count < 2:
             return None
@@ -252,82 +449,83 @@ def _detect_sign_inversion(
         return None
     if last % 2 == 0:
         half = last // 2
-        if all_finite:
-            plus = _correlation_centered_signed_split(
-                x_centered[..., :half],
-                x_centered[..., half:],
-                x_norm,
-                reference[..., :half],
-                reference[..., half:],
-            )
-            finite_cols: np.ndarray | None = None
-        else:
-            assert finite is not None and reference_finite is not None
-            finite_cols = np.flatnonzero(finite) % last
-            signed_reference = np.where(
-                finite_cols < half, reference_finite, -reference_finite
-            )
-            plus = _correlation_centered(
-                x_centered_flat, x_norm, signed_reference
-            )
-        best: float | None = None
-        description = ""
-        if plus is not None:
-            if plus >= _SIGN_CORRELATION_THRESHOLD:
-                best = plus
-                description = "first_half_positive_second_half_negative"
-            elif -plus >= _SIGN_CORRELATION_THRESHOLD:
-                best = -plus
-                description = "first_half_negative_second_half_positive"
-        if best is not None and (plain is None or best > plain + 0.05):
-            return _entry(
-                "sign_inversion",
-                abs(best),
-                {
-                    "signal": "half_sign_flip",
-                    "correlation": _round(best),
-                    "pattern": description,
-                    "last_axis_half": half,
-                    "element_count": finite_count,
-                },
-            )
+        if plain is None or plain < 0.95:
+            if all_finite:
+                plus = _correlation_centered_signed_split(
+                    x_centered[..., :half],
+                    x_centered[..., half:],
+                    x_norm,
+                    reference[..., :half],
+                    reference[..., half:],
+                )
+                finite_cols: np.ndarray | None = None
+            else:
+                assert finite is not None and reference_finite is not None
+                finite_cols = np.flatnonzero(finite) % last
+                signed_reference = np.where(
+                    finite_cols < half, reference_finite, -reference_finite
+                )
+                plus = _correlation_centered(
+                    x_centered_flat, x_norm, signed_reference
+                )
+            best: float | None = None
+            description = ""
+            if plus is not None:
+                if plus >= _SIGN_CORRELATION_THRESHOLD:
+                    best = plus
+                    description = "first_half_positive_second_half_negative"
+                elif -plus >= _SIGN_CORRELATION_THRESHOLD:
+                    best = -plus
+                    description = "first_half_negative_second_half_positive"
+            if best is not None and (plain is None or best > plain + 0.05):
+                return _entry(
+                    "sign_inversion",
+                    abs(best),
+                    {
+                        "signal": "half_sign_flip",
+                        "correlation": _round(best),
+                        "pattern": description,
+                        "last_axis_half": half,
+                        "element_count": finite_count,
+                    },
+                )
 
-        if all_finite:
-            plus = _correlation_centered_signed_split(
-                x_centered[..., 0::2],
-                x_centered[..., 1::2],
-                x_norm,
-                reference[..., 0::2],
-                reference[..., 1::2],
-            )
-        else:
-            assert finite_cols is not None and reference_finite is not None
-            signed_alternating = np.where(
-                (finite_cols & 1) == 0, reference_finite, -reference_finite
-            )
-            plus = _correlation_centered(
-                x_centered_flat, x_norm, signed_alternating
-            )
-        best = None
-        description = ""
-        if plus is not None:
-            if plus >= _SIGN_CORRELATION_THRESHOLD:
-                best = plus
-                description = "even_positive_odd_negative"
-            elif -plus >= _SIGN_CORRELATION_THRESHOLD:
-                best = -plus
-                description = "even_negative_odd_positive"
-        if best is not None and (plain is None or best > plain + 0.05):
-            return _entry(
-                "sign_inversion",
-                abs(best),
-                {
-                    "signal": "alternating_sign_flip",
-                    "correlation": _round(best),
-                    "pattern": description,
-                    "element_count": finite_count,
-                },
-            )
+            if all_finite:
+                plus = _correlation_centered_signed_split(
+                    x_centered[..., 0::2],
+                    x_centered[..., 1::2],
+                    x_norm,
+                    reference[..., 0::2],
+                    reference[..., 1::2],
+                )
+            else:
+                assert finite_cols is not None and reference_finite is not None
+                signed_alternating = np.where(
+                    (finite_cols & 1) == 0, reference_finite, -reference_finite
+                )
+                plus = _correlation_centered(
+                    x_centered_flat, x_norm, signed_alternating
+                )
+            best = None
+            description = ""
+            if plus is not None:
+                if plus >= _SIGN_CORRELATION_THRESHOLD:
+                    best = plus
+                    description = "even_positive_odd_negative"
+                elif -plus >= _SIGN_CORRELATION_THRESHOLD:
+                    best = -plus
+                    description = "even_negative_odd_positive"
+            if best is not None and (plain is None or best > plain + 0.05):
+                return _entry(
+                    "sign_inversion",
+                    abs(best),
+                    {
+                        "signal": "alternating_sign_flip",
+                        "correlation": _round(best),
+                        "pattern": description,
+                        "element_count": finite_count,
+                    },
+                )
 
         first_reference = reference[..., :half]
         second_reference = reference[..., half:]
@@ -400,26 +598,33 @@ def _ratio_change_indices(
     flat_reference: np.ndarray,
     flat_actual: np.ndarray,
     scale_epsilon: float,
+    *,
+    indices: np.ndarray | None = None,
+    ratios: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    valid = (
-        np.isfinite(flat_reference)
-        & np.isfinite(flat_actual)
-        & (np.abs(flat_reference) > scale_epsilon)
-    )
-    if bool(valid.all()):
-        if flat_reference.size < 2:
-            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
-        ratios = flat_actual / flat_reference
-        indices: np.ndarray | None = None
-    else:
-        indices = np.flatnonzero(valid)
-        if indices.size < 2:
-            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
-        ratios = flat_actual[indices] / flat_reference[indices]
+    if ratios is None:
+        valid = (
+            np.isfinite(flat_reference)
+            & np.isfinite(flat_actual)
+            & (np.abs(flat_reference) > scale_epsilon)
+        )
+        if bool(valid.all()):
+            if flat_reference.size < 2:
+                return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+            ratios = flat_actual / flat_reference
+            indices = None
+        else:
+            indices = np.flatnonzero(valid)
+            if indices.size < 2:
+                return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+            ratios = flat_actual[indices] / flat_reference[indices]
+    elif ratios.size < 2:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
     previous = ratios[:-1]
     current = ratios[1:]
+    abs_ratios = np.abs(ratios)
     with np.errstate(invalid="ignore"):
-        scale = np.maximum(1.0, np.maximum(np.abs(previous), np.abs(current)))
+        scale = np.maximum(1.0, np.maximum(abs_ratios[:-1], abs_ratios[1:]))
         mask = np.abs(current - previous) > _CHANGE_RELATIVE_THRESHOLD * scale
     if indices is None:
         changes = np.flatnonzero(mask) + 1
@@ -532,7 +737,6 @@ def _evaluate_group_changes(
     }
     if ratios is not None:
         rounded = np.round(np.asarray(ratios, dtype=np.float64), 6)
-        rounded = np.where(rounded == 0.0, 0.0, rounded)
         distinct = np.unique(rounded)
         evidence["distinct_ratios"] = [
             _round(float(value)) for value in distinct[:_MAX_EVIDENCE_SLICES]
@@ -634,6 +838,7 @@ def _detect_group_boundary(
     atol: float,
     tail_only: bool,
     mismatch_count: int,
+    context: _DiagnosticContext | None = None,
 ) -> dict[str, Any] | None:
     if group_size is None:
         return None
@@ -648,15 +853,25 @@ def _detect_group_boundary(
         return None
     flat_reference = reference.reshape(-1)
     flat_actual = actual.reshape(-1)
-    finite_reference = flat_reference[np.isfinite(flat_reference)]
-    max_abs_reference = (
-        float(np.max(np.abs(finite_reference))) if finite_reference.size else 0.0
-    )
-    scale_epsilon = max(atol, 1e-6 * max_abs_reference, 1e-12)
     last_dim = int(reference.shape[-1]) if reference.ndim >= 1 else None
-    ratio_changes, ratios = _ratio_change_indices(
-        flat_reference, flat_actual, scale_epsilon
-    )
+    if context is not None:
+        _, scale_epsilon, ratio_indices, shared_ratios = context.get_group_ratio_data()
+        ratio_changes, ratios = _ratio_change_indices(
+            flat_reference,
+            flat_actual,
+            scale_epsilon,
+            indices=ratio_indices,
+            ratios=shared_ratios,
+        )
+    else:
+        finite_reference = flat_reference[np.isfinite(flat_reference)]
+        max_abs_reference = (
+            float(np.max(np.abs(finite_reference))) if finite_reference.size else 0.0
+        )
+        scale_epsilon = max(atol, 1e-6 * max_abs_reference, 1e-12)
+        ratio_changes, ratios = _ratio_change_indices(
+            flat_reference, flat_actual, scale_epsilon
+        )
     candidate = _evaluate_group_changes(
         ratio_changes,
         group_size=group_size,
@@ -817,41 +1032,87 @@ def _detect_uniform_scale(
     atol: float,
     rtol: float,
     mismatch_count: int,
+    context: _DiagnosticContext | None = None,
 ) -> dict[str, Any] | None:
     flat_reference = reference.reshape(-1)
     flat_actual = actual.reshape(-1)
     numel = int(flat_reference.size)
-    finite = np.isfinite(flat_reference) & np.isfinite(flat_actual)
-    if not finite.any():
+    if context is not None:
+        ratio_data = context.get_uniform_ratio_data()
+        if ratio_data is None:
+            return None
+        scale_epsilon, indices, ratios = ratio_data
+        sample_count = numel if indices is None else int(indices.size)
+    else:
+        finite = np.isfinite(flat_reference) & np.isfinite(flat_actual)
+        if not finite.any():
+            return None
+        max_abs_reference = float(np.max(np.abs(flat_reference[finite])))
+        scale_epsilon = max(atol, 1e-6 * max_abs_reference, 1e-12)
+        valid = finite & (np.abs(flat_reference) > scale_epsilon)
+        if bool(valid.all()):
+            indices = None
+            sample_count = numel
+            ratios = (
+                flat_actual / flat_reference
+                if numel
+                else np.empty(0, dtype=np.float64)
+            )
+        else:
+            indices = np.flatnonzero(valid)
+            sample_count = int(indices.size)
+            ratios = (
+                flat_actual[indices] / flat_reference[indices]
+                if sample_count
+                else np.empty(0, dtype=np.float64)
+            )
+    if sample_count == 0:
         return None
-    max_abs_reference = float(np.max(np.abs(flat_reference[finite])))
-    scale_epsilon = max(atol, 1e-6 * max_abs_reference, 1e-12)
-    valid = finite & (np.abs(flat_reference) > scale_epsilon)
-    indices = np.flatnonzero(valid)
-    if indices.size == 0:
+    if numel >= 2 and sample_count < 2:
         return None
-    if numel >= 2 and indices.size < 2:
+    ratio_min = float(ratios.min())
+    ratio_max = float(ratios.max())
+    if not (np.isfinite(ratio_min) and np.isfinite(ratio_max)):
         return None
-    ratios = flat_actual[indices] / flat_reference[indices]
-    if not np.all(np.isfinite(ratios)):
+    if ratio_max <= 0.0:
+        return None
+    spread_limit = max(0.05, 4.0 * rtol)
+    if (ratio_max - ratio_min) / max(ratio_max, scale_epsilon) > spread_limit:
         return None
     ratio = float(np.median(ratios))
     if not np.isfinite(ratio) or ratio <= 0.0:
         return None
     if abs(ratio - 1.0) <= 1e-6:
         return None
+    relative_spread = (ratio_max - ratio_min) / max(abs(ratio), scale_epsilon)
+    if relative_spread > spread_limit:
+        return None
     scaled = ratio * reference
-    residual_atol = max(atol, 1e-7 * max(1.0, float(np.max(np.abs(actual[np.isfinite(actual)]))) if np.isfinite(actual).any() else 1.0))
+    if context is not None and context.is_all_finite():
+        max_abs_actual = float(np.max(np.abs(actual))) if actual.size else 1.0
+    elif context is not None:
+        actual_finite = context.get_actual_finite()
+        max_abs_actual = (
+            float(np.max(np.abs(actual[actual_finite])))
+            if actual_finite.any()
+            else 1.0
+        )
+    else:
+        actual_finite = np.isfinite(actual)
+        max_abs_actual = (
+            float(np.max(np.abs(actual[actual_finite])))
+            if actual_finite.any()
+            else 1.0
+        )
+    residual_atol = max(atol, 1e-7 * max(1.0, max_abs_actual))
     residual_rtol = max(rtol, 1e-6)
     if _mismatch_mask(scaled, actual, residual_atol, residual_rtol).any():
         return None
-    ratio_min = float(ratios.min())
-    ratio_max = float(ratios.max())
-    relative_spread = (ratio_max - ratio_min) / max(abs(ratio), scale_epsilon)
-    if relative_spread > max(0.05, 4.0 * rtol):
-        return None
     confidence = 1.0 - relative_spread
-    sample_indices = [int(index) for index in indices[:4]]
+    if indices is None:
+        sample_indices = list(range(min(4, numel)))
+    else:
+        sample_indices = [int(index) for index in indices[:4]]
     return _entry(
         "uniform_scale_drift",
         confidence,
@@ -860,7 +1121,7 @@ def _detect_uniform_scale(
             "ratio_min": _round(ratio_min),
             "ratio_max": _round(ratio_max),
             "relative_spread": _round(relative_spread),
-            "sample_count": int(indices.size),
+            "sample_count": sample_count,
             "sample_flat_indices": sample_indices,
             "mismatch_count": int(mismatch_count),
             "element_count": numel,
@@ -874,6 +1135,7 @@ def classify_failure(
     *,
     group_size: int | None = None,
     tolerance: Any = None,
+    _context: _DiagnosticContext | None = None,
 ) -> list[dict[str, Any]]:
     """Return deterministic diagnostic fingerprints for a failing tensor pair.
 
@@ -883,30 +1145,79 @@ def classify_failure(
     with no matching heuristic return an empty list.
     """
 
-    reference_array = _coerce_array(reference)
-    actual_array = _coerce_array(actual)
-    if reference_array.shape != actual_array.shape:
-        raise ValueError(
-            f"shape mismatch: {reference_array.shape} vs {actual_array.shape}"
+    if _context is None:
+        reference_array = _coerce_array(reference)
+        actual_array = _coerce_array(actual)
+        if reference_array.shape != actual_array.shape:
+            raise ValueError(
+                f"shape mismatch: {reference_array.shape} vs {actual_array.shape}"
+            )
+        if reference_array.size == 0:
+            return []
+        atol, rtol = _resolve_tolerance(tolerance)
+        reference_finite = np.isfinite(reference_array)
+        actual_finite = np.isfinite(actual_array)
+        all_finite = bool(reference_finite.all()) and bool(actual_finite.all())
+        abs_reference: np.ndarray | None = None
+        if all_finite:
+            diff = actual_array - reference_array
+            if diff.ndim > 0:
+                np.abs(diff, out=diff)
+            else:
+                diff = np.abs(diff)
+            abs_reference = np.abs(reference_array)
+            with np.errstate(invalid="ignore"):
+                tol = abs_reference * rtol
+                tol += atol
+                mismatch = ~(diff <= tol)
+        else:
+            mismatch = _mismatch_mask(reference_array, actual_array, atol, rtol)
+        if not mismatch.any():
+            return []
+        mismatch_count = int(mismatch.sum())
+        first_mismatch = int(np.argmax(mismatch.reshape(-1)))
+        context = _DiagnosticContext(
+            reference=reference_array,
+            actual=actual_array,
+            atol=atol,
+            rtol=rtol,
+            mismatch=mismatch,
+            mismatch_count=mismatch_count,
+            first_mismatch=first_mismatch,
+            reference_finite=reference_finite,
+            actual_finite=actual_finite,
+            all_finite=all_finite,
+            abs_reference=abs_reference,
         )
-    if reference_array.size == 0:
-        return []
-    atol, rtol = _resolve_tolerance(tolerance)
-    mismatch = _mismatch_mask(reference_array, actual_array, atol, rtol)
-    if not mismatch.any():
-        return []
+    else:
+        context = _context
+        reference_array = context.reference
+        actual_array = context.actual
+        if reference_array.shape != actual_array.shape:
+            raise ValueError(
+                f"shape mismatch: {reference_array.shape} vs {actual_array.shape}"
+            )
+        if reference_array.size == 0:
+            return []
+        atol, rtol = context.atol, context.rtol
+        mismatch = context.get_mismatch()
+        mismatch_count = context.get_mismatch_count()
+        if mismatch_count == 0:
+            return []
+        first_mismatch = context.get_first_mismatch()
 
-    mismatch_count = int(mismatch.sum())
     numel = int(reference_array.size)
-    flat_indices = np.flatnonzero(mismatch.reshape(-1))
-    first_mismatch = int(flat_indices[0])
     tail_only = numel >= _TAIL_MAX_SIZE and (numel - first_mismatch) < _TAIL_MAX_SIZE
 
     results: list[dict[str, Any]] = []
-    nan_entry = _detect_nan_inf(reference_array, actual_array, mismatch_count)
+    nan_entry = _detect_nan_inf(
+        reference_array, actual_array, mismatch_count, context=context
+    )
     if nan_entry is not None:
         results.append(nan_entry)
-    sign_entry = _detect_sign_inversion(reference_array, actual_array)
+    sign_entry = _detect_sign_inversion(
+        reference_array, actual_array, context=context
+    )
     if sign_entry is not None:
         results.append(sign_entry)
     group_entry = _detect_group_boundary(
@@ -916,6 +1227,7 @@ def classify_failure(
         atol=atol,
         tail_only=tail_only,
         mismatch_count=mismatch_count,
+        context=context,
     )
     if group_entry is not None:
         results.append(group_entry)
@@ -940,6 +1252,7 @@ def classify_failure(
         atol=atol,
         rtol=rtol,
         mismatch_count=mismatch_count,
+        context=context,
     )
     if scale_entry is not None:
         results.append(scale_entry)
