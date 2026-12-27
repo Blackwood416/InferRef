@@ -923,12 +923,14 @@ Pass `--strict-layout` to enforce it.
 ```bash
 python -m pytest tests -q
 python -m pytest tests/core -q     # no PyTorch required
+python -m pytest tests/core tests/agent/test_cpp_lut_benchmark.py -m cpp -q
 ctest --test-dir cpp/build --output-on-failure
 ```
 
-The default suite (`-m "not slow"`) is hermetic — no downloads, no network — and split along the
-dependency boundary (the opt-in `@pytest.mark.slow` `pip` build-isolation test in
-`tests/core/test_contract_registry.py` may invoke `pip` to provision its build backend):
+The default suite (`-m "not slow and not cpp"`) is hermetic — no downloads, no network, no C++
+compiler required — and split along the dependency boundary (the opt-in `@pytest.mark.slow` `pip`
+build-isolation test in `tests/core/test_contract_registry.py` may invoke `pip` to provision its
+build backend; opt-in `@pytest.mark.cpp` integration tests run with `-m cpp`):
 
 | Suite | Requires torch | Covers |
 | --- | --- | --- |

@@ -23,8 +23,6 @@ from inferref.quantization import QuantizationError, QuantizationSpec, dequantiz
 from inferref.tensor import codec
 from inferref.testcase.validate import validate_testcase
 
-pytestmark = pytest.mark.cpp
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = REPO_ROOT / "scripts" / "generate_cpp_golden.py"
 FIXTURE_ROOT = REPO_ROOT / "tests" / "fixtures" / "cpp_quantization_goldens"
@@ -531,6 +529,7 @@ def test_generated_testcases_pass_standalone_validation() -> None:
         assert result.reproducible, case["name"]
 
 
+@pytest.mark.cpp
 def test_cpp_selftest_matches_python_goldens(
     quantization_selftest_binary: Path,
 ) -> None:

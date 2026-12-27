@@ -87,7 +87,7 @@ markers = [
     "mlx: integration tests requiring the optional mlx package",
     "cpp: tests that configure and build C++ targets with CMake",
 ]
-addopts = ["-m", "not slow"]
+addopts = ["-m", "not slow and not cpp"]
 
 [tool.ruff.lint]
 # Explicit baseline rule set so active checks do not drift with upstream Ruff
