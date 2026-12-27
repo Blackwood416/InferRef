@@ -927,16 +927,18 @@ python -m pytest tests/core -q                          # no PyTorch required
 python -m pytest tests/docs -q                          # docs, skill, and repo hygiene
 python -m pytest tests/core -m "slow and not cpp" -q    # slow core acceptance tests
 python -m pytest tests/core -m cpp -q                   # C++ pytest integration suites
+python -m pytest tests/core tests/agent/test_cpp_lut_benchmark.py -m cpp -q  # full CI C++ selection
 ruff check inferref tests scripts .circleci examples    # pinned in .[dev]
 mypy inferref                                           # pinned in .[dev]
 ctest --test-dir cpp/build --output-on-failure
 ```
 
-The default suite (`-m "not slow"`) is hermetic — no downloads, no network — and split along the
-dependency boundary (the opt-in `@pytest.mark.slow` `pip` build-isolation test in
-`tests/core/test_contract_registry.py` may invoke `pip` to provision its build backend); C++
-integration tests are selected with `-m cpp`, and static checks use the `ruff` and `mypy` versions
-pinned in `.[dev]`:
+The default suite (`-m "not slow and not cpp and not benchmark"`) is hermetic — no downloads, no
+network, and no C++ compiler required — and split along the dependency boundary (the opt-in
+`@pytest.mark.slow` `pip` build-isolation test in `tests/core/test_contract_registry.py` may invoke
+`pip` to provision its build backend; opt-in `@pytest.mark.cpp` integration tests run with `-m cpp`,
+and `@pytest.mark.benchmark` timing microbenchmarks run with `-m benchmark`); static checks use the
+`ruff` and `mypy` versions pinned in `.[dev]`:
 
 | Suite | Requires torch | Covers |
 | --- | --- | --- |

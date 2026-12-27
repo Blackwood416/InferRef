@@ -88,7 +88,7 @@ markers = [
     "cpp: tests that configure and build C++ targets with CMake",
     "benchmark: wall-clock timing microbenchmarks (run on demand with -m benchmark)",
 ]
-addopts = ["-m", "not slow and not benchmark"]
+addopts = ["-m", "not slow and not cpp and not benchmark"]
 
 [tool.ruff.lint]
 # Explicit baseline rule set so active checks do not drift with upstream Ruff
