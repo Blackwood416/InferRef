@@ -7,6 +7,7 @@ aligned, and malformed files are rejected rather than silently misread.
 from __future__ import annotations
 
 import struct
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -285,3 +286,185 @@ def test_rejects_unknown_dtype_code() -> None:
     struct.pack_into("<H", blob, 8, 999)
     with pytest.raises(ValueError, match="unknown InferRef dtype code"):
         codec.decode(bytes(blob))
+
+
+def test_decode_returns_zero_copy_view_of_blob() -> None:
+    def _root_base(arr: np.ndarray):
+        base: object = arr.base
+        while isinstance(base, np.ndarray) and base.base is not None:
+            base = base.base
+        return base
+
+    array = np.arange(16, dtype="<f4").reshape(4, 4)
+    blob = codec.encode(
+        dtype="float32",
+        shape=array.shape,
+        stride=codec.contiguous_stride(array.shape),
+        payload=array.tobytes(),
+    )
+    view = codec.decode(blob)
+    assert np.array_equal(view.data, array)
+    assert np.shares_memory(view.data, np.frombuffer(blob, dtype=np.uint8))
+    assert _root_base(view.data) is blob
+
+    # Trailing bytes after hsize + payload_nbytes are ignored and still zero-copy.
+    padded_blob = blob + b"\xde\xad\xbe\xef"
+    padded_view = codec.decode(padded_blob)
+    assert np.array_equal(padded_view.data, array)
+    assert np.shares_memory(padded_view.data, np.frombuffer(padded_blob, dtype=np.uint8))
+    assert _root_base(padded_view.data) is padded_blob
+
+    # Rank-0 scalar remains zero-copy.
+    scalar_blob = codec.encode(
+        dtype="float32", shape=(), stride=(), payload=np.float32(3.25).tobytes()
+    )
+    scalar_view = codec.decode(scalar_blob)
+    assert scalar_view.shape == ()
+    assert float(scalar_view.data) == 3.25
+    assert np.shares_memory(scalar_view.data, np.frombuffer(scalar_blob, dtype=np.uint8))
+    assert _root_base(scalar_view.data) is scalar_blob
+
+    # Packed decode accepts bytearray without leaking buffer locks.
+    packed_codes = np.array([-8, -1, 0, 7, 3], dtype=np.int8)
+    packed_blob = bytearray(
+        codec.encode(
+            dtype="int4",
+            shape=packed_codes.shape,
+            stride=(1,),
+            payload=codec.pack_subbyte(packed_codes, "int4"),
+        )
+    )
+    packed_blob.extend(b"\xaa\xbb")
+    packed_view = codec.decode(packed_blob)
+    assert np.array_equal(packed_view.data, packed_codes)
+    packed_blob.append(0)  # fails with BufferError if a memoryview leaked
+
+
+def test_write_and_write_array_byte_equivalence_with_encode(tmp_path) -> None:
+    cases = [
+        ("f32", np.arange(12, dtype="<f4").reshape(3, 4), "float32"),
+        ("be_f32", np.array([1.5, -2.25, 4.0], dtype=">f4"), "float32"),
+        ("scalar", np.array(2.5, dtype="<f4"), "float32"),
+        ("empty", np.zeros((0, 3), dtype="<f4"), "float32"),
+        ("transposed", np.arange(12, dtype="<f4").reshape(3, 4).T, "float32"),
+        ("int4", np.array([-8, 0, 7, -1, 3], dtype=np.int8), "int4"),
+        ("uint2", np.array([0, 1, 2, 3, 1], dtype=np.uint8), "uint2"),
+    ]
+    for label, arr, dtype in cases:
+        stride = codec.contiguous_stride(arr.shape)
+        if dtype in PACKED_DTYPES:
+            payload = codec.pack_subbyte(arr, dtype)
+        else:
+            payload = np.ascontiguousarray(arr, dtype=numpy_dtype_for(dtype)).tobytes()
+        expected = codec.encode(
+            dtype=dtype,
+            shape=arr.shape,
+            stride=stride,
+            storage_offset=5,
+            payload=payload,
+        )
+
+        p_write = tmp_path / f"{label}_write.irtensor"
+        p_array = tmp_path / f"{label}_array.irtensor"
+        codec.write(
+            p_write,
+            dtype=dtype,
+            shape=arr.shape,
+            stride=stride,
+            storage_offset=5,
+            payload=payload,
+        )
+        codec.write_array(
+            p_array,
+            arr,
+            dtype=dtype,
+            stride=stride,
+            storage_offset=5,
+        )
+        assert p_write.read_bytes() == expected
+        assert p_array.read_bytes() == expected
+
+        loaded = codec.read(p_array)
+        assert loaded.dtype == dtype
+        assert loaded.shape == arr.shape
+        assert loaded.stride == stride
+        assert loaded.storage_offset == 5
+        assert np.array_equal(loaded.data, arr)
+
+
+def test_read_handles_trailing_bytes_and_edge_shapes(tmp_path) -> None:
+    cases = [
+        ("f32", np.arange(6, dtype="<f4").reshape(2, 3), "float32"),
+        ("scalar", np.array(7.5, dtype="<f4"), "float32"),
+        ("empty", np.zeros((0, 3), dtype="<f4"), "float32"),
+        ("int4", np.array([-4, 1, 5], dtype=np.int8), "int4"),
+    ]
+    for label, arr, dtype in cases:
+        path = tmp_path / f"{label}.irtensor"
+        codec.write_array(path, arr, dtype=dtype)
+        path.write_bytes(path.read_bytes() + b"\x11\x22\x33\x44")
+
+        header = codec.read_header(path)
+        view = codec.read(path)
+        assert header.shape == arr.shape
+        assert view.shape == arr.shape
+        assert np.array_equal(view.data, arr)
+
+
+def test_read_rejects_mid_read_truncation(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "t.irtensor"
+    codec.write_array(path, np.arange(8, dtype="<f4"))
+
+    real_fromfile = np.fromfile
+
+    def short_fromfile(file, dtype=float, count=-1, *args, **kwargs):
+        return real_fromfile(file, dtype=dtype, count=max(0, count - 1), *args, **kwargs)
+
+    monkeypatch.setattr(np, "fromfile", short_fromfile)
+    with pytest.raises(codec.IRTensorError, match="truncated"):
+        codec.read(path)
+
+
+def test_write_validates_before_creating_or_truncating_destination(tmp_path) -> None:
+    missing = tmp_path / "nested" / "never_created.irtensor"
+    with pytest.raises(codec.IRTensorError, match="payload is"):
+        codec.write(missing, dtype="float32", shape=(4,), stride=(1,), payload=b"\x00" * 4)
+    assert not missing.exists()
+    assert not missing.parent.exists()
+
+    existing = tmp_path / "existing.irtensor"
+    sentinel = b"preserve-existing-contents"
+    existing.write_bytes(sentinel)
+    with pytest.raises(codec.IRTensorError, match="unused high nibble"):
+        codec.write(existing, dtype="int4", shape=(3,), stride=(1,), payload=b"\x00\x10")
+    assert existing.read_bytes() == sentinel
+
+
+def test_codec_peak_allocations_avoid_full_payload_copies(tmp_path) -> None:
+    payload_nbytes = 4 * 1024 * 1024
+    arr = np.arange(payload_nbytes // 4, dtype="<f4")
+    payload = arr.tobytes()
+    blob = codec.encode(dtype="float32", shape=arr.shape, stride=(1,), payload=payload)
+    path = tmp_path / "alloc.irtensor"
+    codec.write_array(path, arr)
+
+    overhead_limit = 512 * 1024
+
+    def peak_bytes(fn) -> int:
+        tracemalloc.start()
+        try:
+            res = fn()
+            _, peak = tracemalloc.get_traced_memory()
+            del res
+            return peak
+        finally:
+            tracemalloc.stop()
+
+    assert peak_bytes(lambda: codec.decode(blob)) < overhead_limit
+    assert peak_bytes(
+        lambda: codec.write(
+            path, dtype="float32", shape=arr.shape, stride=(1,), payload=payload
+        )
+    ) < overhead_limit
+    assert peak_bytes(lambda: codec.write_array(path, arr)) < overhead_limit
+    assert peak_bytes(lambda: codec.read(path)) < payload_nbytes + overhead_limit

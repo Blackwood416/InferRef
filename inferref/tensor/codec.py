@@ -33,6 +33,7 @@ as metadata for layout debugging (SPEC §29) but do not describe the payload.
 
 from __future__ import annotations
 
+import os
 import struct
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -179,20 +180,16 @@ class TensorView:
         }
 
 
-def encode(
+def _pack_header(
     *,
     dtype: str,
     shape: Sequence[int],
     stride: Sequence[int],
     storage_offset: int = 0,
-    payload: bytes,
+    payload: bytes | bytearray | memoryview,
     flags: int = FLAG_CANONICAL_CONTIGUOUS,
 ) -> bytes:
-    """Encode one ``.irtensor`` file.
-
-    ``payload`` must already be the canonical logical contiguous bytes of the
-    tensor in little-endian order.
-    """
+    """Validate inputs and pack the aligned ``.irtensor`` header without copying payload."""
     shape = tuple(int(d) for d in shape)
     stride = tuple(int(s) for s in stride)
     if len(shape) != len(stride):
@@ -206,22 +203,24 @@ def encode(
     for dim in shape:
         numel *= dim
     expected = dtype_payload_nbytes(dtype, numel)
-    if len(payload) != expected:
-        raise IRTensorError(
-            f"payload is {len(payload)} bytes, expected {expected} "
-            f"({numel} elements x {dtype})"
-        )
+    with memoryview(payload) as raw_view, raw_view.cast("B") as payload_view:
+        payload_len = len(payload_view)
+        if payload_len != expected:
+            raise IRTensorError(
+                f"payload is {payload_len} bytes, expected {expected} "
+                f"({numel} elements x {dtype})"
+            )
+        if dtype in PACKED_DTYPES:
+            tail_mask = packed_tail_mask(dtype, numel)
+            if tail_mask and payload_view[-1] & tail_mask:
+                raise IRTensorError(_packed_tail_message(dtype))
 
-    if dtype in PACKED_DTYPES:
-        tail_mask = packed_tail_mask(dtype, numel)
-        if tail_mask and payload[-1] & tail_mask:
-            raise IRTensorError(_packed_tail_message(dtype))
     version = PACKED_TENSOR_FORMAT_VERSION if dtype in PACKED_DTYPES else TENSOR_FORMAT_VERSION
     hsize = header_size_for_rank(rank)
     out = bytearray(hsize)
     _FIXED.pack_into(
         out, 0, MAGIC, version, hsize, dtype_code(dtype), flags, rank, 0, numel,
-        len(payload),
+        payload_len,
     )
     off = _FIXED.size
     struct.pack_into(f"<{rank}q", out, off, *shape)
@@ -229,10 +228,38 @@ def encode(
     struct.pack_into(f"<{rank}q", out, off, *stride)
     off += 8 * rank
     struct.pack_into("<q", out, off, int(storage_offset))
-    return bytes(out) + payload
+    return bytes(out)
 
 
-def decode(blob: bytes, *, path: Path | None = None) -> TensorView:
+def encode(
+    *,
+    dtype: str,
+    shape: Sequence[int],
+    stride: Sequence[int],
+    storage_offset: int = 0,
+    payload: bytes | bytearray | memoryview,
+    flags: int = FLAG_CANONICAL_CONTIGUOUS,
+) -> bytes:
+    """Encode one ``.irtensor`` file.
+
+    ``payload`` must already be the canonical logical contiguous bytes of the
+    tensor in little-endian order.
+    """
+    header = _pack_header(
+        dtype=dtype,
+        shape=shape,
+        stride=stride,
+        storage_offset=storage_offset,
+        payload=payload,
+        flags=flags,
+    )
+    if isinstance(payload, bytes):
+        return header + payload
+    with memoryview(payload) as view:
+        return header + view.tobytes()
+
+
+def decode(blob: bytes | bytearray | memoryview, *, path: Path | None = None) -> TensorView:
     """Decode an in-memory ``.irtensor``."""
     if len(blob) < _FIXED.size:
         raise IRTensorError(f"file too short to be an .irtensor ({len(blob)} bytes)")
@@ -285,9 +312,17 @@ def decode(blob: bytes, *, path: Path | None = None) -> TensorView:
             f"payload_nbytes {payload_nbytes} inconsistent with {numel} x {dtype}"
         )
 
-    raw = blob[hsize : hsize + payload_nbytes]
     try:
-        array = unpack_subbyte(raw, dtype, numel) if dtype in PACKED_DTYPES else np.frombuffer(raw, dtype=numpy_dtype_for(dtype))
+        if dtype in PACKED_DTYPES:
+            with memoryview(blob) as blob_view, blob_view[hsize : hsize + payload_nbytes] as raw:
+                array = unpack_subbyte(raw, dtype, numel)
+        else:
+            array = np.frombuffer(
+                blob,
+                dtype=numpy_dtype_for(dtype),
+                count=numel,
+                offset=hsize,
+            )
     except ValueError as exc:
         raise IRTensorError(str(exc)) from exc
     if numel:
@@ -307,53 +342,68 @@ def decode(blob: bytes, *, path: Path | None = None) -> TensorView:
     )
 
 
-def write(path: str | Path, **kwargs: Any) -> Path:
+def write(
+    path: str | Path,
+    *,
+    dtype: str,
+    shape: Sequence[int],
+    stride: Sequence[int],
+    storage_offset: int = 0,
+    payload: bytes | bytearray | memoryview,
+    flags: int = FLAG_CANONICAL_CONTIGUOUS,
+) -> Path:
     """Encode and write one ``.irtensor`` to ``path``."""
+    header = _pack_header(
+        dtype=dtype,
+        shape=shape,
+        stride=stride,
+        storage_offset=storage_offset,
+        payload=payload,
+        flags=flags,
+    )
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(encode(**kwargs))
+    with path.open("wb") as stream:
+        stream.write(header)
+        stream.write(payload)
     return path
 
 
-def read(path: str | Path) -> TensorView:
-    """Read and decode one ``.irtensor`` from ``path``."""
-    path = Path(path)
-    return decode(path.read_bytes(), path=path)
-
-
-def read_header(path: str | Path) -> TensorHeader:
-    """Validate and read metadata without materialising the tensor payload."""
-
-    path = Path(path)
-    with path.open("rb") as stream:
-        fixed = stream.read(_FIXED.size)
-        if len(fixed) < _FIXED.size:
-            raise IRTensorError(
-                f"file too short to be an .irtensor ({len(fixed)} bytes)"
-            )
-        magic, version, hsize, dcode, flags, rank, reserved, numel, nbytes = (
-            _FIXED.unpack(fixed)
+def _read_header_from_stream(
+    stream: BinaryIO,
+    path: Path,
+    *,
+    validate_packed_tail: bool,
+) -> TensorHeader:
+    """Read and validate a ``.irtensor`` header from an open binary file stream."""
+    fixed = stream.read(_FIXED.size)
+    if len(fixed) < _FIXED.size:
+        raise IRTensorError(
+            f"file too short to be an .irtensor ({len(fixed)} bytes)"
         )
-        if magic != MAGIC:
-            raise IRTensorError(f"bad magic {magic!r}, expected {MAGIC!r}")
-        if version not in (TENSOR_FORMAT_VERSION, PACKED_TENSOR_FORMAT_VERSION):
-            raise IRTensorError(
-                f"unsupported .irtensor version {version}; this build reads "
-                f"version {TENSOR_FORMAT_VERSION}"
-            )
-        expected_hsize = header_size_for_rank(rank)
-        if hsize != expected_hsize:
-            raise IRTensorError(
-                f"header_size {hsize} does not match rank {rank} "
-                f"(expected {expected_hsize})"
-            )
-        if reserved != 0:
-            raise IRTensorError(f"reserved header field must be zero, got {reserved}")
-        if not flags & FLAG_CANONICAL_CONTIGUOUS:
-            raise IRTensorError("payload is not marked canonical contiguous")
-        metadata = stream.read(hsize - _FIXED.size)
-        if len(metadata) < hsize - _FIXED.size:
-            raise IRTensorError(f"truncated metadata header in {path}")
+    magic, version, hsize, dcode, flags, rank, reserved, numel, nbytes = (
+        _FIXED.unpack(fixed)
+    )
+    if magic != MAGIC:
+        raise IRTensorError(f"bad magic {magic!r}, expected {MAGIC!r}")
+    if version not in (TENSOR_FORMAT_VERSION, PACKED_TENSOR_FORMAT_VERSION):
+        raise IRTensorError(
+            f"unsupported .irtensor version {version}; this build reads "
+            f"version {TENSOR_FORMAT_VERSION}"
+        )
+    expected_hsize = header_size_for_rank(rank)
+    if hsize != expected_hsize:
+        raise IRTensorError(
+            f"header_size {hsize} does not match rank {rank} "
+            f"(expected {expected_hsize})"
+        )
+    if reserved != 0:
+        raise IRTensorError(f"reserved header field must be zero, got {reserved}")
+    if not flags & FLAG_CANONICAL_CONTIGUOUS:
+        raise IRTensorError("payload is not marked canonical contiguous")
+    metadata = stream.read(hsize - _FIXED.size)
+    if len(metadata) < hsize - _FIXED.size:
+        raise IRTensorError(f"truncated metadata header in {path}")
 
     shape = struct.unpack_from(f"<{rank}q", metadata, 0) if rank else ()
     stride = struct.unpack_from(f"<{rank}q", metadata, 8 * rank) if rank else ()
@@ -373,18 +423,22 @@ def read_header(path: str | Path) -> TensorHeader:
         raise IRTensorError(
             f"payload_nbytes {nbytes} inconsistent with {numel} x {dtype}"
         )
-    actual_size = path.stat().st_size
+    actual_size = os.fstat(stream.fileno()).st_size
     if actual_size < hsize + nbytes:
         raise IRTensorError(
             f"truncated: need {hsize + nbytes} bytes, have {actual_size}"
         )
-    if dtype in PACKED_DTYPES:
+    if validate_packed_tail and dtype in PACKED_DTYPES:
         tail_mask = packed_tail_mask(dtype, numel)
         if tail_mask and nbytes:
-            with path.open("rb") as stream:
-                stream.seek(hsize + nbytes - 1)
-                if stream.read(1)[0] & tail_mask:
-                    raise IRTensorError(_packed_tail_message(dtype))
+            stream.seek(hsize + nbytes - 1)
+            last_byte = stream.read(1)
+            if not last_byte:
+                raise IRTensorError(
+                    f"truncated: need {hsize + nbytes} bytes, have {hsize + nbytes - 1}"
+                )
+            if last_byte[0] & tail_mask:
+                raise IRTensorError(_packed_tail_message(dtype))
     return TensorHeader(
         dtype=dtype,
         shape=tuple(shape),
@@ -396,6 +450,57 @@ def read_header(path: str | Path) -> TensorHeader:
         logical_numel=int(numel),
         payload_nbytes=int(nbytes),
     )
+
+
+def read(path: str | Path) -> TensorView:
+    """Read and decode one ``.irtensor`` from ``path``."""
+    path = Path(path)
+    with path.open("rb") as stream:
+        header = _read_header_from_stream(stream, path, validate_packed_tail=False)
+        if header.dtype in PACKED_DTYPES:
+            raw = stream.read(header.payload_nbytes)
+            if len(raw) < header.payload_nbytes:
+                raise IRTensorError(
+                    f"truncated: need {header.header_size + header.payload_nbytes} bytes, "
+                    f"have {header.header_size + len(raw)}"
+                )
+            try:
+                array = unpack_subbyte(raw, header.dtype, header.logical_numel)
+            except ValueError as exc:
+                raise IRTensorError(str(exc)) from exc
+        else:
+            array = np.fromfile(
+                stream,
+                dtype=numpy_dtype_for(header.dtype),
+                count=header.logical_numel,
+            )
+            if array.size != header.logical_numel:
+                have = header.header_size + array.nbytes
+                raise IRTensorError(
+                    f"truncated: need {header.header_size + header.payload_nbytes} bytes, "
+                    f"have {have}"
+                )
+    if header.logical_numel:
+        array = array.reshape(header.shape)
+    else:
+        array = array.reshape(header.shape) if header.shape else array
+    return TensorView(
+        dtype=header.dtype,
+        shape=header.shape,
+        stride=header.stride,
+        storage_offset=header.storage_offset,
+        data=array,
+        flags=header.flags,
+        tensor_format_version=header.tensor_format_version,
+        path=path,
+    )
+
+
+def read_header(path: str | Path) -> TensorHeader:
+    """Validate and read metadata without materialising the tensor payload."""
+    path = Path(path)
+    with path.open("rb") as stream:
+        return _read_header_from_stream(stream, path, validate_packed_tail=True)
 
 
 def read_stream(stream: BinaryIO) -> TensorView:
@@ -445,14 +550,15 @@ def write_array(
     contiguous = np.ascontiguousarray(array, dtype=numpy_dtype_for(resolved)).reshape(array.shape)
     if stride is None:
         stride = contiguous_stride(contiguous.shape)
-    return write(
-        path,
-        dtype=resolved,
-        shape=contiguous.shape,
-        stride=stride,
-        storage_offset=storage_offset,
-        payload=contiguous.tobytes(),
-    )
+    with memoryview(contiguous.reshape(-1)) as raw_view, raw_view.cast("B") as payload_view:
+        return write(
+            path,
+            dtype=resolved,
+            shape=contiguous.shape,
+            stride=stride,
+            storage_offset=storage_offset,
+            payload=payload_view,
+        )
 
 
 def contiguous_stride(shape: Sequence[int]) -> tuple[int, ...]:
