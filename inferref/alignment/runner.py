@@ -145,6 +145,15 @@ class PreparedCandidate:
     unsupported: tuple[str, ...] = ()
     extensions: Mapping[str, Any] = field(default_factory=dict)
     boundary_metadata: Mapping[str, Any] = field(default_factory=dict)
+    validation: TestcaseValidationResult | None = None
+
+
+def _validated_testcase_for(prepared: PreparedCandidate) -> TestcaseValidationResult:
+    """Return the candidate's validated testcase, validating on demand if absent."""
+    if prepared.validation is not None:
+        prepared.validation.raise_for_errors()
+        return prepared.validation
+    return require_valid_testcase(prepared.testcase_path)
 
 
 def resolve_engine_identity(
@@ -308,6 +317,8 @@ class AlignmentRunner:
     ) -> RunResult:
         """Launch one prepared candidate and finalize its output."""
         overrides = dict(comparator_overrides or {})
+        if prepared.validation is not None:
+            overrides.setdefault("validated_testcase", prepared.validation)
         try:
             exec_result = execute_adapter(
                 testcase=prepared.testcase_path,
@@ -374,9 +385,13 @@ class AlignmentRunner:
 
         # 1. Obtain testcase
         if external_testcase is not None:
-            tc_path, tc_tree_sha, tc_reused = self.cache.import_external(external_testcase, boundary)
+            cached = self.cache.import_external_validated(external_testcase, boundary)
         else:
-            tc_path, tc_tree_sha, tc_reused = self.cache.get_or_extract(self.package, boundary)
+            cached = self.cache.get_or_extract_validated(self.package, boundary)
+        tc_path = cached.path
+        tc_tree_sha = cached.tree_sha256
+        tc_reused = cached.reused
+        tc_validation = cached.validation
 
         event_name = "testcase_reused" if tc_reused else "testcase_extracted"
         try:
@@ -408,7 +423,9 @@ class AlignmentRunner:
 
         # 2. Capability assessment against the actual extracted/imported
         # testcase, including quantized and per-contract requirements.
-        incompatible = list(self._capability_incompatibilities(boundary, tc_path))
+        incompatible = list(
+            self._capability_incompatibilities(boundary, tc_path, validation=tc_validation)
+        )
 
         prepared = PreparedCandidate(
             boundary=boundary,
@@ -421,6 +438,7 @@ class AlignmentRunner:
             run_id=fresh_run_id,
             output_dir=output_dir,
             unsupported=tuple(incompatible),
+            validation=tc_validation,
         )
         if not incompatible:
             return prepared
@@ -440,11 +458,18 @@ class AlignmentRunner:
         return self._finalize_candidate(prepared, unsupported_result, output_dir)
 
     def _capability_incompatibilities(
-        self, boundary: Boundary, testcase_path: Path | None = None
+        self,
+        boundary: Boundary,
+        testcase_path: Path | None = None,
+        validation: TestcaseValidationResult | None = None,
     ) -> tuple[str, ...]:
         """Reasons the declared adapter capabilities cannot run this boundary."""
         manifest: Mapping[str, Any] | None = None
-        if testcase_path is not None:
+        if validation is not None:
+            validation.raise_for_errors()
+            manifest = validation.manifest
+            requirements = testcase_requirements(manifest)
+        elif testcase_path is not None:
             manifest = require_valid_testcase(testcase_path).manifest
             requirements = testcase_requirements(manifest)
         else:
@@ -976,7 +1001,7 @@ class AlignmentRunner:
             for bid, item in batch_candidates:
                 try:
                     _resolve_effective_comparison(
-                        require_valid_testcase(item.testcase_path), overrides
+                        _validated_testcase_for(item), overrides
                     )
                 except Exception as exc:
                     comparison_errors.append(f"{bid}: {exc}")
@@ -1090,7 +1115,7 @@ class AlignmentRunner:
             "effective_comparison": None,
         }
         try:
-            validation = require_valid_testcase(prepared.testcase_path)
+            validation = _validated_testcase_for(prepared)
             effective_comparison = _resolve_effective_comparison(validation, overrides)
             effective_comparison.validate()
             requirements = testcase_requirements(validation.manifest)

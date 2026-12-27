@@ -1060,3 +1060,306 @@ def test_runner_unsupported_path_propagates_engine_revision_stale(tmp_path: Path
     candidate_boundaries = [c.boundary for c in plan.candidates]
     assert "region:1" in candidate_boundaries
     assert "region:2" in candidate_boundaries
+
+
+def _install_validation_spy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[Path]:
+    """Count every require_valid_testcase call across cache, runner, executor, and compare."""
+    import inferref.agent.executor as executor_mod
+    import inferref.alignment.runner as runner_mod
+    import inferref.alignment.testcase_cache as cache_mod
+    import inferref.compare.compare as compare_mod
+    import inferref.testcase.validate as validate_mod
+
+    orig = validate_mod.require_valid_testcase
+    calls: list[Path] = []
+
+    def _spy(root: str | Path):
+        calls.append(Path(root))
+        return orig(root)
+
+    for mod in (validate_mod, cache_mod, runner_mod, executor_mod, compare_mod):
+        monkeypatch.setattr(mod, "require_valid_testcase", _spy)
+    return calls
+
+
+def _make_batch_adapter_file(path: Path, launch_log: Path) -> Path:
+    """Write a minimal batch-capable EngineAdapter JSON and helper script for runner tests."""
+    script_path = path.with_suffix(".py")
+    script_path.write_text(
+        "import json, os, shutil, sys\n"
+        "from pathlib import Path\n"
+        "log = Path(os.environ['TEST_BATCH_LOG'])\n"
+        "if '--batch-manifest' in sys.argv:\n"
+        "    mp = Path(sys.argv[sys.argv.index('--batch-manifest') + 1])\n"
+        "    doc = json.loads(mp.read_text(encoding='utf-8'))\n"
+        "    with log.open('a', encoding='utf-8') as fh:\n"
+        "        fh.write(f'batch:{len(doc[\"items\"])}\\n')\n"
+        "    items = []\n"
+        "    for it in doc['items']:\n"
+        "        tc, out = Path(it['testcase_dir']), Path(it['output_dir'])\n"
+        "        out.mkdir(parents=True, exist_ok=True)\n"
+        "        shutil.copytree(tc / 'reference', out, dirs_exist_ok=True)\n"
+        "        items.append({\n"
+        "            'id': it['id'], 'status': 'passed', 'exit_code': 0,\n"
+        "            'testcase_dir': it['testcase_dir'], 'output_dir': it['output_dir'], 'error': None,\n"
+        "        })\n"
+        "    (mp.parent / 'batch-results.json').write_text(json.dumps({\n"
+        "        'format': 'inferref-batch-results', 'format_version': '1.0', 'items': items,\n"
+        "        'counts': {'total': len(items), 'passed': len(items), 'failed': 0},\n"
+        "    }), encoding='utf-8')\n"
+        "else:\n"
+        "    with log.open('a', encoding='utf-8') as fh:\n"
+        "        fh.write('sequential\\n')\n"
+        "    tc, out = Path(os.environ['INFERREF_TESTCASE']), Path(os.environ['INFERREF_OUTPUT'])\n"
+        "    out.mkdir(parents=True, exist_ok=True)\n"
+        "    shutil.copytree(tc / 'reference', out, dirs_exist_ok=True)\n",
+        encoding="utf-8",
+    )
+    data = {
+        "format": "inferref-engine-adapter",
+        "format_version": "0.2",
+        "name": "test-batch-engine",
+        "target_device": "cpu",
+        "capabilities": {
+            "device_types": ["cpu"],
+            "dtypes": ["float32"],
+            "max_rank": 4,
+            "features": ["batch_execution"],
+        },
+        "environment": {"TEST_BATCH_LOG": str(launch_log)},
+        "command": ["{python}", str(script_path)],
+    }
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return path
+
+
+def test_testcase_cache_validated_rerooted_on_extract_and_import(tmp_path: Path) -> None:
+    """CachedTestcase.validation.root must always point to the final cached path."""
+    from inferref.alignment.boundaries import inventory_boundaries
+    from inferref.alignment.testcase_cache import CachedTestcase, TestcaseCache
+
+    pkg = _make_trace(tmp_path / "trace_cache")
+    boundary = inventory_boundaries(pkg).resolve("region:1")
+    assert boundary is not None
+
+    cache = TestcaseCache(tmp_path / "cache_extract")
+    miss = cache.get_or_extract_validated(pkg, boundary)
+    assert isinstance(miss, CachedTestcase)
+    assert miss.reused is False
+    assert miss.path.is_dir()
+    assert miss.validation.root == miss.path.resolve()
+    assert ".tmp-" not in str(miss.validation.root)
+
+    hit = cache.get_or_extract_validated(pkg, boundary)
+    assert hit.reused is True
+    assert hit.path == miss.path
+    assert hit.tree_sha256 == miss.tree_sha256
+    assert hit.validation.root == hit.path.resolve()
+
+    # Legacy tuple API remains compatible
+    legacy_path, legacy_sha, legacy_reused = cache.get_or_extract(pkg, boundary)
+    assert (legacy_path, legacy_sha, legacy_reused) == (hit.path, hit.tree_sha256, True)
+
+    # External import: fresh copy and cache reuse both re-root to final_dir
+    ext_dir = tmp_path / "external_tc"
+    extract_region(pkg, pkg.regions[0], ext_dir, force=True)
+    ext_cache = TestcaseCache(tmp_path / "cache_import")
+
+    imp_miss = ext_cache.import_external_validated(ext_dir, boundary)
+    assert imp_miss.reused is False
+    assert imp_miss.path.is_dir()
+    assert imp_miss.validation.root == imp_miss.path.resolve()
+    assert ".tmp-ext-" not in str(imp_miss.validation.root)
+
+    imp_hit = ext_cache.import_external_validated(ext_dir, boundary)
+    assert imp_hit.reused is True
+    assert imp_hit.path == imp_miss.path
+    assert imp_hit.tree_sha256 == imp_miss.tree_sha256
+    assert imp_hit.validation.root == imp_hit.path.resolve()
+
+    ext_path, ext_sha, ext_reused = ext_cache.import_external(ext_dir, boundary)
+    assert (ext_path, ext_sha, ext_reused) == (imp_hit.path, imp_hit.tree_sha256, True)
+
+
+def test_sequential_runner_validates_once_per_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sequential AlignmentRunner.run() calls require_valid_testcase once per boundary."""
+    pkg = _make_2region_trace(tmp_path / "trace_seq_once")
+    adapter_path = _make_adapter_file(tmp_path / "adapter_seq_once.json")
+    adapter = EngineAdapter.load(adapter_path)
+
+    store = AlignmentStore.initialize(
+        tmp_path / "alignment_seq_once",
+        trace_path=tmp_path / "trace_seq_once",
+        adapter_path=adapter_path,
+        trace_metadata_digest=trace_metadata_sha256(pkg.root),
+        adapter_digest=normalized_adapter_sha256(adapter.to_dict()),
+    )
+    runner = AlignmentRunner(store, pkg, adapter)
+
+    calls = _install_validation_spy(monkeypatch)
+
+    # Cold cache (extraction): 2 boundaries -> 2 validation calls total
+    results_cold = runner.run(
+        limit=2, boundary_ids=["region:1", "region:2"], engine_revision="rev-1"
+    )
+    assert [r.status for r in results_cold] == ["pass", "pass"]
+    assert len(calls) == 2
+
+    # Warm cache (reuse): 2 boundaries -> 2 validation calls total
+    calls.clear()
+    results_warm = runner.run(
+        limit=2, boundary_ids=["region:1", "region:2"], engine_revision="rev-2"
+    )
+    assert [r.status for r in results_warm] == ["pass", "pass"]
+    assert len(calls) == 2
+
+
+def test_batched_runner_validates_once_per_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Batched AlignmentRunner.run() calls require_valid_testcase once per boundary."""
+    pkg = _make_2region_trace(tmp_path / "trace_batch_once")
+    launch_log = tmp_path / "batch_launches.log"
+    adapter_path = _make_batch_adapter_file(tmp_path / "adapter_batch_once.json", launch_log)
+    adapter = EngineAdapter.load(adapter_path)
+
+    store = AlignmentStore.initialize(
+        tmp_path / "alignment_batch_once",
+        trace_path=tmp_path / "trace_batch_once",
+        adapter_path=adapter_path,
+        trace_metadata_digest=trace_metadata_sha256(pkg.root),
+        adapter_digest=normalized_adapter_sha256(adapter.to_dict()),
+    )
+    runner = AlignmentRunner(store, pkg, adapter)
+
+    calls = _install_validation_spy(monkeypatch)
+
+    # Cold cache (extraction): 2 boundaries in 1 batch -> 2 validation calls total
+    results_cold = runner.run(
+        limit=2, boundary_ids=["region:1", "region:2"], engine_revision="rev-1"
+    )
+    assert [r.status for r in results_cold] == ["pass", "pass"]
+    assert len(calls) == 2
+    assert launch_log.read_text(encoding="utf-8").splitlines() == ["batch:2"]
+
+    # Warm cache (reuse): 2 boundaries in 1 batch -> 2 validation calls total
+    calls.clear()
+    results_warm = runner.run(
+        limit=2, boundary_ids=["region:1", "region:2"], engine_revision="rev-2"
+    )
+    assert [r.status for r in results_warm] == ["pass", "pass"]
+    assert len(calls) == 2
+    assert launch_log.read_text(encoding="utf-8").splitlines() == ["batch:2", "batch:2"]
+
+
+def test_validated_candidate_parity_and_fallback_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Threaded validation preserves exact output parity and handles fallback/error edge cases."""
+    from dataclasses import replace
+
+    from inferref.testcase.validate import (
+        TestcaseValidationError,
+        TestcaseValidationIssue,
+        TestcaseValidationResult,
+    )
+
+    pkg = _make_trace(tmp_path / "trace_parity")
+    adapter_path = _make_adapter_file(tmp_path / "adapter_parity.json")
+    adapter = EngineAdapter.load(adapter_path)
+
+    def _open_runner(name: str) -> AlignmentRunner:
+        store = AlignmentStore.initialize(
+            tmp_path / name,
+            trace_path=tmp_path / "trace_parity",
+            adapter_path=adapter_path,
+            trace_metadata_digest=trace_metadata_sha256(pkg.root),
+            adapter_digest=normalized_adapter_sha256(adapter.to_dict()),
+        )
+        return AlignmentRunner(store, pkg, adapter)
+
+    # 1. Exact parity between threaded validation and manual PreparedCandidate(validation=None)
+    runner_cached = _open_runner("session_cached")
+    prepared_cached = runner_cached._prepare_candidate("region:1", engine_revision="rev-p")
+    assert isinstance(prepared_cached, PreparedCandidate)
+    assert prepared_cached.validation is not None
+    res_cached = runner_cached._execute_prepared(prepared_cached)
+
+    runner_fallback = _open_runner("session_fallback")
+    prepared_fallback = runner_fallback._prepare_candidate("region:1", engine_revision="rev-p")
+    assert isinstance(prepared_fallback, PreparedCandidate)
+    prepared_without_val = replace(prepared_fallback, validation=None)
+
+    calls = _install_validation_spy(monkeypatch)
+    res_fallback = runner_fallback._execute_prepared(prepared_without_val)
+    assert len(calls) == 1  # execute_adapter validated on demand
+
+    assert res_cached.status == res_fallback.status == "pass"
+    assert res_cached.boundary == res_fallback.boundary
+    assert res_cached.evidence is not None and res_fallback.evidence is not None
+    assert res_cached.evidence.subject == res_fallback.evidence.subject
+    assert res_cached.evidence.fixture == res_fallback.evidence.fixture
+    assert res_cached.evidence.observations == res_fallback.evidence.observations
+    assert (
+        res_cached.evidence.provenance["testcase"]
+        == res_fallback.evidence.provenance["testcase"]
+    )
+    assert (
+        res_cached.evidence.provenance["effective_comparison_sha256"]
+        == res_fallback.evidence.provenance["effective_comparison_sha256"]
+    )
+    assert (
+        res_cached.evidence.provenance["trace_metadata_sha256"]
+        == res_fallback.evidence.provenance["trace_metadata_sha256"]
+    )
+    assert (
+        res_cached.evidence.provenance["adapter_normalized_sha256"]
+        == res_fallback.evidence.provenance["adapter_normalized_sha256"]
+    )
+
+    # 2. comparator_overrides already containing validated_testcase must not raise TypeError
+    calls.clear()
+    res_override = runner_cached._execute_prepared(
+        prepared_cached,
+        comparator_overrides={"validated_testcase": prepared_cached.validation},
+    )
+    assert res_override.status == "pass"
+    assert len(calls) == 0
+
+    # 3. Failed TestcaseValidationResult raises TestcaseValidationError via raise_for_errors()
+    bad_validation = TestcaseValidationResult(
+        root=prepared_cached.testcase_path,
+        manifest={},
+        issues=[
+            TestcaseValidationIssue(
+                severity="error",
+                code="synthetic_error",
+                message="synthetic validation failure",
+            )
+        ],
+    )
+    with pytest.raises(TestcaseValidationError, match="synthetic_error"):
+        runner_cached._capability_incompatibilities(
+            prepared_cached.boundary,
+            prepared_cached.testcase_path,
+            validation=bad_validation,
+        )
+
+    bad_prepared = replace(prepared_cached, validation=bad_validation)
+    bad_seq = runner_cached._execute_prepared(bad_prepared)
+    assert bad_seq.status == "error"
+    assert bad_seq.error_message is not None and "synthetic_error" in bad_seq.error_message
+
+    bad_batch = runner_cached._batch_item_result(
+        bad_prepared,
+        {"status": "passed", "exit_code": 0, "output_dir": str(prepared_cached.output_dir)},
+        {"manifest": "m.json", "batch_output": "b"},
+        {},
+    )
+    assert bad_batch["status"] == "error"
+    assert "synthetic_error" in bad_batch["execution"]["error"]
+
