@@ -207,13 +207,9 @@ def _require_drift_reference_files(scenario: Scenario, step: ScenarioStep) -> No
             )
 
 
-def _read_float32_state(path: Path, code: str, label: str) -> np.ndarray:
-    try:
-        view = codec.read(path)
-    except (OSError, ValueError) as exc:
-        raise ScenarioError(
-            [{"code": code, "message": f"cannot read {label}: {exc}", "where": label}]
-        ) from exc
+def _tensor_view_to_float32(
+    view: codec.TensorView, code: str, label: str
+) -> np.ndarray:
     if view.dtype == "float32":
         return np.asarray(view.data, dtype=np.float32)
     if view.dtype in ("float16", "bfloat16"):
@@ -230,6 +226,16 @@ def _read_float32_state(path: Path, code: str, label: str) -> np.ndarray:
             }
         ]
     )
+
+
+def _read_float32_state(path: Path, code: str, label: str) -> np.ndarray:
+    try:
+        view = codec.read(path)
+    except (OSError, ValueError) as exc:
+        raise ScenarioError(
+            [{"code": code, "message": f"cannot read {label}: {exc}", "where": label}]
+        ) from exc
+    return _tensor_view_to_float32(view, code, label)
 
 
 def _read_drift_state(
@@ -249,7 +255,7 @@ def _read_drift_state(
             [{"code": code, "message": f"cannot read {label}: {exc}", "where": label}]
         ) from exc
     if view.dtype in ("float32", "float16", "bfloat16"):
-        return _read_float32_state(path, code, label)
+        return _tensor_view_to_float32(view, code, label)
 
     from inferref.quantization.reference import dequantize
     from inferref.quantization.spec import QuantizationError, QuantizationSpec
@@ -479,7 +485,7 @@ def _run_step(
 
     try:
         _patch_bound_inputs(step, effective, run_root, state_slots)
-        require_valid_testcase(effective)
+        validated = require_valid_testcase(effective)
     except ScenarioError as exc:
         code = exc.issues[0]["code"] if exc.issues else "scenario_invalid_manifest"
         return _scenario_error_step(step, code, str(exc))
@@ -499,6 +505,7 @@ def _run_step(
         ignore_stride=ignore_stride,
         strict_layout=strict_layout,
         first_failure=first_failure,
+        validated_testcase=validated,
     )
 
     status = _adapter_status(result["status"])
@@ -523,6 +530,7 @@ def _run_step(
         policy=policy,
         ignore_stride=ignore_stride,
         strict_layout=strict_layout,
+        manifest=validated.manifest,
     )
     if bindings_error is not None:
         code = (
@@ -635,16 +643,23 @@ def _apply_output_bindings(
     policy: TolerancePolicy,
     ignore_stride: bool,
     strict_layout: bool,
+    manifest: dict[str, Any] | None = None,
 ) -> tuple[str, str | None]:
     """Propagate step outputs into state slots and scenario outputs."""
 
     state_status = "not_applicable" if state_mode == "reference" else "not_compared"
-    manifest = json.loads((effective / "testcase.json").read_text(encoding="utf-8"))
+    if manifest is None:
+        manifest = json.loads((effective / "testcase.json").read_text(encoding="utf-8"))
     output_records = {
         item["name"]: item
         for item in manifest.get("outputs", [])
         if isinstance(item, dict)
     }
+    manifest_outputs = (
+        _load_engine_output_index(engine_output_dir)
+        if engine_output_dir is not None and step.output_bindings
+        else None
+    )
     for role, reference in step.output_bindings.items():
         prefix, name = split_reference(reference)
         reference_file = resolve_contained_path(
@@ -654,7 +669,12 @@ def _apply_output_bindings(
         )
         record = output_records.get(role, {})
         engine_file = (
-            _find_engine_output(engine_output_dir, role, record.get("value_id"))
+            _find_engine_output(
+                engine_output_dir,
+                role,
+                record.get("value_id"),
+                manifest_outputs=manifest_outputs,
+            )
             if engine_output_dir is not None
             else None
         )
@@ -719,32 +739,53 @@ def _apply_output_bindings(
     return state_status, None
 
 
+def _load_engine_output_index(engine_dir: Path) -> dict[str, str]:
+    """Parse engine_dir/manifest.json once and map output name to its first string payload."""
+
+    manifest_path = engine_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return {}
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(manifest, dict):
+        return {}
+    outputs = manifest.get("outputs", [])
+    if not isinstance(outputs, list):
+        return {}
+    index: dict[str, str] = {}
+    for entry in outputs:
+        if not isinstance(entry, dict):
+            continue
+        entry_name = entry.get("name")
+        payload = entry.get("payload")
+        if isinstance(entry_name, str) and isinstance(payload, str):
+            index.setdefault(entry_name, payload)
+    return index
+
+
 def _find_engine_output(
-    engine_dir: Path, name: str, value_id: Any
+    engine_dir: Path,
+    name: str,
+    value_id: Any,
+    *,
+    manifest_outputs: dict[str, str] | None = None,
 ) -> Path | None:
     """Locate one engine-produced tensor using the same conventions as comparison."""
 
-    manifest_path = engine_dir / "manifest.json"
-    if manifest_path.is_file():
+    if manifest_outputs is None:
+        manifest_outputs = _load_engine_output_index(engine_dir)
+    payload = manifest_outputs.get(name)
+    if payload is not None:
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            manifest = None
-        if isinstance(manifest, dict):
-            for entry in manifest.get("outputs", []):
-                if (
-                    isinstance(entry, dict)
-                    and entry.get("name") == name
-                    and isinstance(entry.get("payload"), str)
-                ):
-                    try:
-                        return resolve_contained_path(
-                            engine_dir,
-                            entry["payload"],
-                            kind=f"engine output {name!r}",
-                        )
-                    except PathBoundaryError:
-                        return None
+            return resolve_contained_path(
+                engine_dir,
+                payload,
+                kind=f"engine output {name!r}",
+            )
+        except PathBoundaryError:
+            return None
     candidates = [f"{name}.irtensor", f"outputs/{name}.irtensor"]
     if value_id is not None:
         candidates += [
