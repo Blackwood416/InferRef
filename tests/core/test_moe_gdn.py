@@ -540,6 +540,318 @@ def test_compare_per_output_dispatches_topk_index_set(tmp_path: Path) -> None:
     assert duplicate_routing["unexpected_indices"] == []
 
 
+def _lexsort_moe_oracle(
+    hidden_states: np.ndarray,
+    router_logits: np.ndarray,
+    top_k: int,
+    norm_topk_prob: bool,
+    expert_outputs: np.ndarray,
+) -> dict[str, np.ndarray]:
+    logits32 = np.asarray(router_logits, dtype=np.float32)
+    experts32 = np.asarray(expert_outputs, dtype=np.float32)
+    tokens, experts_count = logits32.shape
+    hidden_size = hidden_states.shape[1]
+    indices = np.empty((tokens, top_k), dtype=np.int32)
+    for token in range(tokens):
+        order = np.lexsort(
+            (np.arange(experts_count, dtype=np.int64), -logits32[token])
+        )
+        indices[token] = order[:top_k].astype(np.int32)
+    row_max = np.max(logits32, axis=1, keepdims=True)
+    exponentials = np.exp(logits32 - row_max).astype(np.float32)
+    denominator = np.sum(exponentials, axis=1, keepdims=True, dtype=np.float32)
+    probabilities = (exponentials / denominator).astype(np.float32)
+    weights = np.take_along_axis(probabilities, indices, axis=1).astype(np.float32)
+    if norm_topk_prob:
+        weights = renormalize_topk_weights(weights)
+    combined = np.zeros((tokens, hidden_size), dtype=np.float32)
+    for slot in range(top_k):
+        contribution = (
+            weights[:, slot : slot + 1].astype(np.float32)
+            * experts32[:, slot, :].astype(np.float32)
+        ).astype(np.float32)
+        combined = (combined + contribution).astype(np.float32)
+    return {
+        "output": combined.astype(np.float32),
+        "topk_indices": indices,
+        "topk_weights": weights.astype(np.float32),
+    }
+
+
+def _python_comparator_oracle(
+    ref_data: np.ndarray,
+    act_data: np.ndarray,
+    logits: np.ndarray | None,
+    *,
+    near_tie_margin: float = 0.01,
+) -> dict[str, Any]:
+    tokens = int(ref_data.shape[0])
+    diagnostics: list[dict[str, Any]] = []
+    first_failure: dict[str, Any] | None = None
+    order_changed_tokens: list[int] = []
+    near_tie_flips = 0
+    gross_flips = 0
+    for token in range(tokens):
+        ref_row = [int(value) for value in ref_data[token]]
+        act_row = [int(value) for value in act_data[token]]
+        ref_set = set(ref_row)
+        act_set = set(act_row)
+        if ref_set == act_set:
+            if ref_row != act_row:
+                order_changed_tokens.append(token)
+            continue
+        missing = sorted(ref_set - act_set)
+        unexpected = sorted(act_set - ref_set)
+        margin: float | None = None
+        if (
+            logits is not None
+            and missing
+            and unexpected
+            and logits.shape[1] > 0
+            and all(
+                0 <= index < logits.shape[1]
+                for index in [*missing, *unexpected]
+            )
+        ):
+            largest_unexpected = np.max(logits[token, unexpected])
+            smallest_missing = np.min(logits[token, missing])
+            diff = np.float32(largest_unexpected) - np.float32(smallest_missing)
+            margin = float(np.float32(np.abs(diff)))
+        classification = (
+            "near_tie"
+            if margin is not None and margin < near_tie_margin
+            else "gross"
+        )
+        if classification == "near_tie":
+            near_tie_flips += 1
+        else:
+            gross_flips += 1
+        message = (
+            f"routing_flip at token {token}: missing_indices={missing}, "
+            f"unexpected_indices={unexpected}, logit_margin={margin!r}, "
+            f"classification={classification}"
+        )
+        diagnostic = {
+            "output": "topk_indices",
+            "code": "routing_flip",
+            "token": token,
+            "missing_indices": missing,
+            "unexpected_indices": unexpected,
+            "logit_margin": margin,
+            "classification": classification,
+            "message": message,
+        }
+        diagnostics.append(diagnostic)
+        if first_failure is None:
+            first_failure = dict(diagnostic)
+    return {
+        "status": "pass" if not diagnostics else "fail",
+        "metrics": {
+            "tokens_compared": tokens,
+            "order_changed_tokens": order_changed_tokens,
+            "order_changed_count": len(order_changed_tokens),
+            "routing_flip_count": len(diagnostics),
+            "near_tie_flip_count": near_tie_flips,
+            "gross_flip_count": gross_flips,
+            "evidence": {"order_changed_tokens": order_changed_tokens},
+        },
+        "diagnostics": diagnostics,
+        "first_failure": first_failure,
+    }
+
+
+@pytest.mark.parametrize("norm_topk_prob", [False, True])
+def test_moe_reference_vectorized_matches_lexsort_oracle_on_edge_cases(
+    norm_topk_prob: bool,
+) -> None:
+    logits = np.array(
+        [
+            # Exact ties across all experts
+            [1.5, 1.5, 1.5, 1.5, 1.5, 1.5],
+            # Signed zeros: -0.0 and +0.0 must tie-break by lower index
+            [-0.0, 0.0, -0.0, 0.0, -1.0, -2.0],
+            [0.0, -0.0, 0.0, -0.0, 0.0, -0.0],
+            # +inf and -inf with ties
+            [np.inf, 1.0, np.inf, -np.inf, -np.inf, 0.0],
+            [-np.inf, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf],
+            # NaNs mixed with finite values and multiple NaNs
+            [np.nan, 2.0, np.nan, 2.0, -np.inf, np.inf],
+            [np.nan, np.nan, np.nan, np.nan, np.nan, np.nan],
+            # Negative values and close ties
+            [-3.0, -1.0, -1.0, -2.0, -1.0, -4.0],
+        ],
+        dtype=np.float32,
+    )
+    rng = np.random.default_rng(12345)
+    random_logits = rng.standard_normal((16, 6), dtype=np.float32)
+    all_logits = np.concatenate([logits, random_logits], axis=0)
+    tokens = all_logits.shape[0]
+    top_k = 4
+    hidden_size = 5
+    hidden = rng.standard_normal((tokens, hidden_size), dtype=np.float32)
+    experts = rng.standard_normal((tokens, top_k, hidden_size), dtype=np.float32)
+
+    actual = moe_topk_route_combine_reference(
+        hidden,
+        all_logits,
+        np.array([top_k], dtype=np.int32),
+        np.array([norm_topk_prob], dtype=np.bool_),
+        experts,
+    )
+    expected = _lexsort_moe_oracle(
+        hidden, all_logits, top_k, norm_topk_prob, experts
+    )
+
+    np.testing.assert_array_equal(actual["topk_indices"], expected["topk_indices"])
+    np.testing.assert_array_equal(actual["topk_weights"], expected["topk_weights"])
+    np.testing.assert_array_equal(actual["output"], expected["output"])
+
+
+@pytest.mark.parametrize(
+    "case_name",
+    [
+        "exact_match",
+        "order_only",
+        "sparse_flips",
+        "dense_flips",
+        "duplicate_indices",
+    ],
+)
+def test_comparator_vectorized_parity_against_python_oracle(
+    tmp_path: Path, case_name: str
+) -> None:
+    rng = np.random.default_rng(7)
+    tokens, k_count, experts = 32, 4, 16
+    logits = rng.standard_normal((tokens, experts), dtype=np.float32)
+    ref_idx = np.argsort(-logits, axis=1, kind="stable")[:, :k_count].astype(
+        np.int32
+    )
+
+    if case_name == "exact_match":
+        act_idx = ref_idx.copy()
+    elif case_name == "order_only":
+        act_idx = ref_idx.copy()
+        act_idx[::2] = act_idx[::2, ::-1]
+        act_idx[1::4] = np.roll(act_idx[1::4], 1, axis=1)
+    elif case_name == "sparse_flips":
+        act_idx = ref_idx.copy()
+        # Token 3: near-tie flip
+        logits[3] = np.linspace(0.0, 1.0, experts, dtype=np.float32)
+        logits[3, 0] = 5.0
+        logits[3, 1] = 4.0
+        logits[3, 2] = 3.0
+        logits[3, 3] = 2.004
+        logits[3, 4] = 2.0
+        ref_idx[3] = np.array([0, 1, 2, 3], dtype=np.int32)
+        act_idx[3] = np.array([0, 1, 2, 4], dtype=np.int32)
+        # Token 17: gross flip
+        act_idx[17, -1] = (act_idx[17, -1] + 5) % experts
+        # Token 25: order-only change
+        act_idx[25] = ref_idx[25, ::-1]
+    elif case_name == "dense_flips":
+        act_idx = (ref_idx + 1) % experts
+    else:  # duplicate_indices
+        ref_idx = np.array(
+            [
+                [1, 1, 2, 3],  # exact match with duplicate
+                [1, 1, 2, 3],  # equal set, different multiplicity -> order_changed
+                [1, 2, 2, 3],  # equal set, different multiplicity -> order_changed
+                [1, 1, 2, 2],  # routing flip with duplicates
+                [0, 1, 2, 3],  # candidate has duplicates -> routing flip
+                [0, 0, 0, 0],  # exact match all identical
+                [2, 2, 1, 1],  # equal set reordered -> order_changed
+                [3, 2, 1, 0],  # non-dup order-only
+            ],
+            dtype=np.int32,
+        )
+        act_idx = np.array(
+            [
+                [1, 1, 2, 3],
+                [1, 2, 2, 3],
+                [3, 2, 1, 1],
+                [1, 1, 2, 4],
+                [0, 1, 2, 2],
+                [0, 0, 0, 0],
+                [1, 2, 1, 2],
+                [0, 1, 2, 3],
+            ],
+            dtype=np.int32,
+        )
+        logits = logits[: ref_idx.shape[0]]
+
+    comp = TopKIndexSetComparator()
+    reference = _artifact_set(tmp_path / case_name / "ref", ref_idx, logits=logits)
+    actual = _artifact_set(tmp_path / case_name / "act", act_idx, logits=logits)
+    result = comp.compare(reference, actual, config={"near_tie_margin": 0.01})
+    expected = _python_comparator_oracle(
+        ref_idx, act_idx, logits, near_tie_margin=0.01
+    )
+
+    assert result.status == expected["status"]
+    assert result.metrics == expected["metrics"]
+    assert result.diagnostics == expected["diagnostics"]
+    assert result.first_failure == expected["first_failure"]
+
+
+def test_comparator_preserves_ascending_token_order_when_interleaved(
+    tmp_path: Path,
+) -> None:
+    # Interleave:
+    # token 0: exact match
+    # token 1: non-dup order-only change
+    # token 2: duplicate-index routing flip (first_failure)
+    # token 3: duplicate-index order-only change ([1, 1, 2] == [1, 2, 2] as set)
+    # token 4: non-dup order-only change
+    # token 5: non-dup routing flip
+    # token 6: duplicate-index order-only change
+    # token 7: non-dup order-only change
+    ref_idx = np.array(
+        [
+            [0, 1, 2],
+            [0, 1, 2],
+            [1, 1, 2],
+            [1, 1, 2],
+            [2, 3, 4],
+            [0, 1, 2],
+            [3, 4, 4],
+            [4, 5, 6],
+        ],
+        dtype=np.int32,
+    )
+    act_idx = np.array(
+        [
+            [0, 1, 2],
+            [2, 1, 0],
+            [1, 1, 3],
+            [1, 2, 2],
+            [4, 2, 3],
+            [0, 1, 5],
+            [4, 3, 3],
+            [6, 5, 4],
+        ],
+        dtype=np.int32,
+    )
+    logits = np.arange(ref_idx.shape[0] * 8, dtype=np.float32).reshape(
+        ref_idx.shape[0], 8
+    )
+
+    comp = TopKIndexSetComparator()
+    reference = _artifact_set(tmp_path / "ref", ref_idx, logits=logits)
+    actual = _artifact_set(tmp_path / "act", act_idx, logits=logits)
+    result = comp.compare(reference, actual)
+    expected = _python_comparator_oracle(ref_idx, act_idx, logits)
+
+    assert result.metrics["order_changed_tokens"] == [1, 3, 4, 6, 7]
+    assert result.metrics["evidence"]["order_changed_tokens"] == [1, 3, 4, 6, 7]
+    assert [diag["token"] for diag in result.diagnostics] == [2, 5]
+    assert result.first_failure is not None
+    assert result.first_failure["token"] == 2
+    assert result.status == expected["status"]
+    assert result.metrics == expected["metrics"]
+    assert result.diagnostics == expected["diagnostics"]
+    assert result.first_failure == expected["first_failure"]
+
+
 # -- Gated DeltaNet reference and injected bugs -----------------------------
 
 
