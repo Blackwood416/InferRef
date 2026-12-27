@@ -3849,6 +3849,346 @@ void TestHoistedGranularityLayouts()
     }
 }
 
+void TestStreamingDequantizationEdgeCases()
+{
+    std::printf("streaming dequantizer edge cases: unaligned packed spans, "
+                "partial NF4/LUT tails, symmetric affine, empty tensors\n");
+
+    // 1. Unaligned packed 4-bit per_group boundaries (odd group_size=3,
+    //    odd row length=5 -> spans [0,3), [3,5), [5,8), [8,10)).
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "affine-int4/v1";
+        spec.storage_dtype = "int4";
+        spec.logical_shape = {2, 5};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = true;
+        spec.zero_point_value_id = 11;
+        spec.granularity = "per_group";
+        spec.has_axis = true;
+        spec.axis = 1;
+        spec.has_group_size = true;
+        spec.group_size = 3;
+
+        const std::vector<int> code_vals = {-8, -5, -1, 0, 7, 6, -3, 2, -7, 4};
+        const inferref::IRTensor codes =
+            MakePacked4(inferref::DataType::kInt4, {2, 5}, code_vals);
+        const std::vector<float> scales = {0.5f, 0.25f, 1.5f, 0.125f};
+        const std::vector<int> zeros = {-2, 1, 0, -4};
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({2, 2}, scales);
+        params[11] = MakeInt8({2, 2}, zeros);
+
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        std::vector<std::uint32_t> expected(10);
+        for (int r = 0; r < 2; ++r)
+        {
+            for (int c = 0; c < 5; ++c)
+            {
+                const std::size_t flat = static_cast<std::size_t>(r * 5 + c);
+                const std::size_t pidx = static_cast<std::size_t>(r * 2 + (c / 3));
+                expected[flat] = FloatBits(
+                    (static_cast<float>(code_vals[flat]) -
+                     static_cast<float>(zeros[pidx])) *
+                    scales[pidx]);
+            }
+        }
+        Check(BitsEqual(actual, expected),
+              "streaming int4 unaligned per_group boundaries bit parity");
+    }
+
+    // 2. Unaligned packed 4-bit per_group with non-innermost axis (span=1 at
+    //    every odd/even nibble boundary): shape {2, 3, 3}, axis=1, group_size=2.
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "affine-uint4/v1";
+        spec.storage_dtype = "uint4";
+        spec.logical_shape = {2, 3, 3};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = false;
+        spec.granularity = "per_group";
+        spec.has_axis = true;
+        spec.axis = 1;
+        spec.has_group_size = true;
+        spec.group_size = 2;
+
+        std::vector<int> code_vals(18);
+        for (int i = 0; i < 18; ++i)
+            code_vals[static_cast<std::size_t>(i)] = (i * 5 + 3) & 0x0F;
+        const inferref::IRTensor codes =
+            MakePacked4(inferref::DataType::kUInt4, {2, 3, 3}, code_vals);
+        std::vector<float> scales(12);
+        for (int i = 0; i < 12; ++i)
+            scales[static_cast<std::size_t>(i)] = 0.25f * static_cast<float>(i + 1);
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({2, 2, 3}, scales);
+
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        std::vector<std::uint32_t> expected(18);
+        for (int o = 0; o < 2; ++o)
+        {
+            for (int a = 0; a < 3; ++a)
+            {
+                for (int inn = 0; inn < 3; ++inn)
+                {
+                    const std::size_t flat =
+                        static_cast<std::size_t>((o * 3 + a) * 3 + inn);
+                    const std::size_t pidx =
+                        static_cast<std::size_t>((o * 2 + (a / 2)) * 3 + inn);
+                    expected[flat] = FloatBits(
+                        static_cast<float>(code_vals[flat]) * scales[pidx]);
+                }
+            }
+        }
+        Check(BitsEqual(actual, expected),
+              "streaming symmetric uint4 non-innermost per_group bit parity");
+    }
+
+    // 3. Partial NF4 tail block with unaligned odd group_size=5 on 13 elements.
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "nf4/v1";
+        spec.storage_dtype = "uint4";
+        spec.logical_shape = {13};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = false;
+        spec.has_codebook = true;
+        spec.codebook_value_id = 12;
+        spec.codebook = "bitsandbytes-nf4/v1";
+        spec.granularity = "per_block";
+        spec.has_group_size = true;
+        spec.group_size = 5;
+
+        const std::vector<int> code_vals = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15};
+        const inferref::IRTensor codes =
+            MakePacked4(inferref::DataType::kUInt4, {13}, code_vals);
+        const std::vector<float> scales = {0.5f, 1.25f, 0.0f};
+        const inferref::IRTensor codebook = MakeNf4Codebook();
+        const std::vector<float> book = codebook.AsFloat32();
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({3}, scales);
+        params[12] = codebook;
+
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        std::vector<std::uint32_t> expected(13);
+        for (std::size_t i = 0; i < 13; ++i)
+        {
+            expected[i] = FloatBits(
+                book[static_cast<std::size_t>(code_vals[i])] * scales[i / 5]);
+        }
+        Check(BitsEqual(actual, expected),
+              "streaming NF4 unaligned partial tail block bit parity");
+    }
+
+    // 4. Partial LUT-Q2 tail block with unaligned group_size=3 on 11 elements
+    //    (crosses 2-bit byte boundaries at indices 3, 6, 9 with tail of 2).
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "lut-q2/v1";
+        spec.storage_dtype = "uint2";
+        spec.logical_shape = {11};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = false;
+        spec.has_codebook = true;
+        spec.codebook_value_id = 12;
+        spec.codebook = "custom/v1";
+        spec.granularity = "per_block";
+        spec.has_group_size = true;
+        spec.group_size = 3;
+
+        const std::vector<int> code_vals = {0, 1, 2, 3, 2, 1, 0, 3, 1, 2, 0};
+        const inferref::IRTensor codes =
+            MakePacked2(inferref::DataType::kUInt2, {11}, code_vals);
+        const std::vector<float> scales = {0.5f, -1.0f, 2.0f, 0.25f};
+        const std::vector<float> book = {-1.5f, -0.25f, 0.75f, 2.5f};
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({4}, scales);
+        params[12] = MakeFloat32({4}, book);
+
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        std::vector<std::uint32_t> expected(11);
+        for (std::size_t i = 0; i < 11; ++i)
+        {
+            expected[i] = FloatBits(
+                book[static_cast<std::size_t>(code_vals[i])] * scales[i / 3]);
+        }
+        Check(BitsEqual(actual, expected),
+              "streaming LUT-Q2 unaligned partial tail block bit parity");
+    }
+
+    // 5. Partial LUT-Q4 tail block with unaligned group_size=5 on 9 elements.
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "lut-q4/v1";
+        spec.storage_dtype = "uint4";
+        spec.logical_shape = {3, 3};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = false;
+        spec.has_codebook = true;
+        spec.codebook_value_id = 12;
+        spec.codebook = "custom/v1";
+        spec.granularity = "per_group";
+        spec.has_group_size = true;
+        spec.group_size = 5;
+
+        const std::vector<int> code_vals = {0, 3, 7, 11, 15, 2, 6, 10, 14};
+        const inferref::IRTensor codes =
+            MakePacked4(inferref::DataType::kUInt4, {3, 3}, code_vals);
+        const std::vector<float> scales = {0.75f, -0.5f};
+        std::vector<float> book(16);
+        for (int i = 0; i < 16; ++i)
+            book[static_cast<std::size_t>(i)] = static_cast<float>(i - 8) * 0.125f;
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({2}, scales);
+        params[12] = MakeFloat32({16}, book);
+
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        std::vector<std::uint32_t> expected(9);
+        for (std::size_t i = 0; i < 9; ++i)
+        {
+            expected[i] = FloatBits(
+                book[static_cast<std::size_t>(code_vals[i])] * scales[i / 5]);
+        }
+        Check(BitsEqual(actual, expected),
+              "streaming LUT-Q4 unaligned partial tail block bit parity");
+    }
+
+    // 6. Symmetric affine-int8 per_tensor and per_axis without zero points.
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "affine-int8/v1";
+        spec.storage_dtype = "int8";
+        spec.logical_shape = {2, 3};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = false;
+        spec.granularity = "per_axis";
+        spec.has_axis = true;
+        spec.axis = 0;
+
+        const std::vector<int> code_vals = {-128, -1, 0, 1, 42, 127};
+        const inferref::IRTensor codes = MakeInt8({2, 3}, code_vals);
+        const std::vector<float> scales = {0.5f, 0.25f};
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({2}, scales);
+
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        std::vector<std::uint32_t> expected(6);
+        for (int r = 0; r < 2; ++r)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                const std::size_t flat = static_cast<std::size_t>(r * 3 + c);
+                expected[flat] = FloatBits(
+                    static_cast<float>(code_vals[flat]) *
+                    scales[static_cast<std::size_t>(r)]);
+            }
+        }
+        Check(BitsEqual(actual, expected),
+              "streaming symmetric affine-int8 per_axis without zero point");
+    }
+
+    // 7. Zero-element tensors for affine, NF4, and LUT.
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "affine-int4/v1";
+        spec.storage_dtype = "int4";
+        spec.logical_shape = {0, 4};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = false;
+        spec.granularity = "per_tensor";
+
+        const inferref::IRTensor codes =
+            MakePacked4(inferref::DataType::kInt4, {0, 4}, {});
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({}, {0.5f});
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        Check(actual.empty(), "zero-element symmetric affine-int4 returns empty");
+    }
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "nf4/v1";
+        spec.storage_dtype = "uint4";
+        spec.logical_shape = {0};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = false;
+        spec.has_codebook = true;
+        spec.codebook_value_id = 12;
+        spec.codebook = "bitsandbytes-nf4/v1";
+        spec.granularity = "per_block";
+        spec.has_group_size = true;
+        spec.group_size = 4;
+
+        const inferref::IRTensor codes =
+            MakePacked4(inferref::DataType::kUInt4, {0}, {});
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({0}, {});
+        params[12] = MakeNf4Codebook();
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        Check(actual.empty(), "zero-element NF4 returns empty");
+    }
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "lut-q2/v1";
+        spec.storage_dtype = "uint2";
+        spec.logical_shape = {0};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = false;
+        spec.has_codebook = true;
+        spec.codebook_value_id = 12;
+        spec.codebook = "custom/v1";
+        spec.granularity = "per_block";
+        spec.has_group_size = true;
+        spec.group_size = 4;
+
+        const inferref::IRTensor codes =
+            MakePacked2(inferref::DataType::kUInt2, {0}, {});
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({0}, {});
+        params[12] = MakeFloat32({4}, {-1.0f, 0.0f, 0.5f, 1.0f});
+        const std::vector<float> actual =
+            inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        Check(actual.empty(), "zero-element LUT-Q2 returns empty");
+    }
+
+    // 8. Float32 parameter payload size mismatch is rejected before TypedData.
+    {
+        inferref::QuantizationSpec spec;
+        spec.scheme = "affine-int8/v1";
+        spec.storage_dtype = "int8";
+        spec.logical_shape = {2, 2};
+        spec.scale_value_id = 10;
+        spec.has_zero_point = false;
+        spec.granularity = "per_tensor";
+
+        const inferref::IRTensor codes = MakeInt8({2, 2}, {1, 2, 3, 4});
+        inferref::IRTensor bad_scale = MakeFloat32({}, {0.5f});
+        bad_scale.data.resize(2);  // truncated float32 scalar
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = bad_scale;
+
+        bool rejected = false;
+        try
+        {
+            (void)inferref::DequantizeQuantizationFloat32(spec, codes, params);
+        }
+        catch (const inferref::QuantizationError &error)
+        {
+            rejected = std::string(error.what()).find("payload size mismatch") !=
+                       std::string::npos;
+        }
+        Check(rejected,
+              "truncated float32 scale payload rejected before TypedData");
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -3875,6 +4215,7 @@ int main(int argc, char **argv)
         TestMlxMicroscalingFailClosed(base);
         TestFailClosedRules(base);
         TestHoistedGranularityLayouts();
+        TestStreamingDequantizationEdgeCases();
         if (argc > 1)
             TestGoldenDirectory(argv[1]);
     }
