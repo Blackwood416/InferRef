@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from inferref.compare.layout import LayoutDiff, diff_layout
-from inferref.compare.metrics import Metrics, compute_metrics
+from inferref.compare.metrics import Metrics, _compute_metrics_with_details
 from inferref.compare.tolerance import DEFAULT_TOLERANCES, TolerancePolicy
 from inferref.comparison.keys import clean_custom_config
 from inferref.ir.package import TracePackage
@@ -213,9 +213,12 @@ def compare_tensors(
             rtol=rtol,
         )
 
-    metrics = compute_metrics(
-        reference.as_comparable(), actual.as_comparable(), atol=atol, rtol=rtol
+    ref_comparable = reference.as_comparable()
+    act_comparable = actual.as_comparable()
+    computed = _compute_metrics_with_details(
+        ref_comparable, act_comparable, atol=atol, rtol=rtol
     )
+    metrics = computed.metrics
     values_ok = metrics.mismatch_count == 0
     layout_ok = not layout.any_mismatch
 
@@ -238,14 +241,30 @@ def compare_tensors(
 
     diagnostics: list[dict[str, Any]] = []
     if not values_ok:
-        from inferref.compare.diagnostics import classify_failure
+        from inferref.compare.diagnostics import _DiagnosticContext, classify_failure
 
+        diag_context: _DiagnosticContext | None = None
+        if computed.reference_f64 is not None and computed.actual_f64 is not None:
+            diag_context = _DiagnosticContext.from_precomputed(
+                computed.reference_f64,
+                computed.actual_f64,
+                atol=atol,
+                rtol=rtol,
+                mismatch=computed.mismatch,
+                mismatch_count=metrics.mismatch_count,
+                first_mismatch=computed.first_mismatch_flat_index,
+                reference_finite=computed.reference_finite,
+                actual_finite=computed.actual_finite,
+                all_finite=computed.all_finite,
+                abs_reference=computed.abs_reference,
+            )
         try:
             diagnostics = classify_failure(
-                reference,
-                actual,
+                ref_comparable,
+                act_comparable,
                 group_size=group_size,
                 tolerance={"atol": atol, "rtol": rtol},
+                _context=diag_context,
             )
         except ValueError:
             diagnostics = []

@@ -84,6 +84,21 @@ class Metrics:
         return out
 
 
+@dataclass
+class _ComputedMetrics:
+    """Internal result bundle returning metrics plus reusable comparison arrays."""
+
+    metrics: Metrics
+    reference_f64: np.ndarray | None = None
+    actual_f64: np.ndarray | None = None
+    reference_finite: np.ndarray | None = None
+    actual_finite: np.ndarray | None = None
+    all_finite: bool | None = None
+    mismatch: np.ndarray | None = None
+    first_mismatch_flat_index: int | None = None
+    abs_reference: np.ndarray | None = None
+
+
 def compute_metrics(
     reference: np.ndarray,
     actual: np.ndarray,
@@ -97,6 +112,20 @@ def compute_metrics(
     ``atol``/``rtol`` follow the ``numpy.isclose`` convention:
     ``|a - r| <= atol + rtol * |r|``.
     """
+    return _compute_metrics_with_details(
+        reference, actual, atol=atol, rtol=rtol, equal_nan=equal_nan
+    ).metrics
+
+
+def _compute_metrics_with_details(
+    reference: np.ndarray,
+    actual: np.ndarray,
+    *,
+    atol: float = 0.0,
+    rtol: float = 0.0,
+    equal_nan: bool = True,
+) -> _ComputedMetrics:
+    """Compare two same-shaped arrays and return metrics plus reusable intermediates."""
     ref = np.asarray(reference)
     act = np.asarray(actual)
     if ref.shape != act.shape:
@@ -105,7 +134,7 @@ def compute_metrics(
     metrics = Metrics(element_count=int(ref.size))
     if ref.size == 0:
         metrics.exact_match = True
-        return metrics
+        return _ComputedMetrics(metrics=metrics)
 
     is_complex = np.iscomplexobj(ref) or np.iscomplexobj(act)
     target_dtype = np.complex128 if is_complex else np.float64
@@ -118,7 +147,14 @@ def compute_metrics(
         if np.array_equal(ref_f, act_f):
             metrics.exact_match = True
             metrics.cosine_similarity = 1.0
-            return metrics
+            return _ComputedMetrics(
+                metrics=metrics,
+                reference_f64=None if is_complex else ref_f,
+                actual_f64=None if is_complex else act_f,
+                reference_finite=ref_finite,
+                actual_finite=act_finite,
+                all_finite=True,
+            )
 
         if is_complex or ref_f.ndim == 0:
             diff = np.abs(act_f - ref_f)
@@ -141,7 +177,17 @@ def compute_metrics(
             tol += atol
             mismatches = ~(diff <= tol)
         _record_mismatches(metrics, mismatches, ref_f, act_f)
-        return metrics
+        return _ComputedMetrics(
+            metrics=metrics,
+            reference_f64=None if is_complex else ref_f,
+            actual_f64=None if is_complex else act_f,
+            reference_finite=ref_finite,
+            actual_finite=act_finite,
+            all_finite=True,
+            mismatch=mismatches,
+            first_mismatch_flat_index=metrics.first_mismatch_flat_index,
+            abs_reference=None if is_complex else denom,
+        )
 
     ref_nonfinite = ref_f[~ref_finite]
     act_nonfinite = act_f[~act_finite]
@@ -183,8 +229,18 @@ def compute_metrics(
     else:
         metrics.cosine_similarity = 1.0 if metrics.exact_match else 0.0
 
-    _record_mismatches(metrics, ~within, ref_f, act_f)
-    return metrics
+    mismatches = ~within
+    _record_mismatches(metrics, mismatches, ref_f, act_f)
+    return _ComputedMetrics(
+        metrics=metrics,
+        reference_f64=None if is_complex else ref_f,
+        actual_f64=None if is_complex else act_f,
+        reference_finite=ref_finite,
+        actual_finite=act_finite,
+        all_finite=False,
+        mismatch=mismatches,
+        first_mismatch_flat_index=metrics.first_mismatch_flat_index,
+    )
 
 
 def _record_mismatches(

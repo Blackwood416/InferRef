@@ -1062,3 +1062,220 @@ def test_detect_sign_inversion_equivalence_against_baseline() -> None:
         assert got == expected, f"Mismatch on case {name}: {got} != {expected}"
 
 
+def test_compare_tensors_and_standalone_classify_failure_parity() -> None:
+    policy = TolerancePolicy()
+    atol, rtol = policy.for_dtype("float32")
+    rng = np.random.default_rng(42)
+
+    ref_2d = rng.uniform(0.5, 2.0, size=(16, 16)).astype(np.float32)
+
+    # 1. Finite dense noise
+    act_noise = ref_2d + rng.normal(0.0, 0.15, size=ref_2d.shape).astype(np.float32)
+
+    # 2. Non-finite (NaN, +Inf, -Inf) including large ref where actual is NaN
+    ref_nf = ref_2d.copy()
+    act_nf = (ref_2d * 1.5).astype(np.float32)
+    ref_nf[0, 0] = 1e6
+    act_nf[0, 0] = np.nan
+    act_nf[1, 2] = np.inf
+    act_nf[3, 4] = -np.inf
+    ref_nf[5, 6] = np.inf
+
+    # 3. Periodic group boundary
+    mult = (
+        np.where((np.arange(ref_2d.size) // 4) % 2 == 0, 2.0, 0.5)
+        .astype(np.float32)
+        .reshape(ref_2d.shape)
+    )
+    act_periodic = ref_2d * mult
+
+    # 4. Sign inversion (negative correlation, half flip, alternating flip)
+    act_neg = -ref_2d
+    half_mask = np.where(np.arange(16) < 8, 1.0, -1.0).astype(np.float32)
+    act_half = ref_2d * half_mask
+    alt_mask = np.where(np.arange(16) % 2 == 0, 1.0, -1.0).astype(np.float32)
+    act_alt = ref_2d * alt_mask
+
+    # 5. Single-slice localized
+    act_slice = ref_2d.copy()
+    act_slice[3, :] += 5.0
+
+    # 6. Tail-padding only
+    act_tail = ref_2d.copy()
+    act_tail.reshape(-1)[-3:] += 2.5
+
+    # 7. Uniform-scale drift
+    act_scale = (ref_2d * 1.25).astype(np.float32)
+
+    # 8. 1D array
+    ref_1d = np.arange(1.0, 65.0, dtype=np.float32)
+    act_1d = ref_1d * np.where((np.arange(64) // 4) % 2 == 0, 1.5, 0.75).astype(
+        np.float32
+    )
+
+    # 9. Zero-sized array
+    ref_empty = np.empty((0, 4), dtype=np.float32)
+    act_empty = np.empty((0, 4), dtype=np.float32)
+
+    cases: list[tuple[str, np.ndarray, np.ndarray, int | None]] = [
+        ("finite_noise", ref_2d, act_noise, 4),
+        ("nonfinite_mixed", ref_nf, act_nf, 4),
+        ("periodic_group", ref_2d, act_periodic, 4),
+        ("sign_neg", ref_2d, act_neg, None),
+        ("sign_half", ref_2d, act_half, None),
+        ("sign_alt", ref_2d, act_alt, None),
+        ("single_slice", ref_2d, act_slice, 4),
+        ("tail_padding", ref_2d, act_tail, 4),
+        ("uniform_scale", ref_2d, act_scale, 4),
+        ("1d_periodic", ref_1d, act_1d, 4),
+        ("empty", ref_empty, act_empty, 4),
+    ]
+
+    for label, ref, act, group_size in cases:
+        ref_v = _view(ref)
+        act_v = _view(act)
+        comp = compare_tensors(
+            label, ref_v, act_v, policy=policy, group_size=group_size
+        )
+        standalone = classify_failure(
+            ref_v,
+            act_v,
+            group_size=group_size,
+            tolerance={"atol": atol, "rtol": rtol},
+        )
+        assert comp.diagnostics == standalone, f"Parity mismatch on {label}"
+
+    # Complex tensors: compare_tensors returns empty diagnostics; standalone raises ValueError
+    ref_c = np.array([1.0 + 2.0j, 3.0 + 4.0j], dtype=np.complex64)
+    act_c = np.array([2.0 + 2.0j, 3.0 + 5.0j], dtype=np.complex64)
+    ref_cv = codec.decode(
+        codec.encode(
+            dtype="complex64",
+            shape=ref_c.shape,
+            stride=codec.contiguous_stride(ref_c.shape),
+            storage_offset=0,
+            payload=ref_c.tobytes(),
+        )
+    )
+    act_cv = codec.decode(
+        codec.encode(
+            dtype="complex64",
+            shape=act_c.shape,
+            stride=codec.contiguous_stride(act_c.shape),
+            storage_offset=0,
+            payload=act_c.tobytes(),
+        )
+    )
+    comp_c = compare_tensors("complex", ref_cv, act_cv, policy=policy)
+    assert comp_c.diagnostics == []
+    with pytest.raises(ValueError, match="real-valued"):
+        classify_failure(ref_cv, act_cv)
+
+
+def test_sign_inversion_skips_signed_splits_when_plain_high(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inferref.compare import diagnostics as diag
+
+    def _fail_signed_split(*args: object, **kwargs: object) -> float | None:
+        raise AssertionError(
+            "_correlation_centered_signed_split should be skipped when plain >= 0.95"
+        )
+
+    monkeypatch.setattr(diag, "_correlation_centered_signed_split", _fail_signed_split)
+
+    rng = np.random.default_rng(123)
+    ref = rng.uniform(0.5, 5.0, size=(8, 16)).astype(np.float64)
+    # Uniformly scaled tensor has plain correlation == 1.0 >= 0.95.
+    act = ref * 1.25
+    assert diag._detect_sign_inversion(ref, act) is None
+
+    # Non-finite path with plain >= 0.95 should call _correlation_centered only for
+    # plain correlation and half_swap cross_first (2 calls), skipping both
+    # half_sign_flip and alternating_sign_flip (which would otherwise make 4 calls).
+    calls = 0
+    real_corr = diag._correlation_centered
+
+    def _counting_corr(
+        x_centered: np.ndarray, x_norm: float, y: np.ndarray
+    ) -> float | None:
+        nonlocal calls
+        calls += 1
+        return real_corr(x_centered, x_norm, y)
+
+    monkeypatch.setattr(diag, "_correlation_centered", _counting_corr)
+    ref_nf = ref.copy()
+    act_nf = act.copy()
+    act_nf[0, 0] = np.nan
+    assert diag._detect_sign_inversion(ref_nf, act_nf) is None
+    assert calls == 2
+
+
+def test_uniform_scale_skips_mismatch_mask_when_spread_exceeds_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inferref.compare import diagnostics as diag
+
+    def _fail_mismatch(*args: object, **kwargs: object) -> np.ndarray:
+        raise AssertionError(
+            "_mismatch_mask should be skipped when ratio spread exceeds threshold"
+        )
+
+    monkeypatch.setattr(diag, "_mismatch_mask", _fail_mismatch)
+
+    # Case 1: wide spread exits before np.median AND before _mismatch_mask.
+    ref = np.linspace(1.0, 10.0, 64, dtype=np.float64)
+    act_wide = ref * np.linspace(0.5, 2.0, 64, dtype=np.float64)
+
+    def _fail_median(*args: object, **kwargs: object) -> float:
+        raise AssertionError(
+            "np.median should be skipped when ratio_min/ratio_max bound fails"
+        )
+
+    monkeypatch.setattr(diag.np, "median", _fail_median)
+    assert (
+        diag._detect_uniform_scale(
+            ref, act_wide, atol=1e-6, rtol=1e-5, mismatch_count=64
+        )
+        is None
+    )
+
+    # Case 2: tighter spread where (ratio_max - ratio_min)/ratio_max <= 0.05
+    # passes the pre-median bound, but exact relative_spread using median > 0.05
+    # still exits before _mismatch_mask.
+    monkeypatch.undo()
+    monkeypatch.setattr(diag, "_mismatch_mask", _fail_mismatch)
+    ratios = np.full(64, 1.20, dtype=np.float64)
+    ratios[-1] = 1.262  # (1.262 - 1.20) / 1.262 = 0.0491 <= 0.05, but / 1.20 = 0.0517 > 0.05
+    act_tight = ref * ratios
+    assert (
+        diag._detect_uniform_scale(
+            ref, act_tight, atol=1e-6, rtol=1e-5, mismatch_count=64
+        )
+        is None
+    )
+
+
+def test_compare_tensors_calls_as_comparable_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inferref.tensor.codec import TensorView
+
+    calls = 0
+    orig = TensorView.as_comparable
+
+    def _counting_as_comparable(self: TensorView) -> np.ndarray:
+        nonlocal calls
+        calls += 1
+        return orig(self)
+
+    monkeypatch.setattr(TensorView, "as_comparable", _counting_as_comparable)
+    ref = _view(np.linspace(1.0, 10.0, 64, dtype=np.float32).reshape(8, 8))
+    act = _view((np.linspace(1.0, 10.0, 64, dtype=np.float32) * 1.5).reshape(8, 8))
+    comp = compare_tensors("scaled", ref, act, policy=TolerancePolicy(), group_size=4)
+    assert comp.diagnostics
+    assert comp.diagnostics[0]["pattern_id"] == "uniform_scale_drift"
+    assert calls == 2
+
+
+
