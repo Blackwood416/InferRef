@@ -681,3 +681,132 @@ def test_bias_add_overflow_is_rejected_after_finite_epilogue():
     assert np.isfinite(run(case)).all()
     with pytest.raises(QuantizationError, match="non-finite W8A8 output after bias"):
         run_bias(case, np.array([np.finfo(np.float32).max], np.float32))
+
+
+# ------------------------------------------------ exact BLAS span boundaries
+
+
+def test_w8a8_acc_dtype_span_thresholds():
+    from inferref.quantization.reference import (
+        _W8A8_F32_MAX_SPAN,
+        _W8A8_F64_MAX_SPAN,
+        _w8a8_acc_dtype,
+    )
+
+    assert _W8A8_F32_MAX_SPAN == 256
+    assert _W8A8_F64_MAX_SPAN == (1 << 53) // (255 * 255)
+    assert _w8a8_acc_dtype(1) is np.float32
+    assert _w8a8_acc_dtype(256) is np.float32
+    assert _w8a8_acc_dtype(257) is np.float64
+    assert _w8a8_acc_dtype(_W8A8_F64_MAX_SPAN) is np.float64
+    assert _w8a8_acc_dtype(_W8A8_F64_MAX_SPAN + 1) is np.int64
+
+
+@pytest.mark.parametrize("span", [256, 257])
+def test_span_boundary_matches_oracles_bit_exact(span):
+    case = make_case(
+        codes(3, span, 5),
+        codes(4, span, 17),
+        x_scale=[[0.1], [0.3], [0.7]],
+        w_scale=[[0.2], [0.05], [1.3], [0.9]],
+        x_zero=[[-128], [0], [127]],
+        w_zero=[[127], [-128], [5], [-7]],
+        x_granularity="per_axis",
+        w_granularity="per_axis",
+    )
+    actual = run(case)
+    sums = oracle_group_sums(case)
+    expected = oracle_float32(case, sums)
+    assert actual.dtype == np.float32 and actual.flags.c_contiguous
+    np.testing.assert_array_equal(actual, expected)
+    bias = np.array([0.5, -1.25, 2.0, 0.125], dtype=np.float32)
+    np.testing.assert_array_equal(run_bias(case, bias), expected + bias)
+
+
+@pytest.mark.parametrize("span", [256, 257])
+def test_span_boundary_extreme_centered_products_exact(span):
+    # Centered values reach +255 and -255, so each product is +-65,025.
+    x = np.full((2, span), 127, dtype=np.int8)
+    w = np.vstack([
+        np.full((1, span), 127, dtype=np.int8),
+        np.full((1, span), -128, dtype=np.int8),
+    ])
+    case = make_case(
+        x, w,
+        x_scale=[[0.5], [0.25]],
+        w_scale=[[0.5], [0.125]],
+        x_zero=[[-128], [-128]],
+        w_zero=[[-128], [127]],
+        x_granularity="per_axis",
+        w_granularity="per_axis",
+    )
+    sums = oracle_group_sums(case)
+    expected = oracle_float32(case, sums)
+    np.testing.assert_array_equal(run(case), expected)
+
+
+def test_span_above_256_cancellation_preserves_exact_integer_sum():
+    # 1041 terms of +127*127 (= +16,790,289 > 2^24) followed by 1041 terms of
+    # -127*127 and one +1 term. Float32 accumulation loses the low bit above
+    # 2^24; float64 keeps the exact integer sum equal to 1.
+    x = np.concatenate([
+        np.full((1, 1041), 127, dtype=np.int8),
+        np.full((1, 1041), -127, dtype=np.int8),
+        np.array([[1]], dtype=np.int8),
+    ], axis=1)
+    w = np.concatenate([
+        np.full((1, 2082), 127, dtype=np.int8),
+        np.array([[1]], dtype=np.int8),
+    ], axis=1)
+    case = make_case(
+        x, w,
+        x_scale=[[1.0]],
+        w_scale=[[1.0]],
+        x_granularity="per_tensor",
+        w_granularity="per_tensor",
+    )
+    sums = oracle_group_sums(case)
+    assert int(sums[0][0, 0]) == 1
+    np.testing.assert_array_equal(run(case), oracle_float32(case, sums))
+
+
+def test_partial_tail_group_uses_exact_f32_when_group_size_exceeds_256():
+    # group_size=300 (> 256) with K=400 produces group 0 (span=300, float64)
+    # and tail group 1 (span=100 <= 256, float32).
+    case = make_case(
+        codes(2, 400, 11),
+        codes(3, 400, 23),
+        x_scale=[[0.3, 0.7], [0.15, 0.25]],
+        w_scale=[[0.2, 0.9], [1.3, 0.35], [0.05, 2.5]],
+        x_zero=[[2, -3], [-5, 6]],
+        w_zero=[[1, -1], [-128, 127], [0, 9]],
+        x_granularity="per_group",
+        w_granularity="per_group",
+        group_size=300,
+    )
+    assert case.groups == 2
+    sums = oracle_group_sums(case)
+    np.testing.assert_array_equal(run(case), oracle_float32(case, sums))
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_int32_overflow_exact_boundary_k33025_vs_k33026(sign):
+    # 33025 * 255^2 = 2,147,450,625 <= INT32_MAX (fits int32).
+    # 33026 * 255^2 = 2,147,515,650 >  INT32_MAX (overflows int32).
+    w_val, w_zp = (127, -128) if sign == 1 else (-128, 127)
+    ok_case = make_case(
+        np.full((1, 33025), 127, np.int8),
+        np.full((1, 33025), w_val, np.int8),
+        x_scale=[[1.0]], w_scale=[[1.0]], x_zero=[[-128]], w_zero=[[w_zp]],
+    )
+    expected_acc = np.array([[sign * 33025 * 255 * 255]], dtype=np.int64)
+    np.testing.assert_array_equal(run(ok_case), oracle_float32(ok_case, [expected_acc]))
+
+    ovf_case = make_case(
+        np.full((1, 33026), 127, np.int8),
+        np.full((1, 33026), w_val, np.int8),
+        x_scale=[[1.0]], w_scale=[[1.0]], x_zero=[[-128]], w_zero=[[w_zp]],
+    )
+    with pytest.raises(QuantizationError, match="int32 accumulation overflow in group 0"):
+        run(ovf_case)
+

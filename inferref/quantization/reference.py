@@ -621,6 +621,20 @@ def _linear_float32(inputs, weights, spec, *, values, bias=None):
 
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
+# Centered int8 products are at most 255^2 = 65,025. Up to 256 terms stay
+# <= 16,646,400 < 2^24 (exact in float32 and safely within int32); larger spans
+# up to floor(2^53 / 255^2) stay exact in float64.
+_W8A8_F32_MAX_SPAN = 256
+_W8A8_F64_MAX_SPAN = (1 << 53) // (255 * 255)
+
+
+def _w8a8_acc_dtype(span: int):
+    """Exact accumulation dtype for a W8A8 reduction group of ``span`` elements."""
+    if span <= _W8A8_F32_MAX_SPAN:
+        return np.float32
+    if span <= _W8A8_F64_MAX_SPAN:
+        return np.float64
+    return np.int64
 
 
 def _validate_w8a8_descriptor(spec, label: str) -> None:
@@ -714,16 +728,19 @@ def linear_w8a8_int32_reference(
     for group in range(-(-k_size // group_size)):
         start = group * group_size
         stop = min(k_size, start + group_size)
+        span = stop - start
         xs, xz = _w8a8_group_parameters(input_spec, x_scale, x_zero, m_size, group)
         ws, wz = _w8a8_group_parameters(weight_spec, w_scale, w_zero, n_size, group)
-        acc = ((x_codes[:, start:stop].astype(np.int64) - xz[:, None])
-               @ (w_codes[:, start:stop].astype(np.int64) - wz[:, None]).T)
-        if np.any(acc < _INT32_MIN) or np.any(acc > _INT32_MAX):
+        acc_dtype = _w8a8_acc_dtype(span)
+        x_slice = x_codes[:, start:stop].astype(acc_dtype) - xz.astype(acc_dtype)[:, None]
+        w_slice = w_codes[:, start:stop].astype(acc_dtype) - wz.astype(acc_dtype)[:, None]
+        acc = x_slice @ w_slice.T
+        if span > _W8A8_F32_MAX_SPAN and (np.any(acc < _INT32_MIN) or np.any(acc > _INT32_MAX)):
             raise QuantizationError(f"int32 accumulation overflow in group {group}")
         try:
             with np.errstate(over="raise", invalid="raise", under="ignore"):
                 scale = xs[:, None] * ws[None, :]
-                y += acc.astype(np.float32) * scale
+                y += acc.astype(np.float32, copy=False) * scale
         except FloatingPointError:
             raise QuantizationError("non-finite W8A8 output") from None
     if not np.all(np.isfinite(y)):
