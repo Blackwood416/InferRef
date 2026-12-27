@@ -459,7 +459,7 @@ Files: `inferref/frontend/mlx/hierarchical.py`,
     frontend.
 - Real MLX integration tests (`@pytest.mark.mlx` in
   `tests/mlx/test_frontend_mlx_integration.py`, run with
-  `E:/RiderProjects/InferRef/.scratch/mlx-venv/Scripts/python.exe`):
+  `<mlx-venv>/Scripts/python.exe`):
   - `mx.quantize(w, mode=m, ...)` → `import_mlx_microscaling_weight` →
     `dequantize_mlx_microscaling` bit-exact vs `mx.dequantize(...,
     dtype=mx.float32)` for mxfp4/mxfp8/nvfp4, nvfp4 both without and with

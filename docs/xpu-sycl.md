@@ -4,12 +4,13 @@ The manual XPU workflow targets a self-hosted Intel Arc A770. It uses the
 preconfigured Python named by `INFERREF_XPU_PYTHON`; the workflow neither runs
 `setup-python` nor installs packages.
 
-For a local gate, install Visual Studio C++ tools, Ninja, and Intel oneAPI, then
-run:
+For a local gate, install Visual Studio C++ tools, Ninja, and Intel oneAPI, set
+`INFERREF_XPU_PYTHON` (or pass `-Python <runner-root>/xpu-env/Scripts/python.exe`),
+then run:
 
 ```powershell
 ./scripts/run_xpu_sycl_gate.ps1 `
-  -Python E:/InferRefRunner/xpu-env/Scripts/python.exe `
+  -Python $env:INFERREF_XPU_PYTHON `
   -ExpectedDeviceNameRegex "Arc.*A770"
 ```
 

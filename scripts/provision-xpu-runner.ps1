@@ -1,10 +1,28 @@
 [CmdletBinding()]
 param(
-    [string]$Root = 'E:\InferRefRunner',
+    [string]$Root = '',
     [string]$PythonVersion = '3.13.11'
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($Root)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:INFERREF_RUNNER_ROOT)) {
+        $Root = $env:INFERREF_RUNNER_ROOT
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $Root = Join-Path $env:LOCALAPPDATA 'InferRefRunner'
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($HOME)) {
+        $Root = Join-Path $HOME 'InferRefRunner'
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($Root)) {
+    throw 'Unable to determine a runner root directory. Pass -Root <path> or set INFERREF_RUNNER_ROOT.'
+}
+
+$Root = $Root.Trim()
 $environment = Join-Path $Root 'xpu-env'
 New-Item -ItemType Directory -Force -Path $Root | Out-Null
 

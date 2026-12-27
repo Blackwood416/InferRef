@@ -13,20 +13,23 @@ Set-ExecutionPolicy -Scope Process Bypass
 .\scripts\provision-xpu-runner.ps1
 ```
 
-This creates `E:\InferRefRunner\xpu-env` with Python 3.13.11 and
-`torch==2.13.0+xpu`. The workflow never runs `setup-python` or `pip`; update the
+By default this creates `<runner-root>\xpu-env` under
+`%LOCALAPPDATA%\InferRefRunner` (falling back to `$HOME\InferRefRunner` if
+`LOCALAPPDATA` is unset) with Python 3.13.11 and `torch==2.13.0+xpu`. To use a
+custom location, set `INFERREF_RUNNER_ROOT` or pass `-Root <runner-root>` to
+the script. The workflow never runs `setup-python` or `pip`; update the
 environment only by deliberately rerunning the provisioning script.
 
 Set the repository Actions variable `INFERREF_XPU_PYTHON` to:
 
 ```text
-E:\InferRefRunner\xpu-env\Scripts\python.exe
+<runner-root>\xpu-env\Scripts\python.exe
 ```
 
 ## Register the runner
 
 Use GitHub's **Settings → Actions → Runners → New self-hosted runner** commands,
-install under `E:\InferRefRunner\actions-runner`, and add the custom label
+install under `<runner-root>\actions-runner`, and add the custom label
 `xpu`. Run it as a Windows service so the labels are:
 
 ```text
