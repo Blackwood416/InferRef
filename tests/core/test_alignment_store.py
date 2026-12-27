@@ -9,6 +9,7 @@ from inferref.alignment.hashing import (
     HashingError,
     normalize_adapter,
     normalized_adapter_sha256,
+    sha256_file,
     tree_sha256,
 )
 from inferref.alignment.schema import (
@@ -571,4 +572,145 @@ def test_replayed_snapshot_matches_single_event_commits_byte_for_byte(tmp_path: 
         store.root, replay=True, validate_artifacts=False, refresh_external=False
     )
     assert canonical_json(recovered.snapshot.to_dict()) == expected_bytes
+
+
+def _numerical_evidence(
+    *,
+    testcase_rel: str,
+    testcase_sha: str,
+    run_rel: str,
+    run_sha: str,
+    boundary: str = "region:1",
+    evidence_id: str | None = None,
+) -> Evidence:
+    return Evidence(
+        id=evidence_id or make_evidence_id(),
+        created_at="2026-09-03T00:00:00Z",
+        type="numerical_comparison",
+        subject={"boundary": boundary, "name": boundary},
+        fixture={"kind": "other", "tags": []},
+        result="pass",
+        observations={"provided_inputs_valid": True, "engine_inputs_observed": False},
+        provenance={
+            "trace_metadata_sha256": DIGEST_A,
+            "testcase": {"path": testcase_rel, "tree_sha256": testcase_sha},
+            "run_record": {"path": run_rel, "sha256": run_sha},
+            "adapter_normalized_sha256": DIGEST_B,
+            "engine_identity": {"kind": "git", "revision": "abc", "dirty": False},
+            "effective_comparison_sha256": DIGEST_A,
+        },
+    )
+
+
+def _create_testcase_and_runs(
+    store: AlignmentStore, count: int
+) -> tuple[Path, str, list[tuple[str, str]]]:
+    tc_rel = "testcases/shared-tc"
+    tc_dir = store.root / tc_rel
+    tc_dir.mkdir(parents=True, exist_ok=True)
+    (tc_dir / "input.bin").write_bytes(b"shared testcase payload")
+    tc_sha = tree_sha256(tc_dir)
+
+    runs: list[tuple[str, str]] = []
+    for idx in range(count):
+        run_rel = f"runs/run-{idx}.json"
+        run_path = store.root / run_rel
+        run_path.write_text(json.dumps({"run": idx}), encoding="utf-8")
+        runs.append((run_rel, sha256_file(run_path)))
+    return tc_dir, tc_sha, runs
+
+
+def test_load_deduplicates_shared_testcase_tree_hashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inferref.alignment.store as store_mod
+
+    store = _store(tmp_path)
+    _, tc_sha, runs = _create_testcase_and_runs(store, count=3)
+    for idx, (run_rel, run_sha) in enumerate(runs):
+        ev = _numerical_evidence(
+            testcase_rel="testcases/shared-tc",
+            testcase_sha=tc_sha,
+            run_rel=run_rel,
+            run_sha=run_sha,
+            boundary=f"region:{idx}",
+        )
+        store.commit_evidence(ev)
+
+    tree_calls: list[Path] = []
+    real_tree_sha256 = store_mod.tree_sha256
+
+    def _counting_tree_sha256(path: Path) -> str:
+        tree_calls.append(path)
+        return real_tree_sha256(path)
+
+    monkeypatch.setattr(store_mod, "tree_sha256", _counting_tree_sha256)
+
+    AlignmentStore.load(store.root, refresh_external=False)
+    assert len(tree_calls) == 1
+
+    # A second load must re-hash from disk once again (no cross-load cache).
+    AlignmentStore.load(store.root, refresh_external=False)
+    assert len(tree_calls) == 2
+
+
+def test_tampered_digest_on_second_record_sharing_cached_path_names_record(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    _, tc_sha, runs = _create_testcase_and_runs(store, count=2)
+
+    first = _numerical_evidence(
+        testcase_rel="testcases/shared-tc",
+        testcase_sha=tc_sha,
+        run_rel=runs[0][0],
+        run_sha=runs[0][1],
+        boundary="region:0",
+        evidence_id="ev-first-valid",
+    )
+    second = _numerical_evidence(
+        testcase_rel="testcases/shared-tc",
+        testcase_sha=tc_sha,
+        run_rel=runs[1][0],
+        run_sha=runs[1][1],
+        boundary="region:1",
+        evidence_id="ev-second-tampered",
+    )
+    store.commit_evidence(first)
+    store.commit_evidence(second)
+
+    # Tamper with the recorded testcase digest on the second evidence record only.
+    second_path = store.root / "evidence" / f"{second.id}.json"
+    tampered = json.loads(second_path.read_text(encoding="utf-8"))
+    tampered["provenance"]["testcase"]["tree_sha256"] = "0" * 64
+    second_path.write_text(json.dumps(tampered), encoding="utf-8")
+
+    with pytest.raises(AlignmentIntegrityError, match=second.id):
+        AlignmentStore.load(store.root, refresh_external=False)
+
+
+def test_validate_detects_on_disk_testcase_mutation_between_calls(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    tc_dir, tc_sha, runs = _create_testcase_and_runs(store, count=2)
+    for idx, (run_rel, run_sha) in enumerate(runs):
+        ev = _numerical_evidence(
+            testcase_rel="testcases/shared-tc",
+            testcase_sha=tc_sha,
+            run_rel=run_rel,
+            run_sha=run_sha,
+            boundary=f"region:{idx}",
+        )
+        store.commit_evidence(ev)
+
+    loaded = AlignmentStore.load(store.root, refresh_external=False)
+    loaded.validate()
+
+    # Mutate on-disk testcase content after the first validate() call.
+    (tc_dir / "input.bin").write_bytes(b"tampered testcase payload")
+
+    with pytest.raises(AlignmentIntegrityError, match="digest mismatch"):
+        loaded.validate()
+
 

@@ -872,6 +872,8 @@ class AlignmentStore:
     def _validate_evidence_artifacts(self) -> None:
         source_digest = self.snapshot.source["trace"]["metadata_sha256"]
         adapter_digest = self.snapshot.target["adapter"]["normalized_sha256"]
+        tree_digests: dict[Path, str] = {}
+        file_digests: dict[Path, str] = {}
         for evidence in self.evidence.values():
             if evidence.type != "numerical_comparison":
                 continue
@@ -895,8 +897,14 @@ class AlignmentStore:
                 self.root, run_record["path"], kind=f"evidence {evidence.id} run record", must_exist=True
             )
             try:
-                actual_tree = tree_sha256(testcase_path)
-                actual_run = sha256_file(run_path)
+                actual_tree = tree_digests.get(testcase_path)
+                if actual_tree is None:
+                    actual_tree = tree_sha256(testcase_path)
+                    tree_digests[testcase_path] = actual_tree
+                actual_run = file_digests.get(run_path)
+                if actual_run is None:
+                    actual_run = sha256_file(run_path)
+                    file_digests[run_path] = actual_run
             except HashingError as exc:
                 raise AlignmentIntegrityError(
                     f"evidence {evidence.id} artifact cannot be hashed: {exc}"
