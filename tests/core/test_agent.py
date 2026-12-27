@@ -589,3 +589,174 @@ def test_agent_cli_emits_same_json_contract(tmp_path: Path, capsys) -> None:
     payload = json.loads(capsys.readouterr().out)
     assert payload["operation"] == "context"
     assert payload["data"]["artifact"] == "testcase"
+
+
+def _spawn_for_wait_with_limits(
+    tmp_path: Path,
+    code: str,
+    *,
+    max_output_bytes: int = 16_384,
+) -> tuple[object, Path, tuple[object, object]]:
+    import subprocess
+    from inferref.agent import process_policy
+
+    output_dir = tmp_path / "output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stdout = process_policy.StreamCapture(tmp_path / "stdout.log", max_output_bytes)
+    stderr = process_policy.StreamCapture(tmp_path / "stderr.log", max_output_bytes)
+    options: dict[str, object] = (
+        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        if os.name == "nt"
+        else {"start_new_session": True}
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", code, str(output_dir)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=False,
+        **options,
+    )
+    stdout.start(process.stdout)
+    stderr.start(process.stderr)
+    return process, output_dir, (stdout, stderr)
+
+
+def test_wait_with_limits_defers_initial_scan_and_avoids_sleep_polling(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from inferref.agent import process_policy
+
+    scan_calls = 0
+    original_scan = process_policy.scan_artifacts
+
+    def counting_scan(*args, **kwargs):
+        nonlocal scan_calls
+        scan_calls += 1
+        return original_scan(*args, **kwargs)
+
+    monkeypatch.setattr(process_policy, "scan_artifacts", counting_scan)
+    # Use a large poll cap so fixed sleep-polling would visibly stall past it,
+    # while bounded process.wait wakes immediately when the fast child exits.
+    monkeypatch.setattr(process_policy, "_RESOURCE_POLL_SECONDS", 0.5)
+
+    process, output_dir, captures = _spawn_for_wait_with_limits(
+        tmp_path,
+        "import time; time.sleep(0.01)",
+    )
+    started = time.monotonic()
+    status, scan = process_policy.wait_with_limits(
+        process,
+        deadline=time.monotonic() + 5.0,
+        output_path=output_dir,
+        max_artifact_bytes=1024 * 1024,
+        max_artifact_files=64,
+        captures=captures,
+        windows_job=None,
+    )
+    elapsed = time.monotonic() - started
+    for capture in captures:
+        capture.join()
+
+    assert status == "completed"
+    assert scan.limit is None
+    assert scan_calls == 1
+    assert elapsed < process_policy._RESOURCE_POLL_SECONDS
+
+
+def test_wait_with_limits_enforces_timeout_output_and_artifact_limits(
+    tmp_path: Path,
+) -> None:
+    from inferref.agent import process_policy
+
+    # 1. Expired deadline at entry triggers timeout immediately.
+    proc_expired, out_expired, cap_expired = _spawn_for_wait_with_limits(
+        tmp_path / "expired",
+        "import time; time.sleep(10)",
+    )
+    status, _ = process_policy.wait_with_limits(
+        proc_expired,
+        deadline=time.monotonic() - 1.0,
+        output_path=out_expired,
+        max_artifact_bytes=1024 * 1024,
+        max_artifact_files=64,
+        captures=cap_expired,
+        windows_job=None,
+    )
+    for capture in cap_expired:
+        capture.join()
+    assert status == "timeout"
+
+    # 2. Running child exceeding deadline triggers timeout.
+    proc_timeout, out_timeout, cap_timeout = _spawn_for_wait_with_limits(
+        tmp_path / "timeout",
+        "import time; time.sleep(10)",
+    )
+    status, _ = process_policy.wait_with_limits(
+        proc_timeout,
+        deadline=time.monotonic() + 0.05,
+        output_path=out_timeout,
+        max_artifact_bytes=1024 * 1024,
+        max_artifact_files=64,
+        captures=cap_timeout,
+        windows_job=None,
+    )
+    for capture in cap_timeout:
+        capture.join()
+    assert status == "timeout"
+
+    # 3. Stdout flood triggers output_limit.
+    proc_output, out_output, cap_output = _spawn_for_wait_with_limits(
+        tmp_path / "output_limit",
+        "import os\nwhile True:\n    os.write(1, b'x' * 4096)\n",
+        max_output_bytes=1024,
+    )
+    status, _ = process_policy.wait_with_limits(
+        proc_output,
+        deadline=time.monotonic() + 5.0,
+        output_path=out_output,
+        max_artifact_bytes=1024 * 1024,
+        max_artifact_files=64,
+        captures=cap_output,
+        windows_job=None,
+    )
+    for capture in cap_output:
+        capture.join()
+    assert status == "output_limit"
+
+    # 4. Short-lived child exceeding artifact byte limit is caught post-exit.
+    proc_bytes, out_bytes, cap_bytes = _spawn_for_wait_with_limits(
+        tmp_path / "artifact_bytes",
+        "import pathlib, sys; (pathlib.Path(sys.argv[1]) / 'big.bin').write_bytes(b'x' * 512)",
+    )
+    status, scan = process_policy.wait_with_limits(
+        proc_bytes,
+        deadline=time.monotonic() + 5.0,
+        output_path=out_bytes,
+        max_artifact_bytes=128,
+        max_artifact_files=64,
+        captures=cap_bytes,
+        windows_job=None,
+    )
+    for capture in cap_bytes:
+        capture.join()
+    assert status == "artifact_limit"
+    assert scan.total_bytes > 128
+
+    # 5. Short-lived child exceeding artifact file limit is caught post-exit.
+    proc_files, out_files, cap_files = _spawn_for_wait_with_limits(
+        tmp_path / "artifact_files",
+        "import pathlib, sys\nroot = pathlib.Path(sys.argv[1])\nfor i in range(8):\n    (root / f'f{i}.tmp').touch()\n",
+    )
+    status, scan = process_policy.wait_with_limits(
+        proc_files,
+        deadline=time.monotonic() + 5.0,
+        output_path=out_files,
+        max_artifact_bytes=1024 * 1024,
+        max_artifact_files=4,
+        captures=cap_files,
+        windows_job=None,
+    )
+    for capture in cap_files:
+        capture.join()
+    assert status == "artifact_file_limit"
+    assert scan.files > 4

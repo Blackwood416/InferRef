@@ -63,7 +63,7 @@ class StreamCapture:
 def wait_with_limits(process: subprocess.Popen[bytes], *, deadline: float, output_path: Path, max_artifact_bytes: int, max_artifact_files: int, captures: tuple[StreamCapture, StreamCapture], windows_job: int | None) -> tuple[str, ArtifactScan]:
     status = "completed"
     scan = ArtifactScan()
-    next_scan = time.monotonic()
+    next_scan = time.monotonic() + _ARTIFACT_SCAN_SECONDS
     while process.poll() is None:
         if any(c.exceeded.is_set() for c in captures):
             status = "output_limit"; break
@@ -75,8 +75,18 @@ def wait_with_limits(process: subprocess.Popen[bytes], *, deadline: float, outpu
             if scan.limit == "deadline": status = "timeout"; break
             if scan.limit == "bytes": status = "artifact_limit"; break
             if scan.limit in ("files", "entries"): status = "artifact_file_limit"; break
-            next_scan = time.monotonic() + _ARTIFACT_SCAN_SECONDS
-        time.sleep(_RESOURCE_POLL_SECONDS)
+            now = time.monotonic()
+            next_scan = now + _ARTIFACT_SCAN_SECONDS
+        wait_seconds = min(
+            _RESOURCE_POLL_SECONDS,
+            max(0.0, deadline - now),
+            max(0.0, next_scan - now),
+        )
+        try:
+            process.wait(timeout=wait_seconds)
+            break
+        except subprocess.TimeoutExpired:
+            pass
     if windows_job is not None:
         close_windows_job(windows_job)
         try: process.wait(timeout=5)
