@@ -455,23 +455,26 @@ def test_boundary_labels_cannot_escape_testcase_directory(
         if op.canonical_name == "aten.mm.default"
     )
     root = tmp_path / "safe"
-    result = extract_operator(
-        traced,
-        mm.id,
-        root,
-        input_names=["../escape", "CON"],
-        output_names=["nested/output"],
-    )
-    manifest = json.loads((root / "testcase.json").read_text(encoding="utf-8"))
-
-    assert result.reproducible
-    assert [entry["name"] for entry in manifest["inputs"]] == ["../escape", "CON"]
-    assert manifest["outputs"][0]["name"] == "nested/output"
-    for entry in manifest["inputs"] + manifest["outputs"]:
-        payload = (root / entry["payload"]).resolve()
-        assert payload.is_relative_to(root.resolve())
-        assert payload.is_file()
+    with pytest.raises(ExtractionError, match="safe single path component"):
+        extract_operator(
+            traced,
+            mm.id,
+            root,
+            input_names=["../escape", "CON"],
+            output_names=["y"],
+        )
+    assert not root.exists()
     assert not (tmp_path / "escape.irtensor").exists()
+
+    with pytest.raises(ExtractionError, match="safe single path component"):
+        extract_operator(
+            traced,
+            mm.id,
+            root,
+            input_names=["a", "b"],
+            output_names=["nested/output"],
+        )
+    assert not root.exists()
 
 
 def test_extraction_refuses_payload_outside_trace_root(

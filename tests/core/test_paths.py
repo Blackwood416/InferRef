@@ -11,6 +11,7 @@ import pytest
 from inferref.ir.package import TracePackage, is_trace_package
 from inferref.ir.paths import (
     PathBoundaryError,
+    is_safe_role_name,
     resolve_allowed_path,
     resolve_contained_path,
 )
@@ -96,3 +97,46 @@ def test_trace_metadata_symlink_cannot_escape_on_read_or_write(tmp_path: Path) -
     with pytest.raises(PathBoundaryError, match="escapes root"):
         TracePackage().save(trace)
     assert outside.read_text(encoding="utf-8") == "sentinel"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["x", "y", "q_embed", "layer-0", "layer0.out", "attn.q_proj-1", "COM0", "con1"],
+)
+def test_safe_role_names_are_accepted(name: str) -> None:
+    assert is_safe_role_name(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        ".",
+        "..",
+        "../escaped_canary",
+        r"..\escaped_canary",
+        "nested/out",
+        r"nested\out",
+        "C:out",
+        "a:b",
+        "foo..bar",
+        "out.",
+        "out ",
+        "CON",
+        "con",
+        "Con.txt",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM1",
+        "com9.irtensor",
+        "LPT1",
+        "lpt9",
+        "bad\x00name",
+        "bad\nname",
+        "bad\x7fname",
+        "bad*name",
+    ],
+)
+def test_unsafe_role_names_are_rejected(name: str) -> None:
+    assert not is_safe_role_name(name)

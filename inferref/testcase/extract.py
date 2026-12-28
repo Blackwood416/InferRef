@@ -32,6 +32,7 @@ from inferref.contracts import (
 )
 from inferref.ir.operator import OperatorRecord
 from inferref.ir.package import TracePackage
+from inferref.ir.paths import is_safe_role_name
 from inferref.ir.region import RegionRecord
 from inferref.ir.tensor_value import TensorValueRecord
 from inferref.ir.values import (
@@ -100,7 +101,9 @@ def _value_label(package: TracePackage, value_id: int, fallback: str) -> str:
     if graph.has_value(value_id):
         value = graph.value(value_id)
         if value.qualified_name:
-            return value.qualified_name.replace(".", "_")
+            candidate = value.qualified_name.replace(".", "_")
+            if is_safe_role_name(candidate):
+                return candidate
     return fallback
 
 
@@ -123,7 +126,18 @@ def _resolve_names(
                 f"got {len(explicit)} {prefix} name(s) but the boundary has "
                 f"{len(value_ids)} value(s)"
             )
-        names = [name.strip() for name in explicit]
+        names: list[str] = []
+        for raw_name in explicit:
+            if not isinstance(raw_name, str):
+                raise ExtractionError(
+                    f"invalid {prefix} name {raw_name!r}: must be a safe single path component"
+                )
+            stripped = raw_name.strip()
+            if not is_safe_role_name(stripped):
+                raise ExtractionError(
+                    f"invalid {prefix} name {raw_name!r}: must be a safe single path component"
+                )
+            names.append(stripped)
         if len(set(names)) != len(names):
             raise ExtractionError(f"{prefix} names must be unique: {names}")
         return names

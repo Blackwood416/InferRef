@@ -164,6 +164,47 @@ def test_payload_path_escape_is_rejected(tmp_path: Path, payload: str) -> None:
     assert "payload_path_unsafe" in {issue.code for issue in result.errors}
 
 
+@pytest.mark.parametrize(
+    "role_name",
+    [
+        "../escaped_canary",
+        r"..\escaped_canary",
+        "nested/out",
+        r"nested\out",
+        "C:out",
+        "..",
+        ".",
+        "out.",
+        "out ",
+        "CON",
+        "con.out",
+        "LPT1",
+        "bad\x00name",
+        "bad\nname",
+    ],
+)
+def test_unsafe_boundary_role_name_is_rejected(tmp_path: Path, role_name: str) -> None:
+    root, manifest = _make_testcase(tmp_path / "tc")
+    manifest["outputs"][0]["name"] = role_name
+    _write_manifest(root, manifest)
+
+    result = validate_testcase(root)
+
+    assert not result.valid
+    assert "boundary_name_invalid" in {issue.code for issue in result.errors}
+
+
+@pytest.mark.parametrize("role_name", ["out", "layer0.out", "q_embed-1"])
+def test_safe_boundary_role_name_is_accepted(tmp_path: Path, role_name: str) -> None:
+    root, manifest = _make_testcase(tmp_path / "tc")
+    manifest["outputs"][0]["name"] = role_name
+    _write_manifest(root, manifest)
+
+    result = validate_testcase(root)
+
+    assert result.valid
+
+
 def test_payload_symlink_escape_is_rejected(tmp_path: Path) -> None:
     root, manifest = _make_testcase(tmp_path / "tc")
     outside = codec.write_array(

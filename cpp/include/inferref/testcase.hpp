@@ -228,6 +228,10 @@ public:
     {
         if (finished_)
             throw TestcaseError("cannot write output after Finish()");
+        if (!IsSafeRoleName(name))
+        {
+            throw TestcaseError("unsafe output role name '" + name + "'");
+        }
         if (std::find(output_names_.begin(), output_names_.end(), name) ==
             output_names_.end())
         {
@@ -249,6 +253,10 @@ public:
             throw TestcaseError("cannot write output after Finish()");
         for (const std::string &name : output_names_)
         {
+            if (!IsSafeRoleName(name))
+            {
+                throw TestcaseError("unsafe output role name '" + name + "'");
+            }
             if (outputs.find(name) == outputs.end())
             {
                 throw TestcaseError(caller_label + " did not return output role '" +
@@ -942,6 +950,53 @@ private:
         return true;
     }
 
+    // Reject role names that are not a single cross-platform safe path
+    // component (strictly narrower than IsSafeRelativePath).
+    static bool IsSafeRoleName(const std::string &name)
+    {
+        if (name.empty() || name == "." || name == "..")
+            return false;
+        if (name.back() == '.' || name.back() == ' ')
+            return false;
+        if (name.find("..") != std::string::npos)
+            return false;
+        for (unsigned char ch : name)
+        {
+            if (ch < 0x20 || ch == 0x7F)
+                return false;
+            if (ch == '/' || ch == '\\' || ch == ':' ||
+                ch == '<' || ch == '>' || ch == '"' ||
+                ch == '|' || ch == '?' || ch == '*')
+                return false;
+        }
+        // Reject Windows-reserved device names (CON, PRN, AUX, NUL, COM1-COM9,
+        // LPT1-LPT9), case-insensitively, including before an extension.
+        const std::size_t dot = name.find('.');
+        std::size_t stem_len = (dot == std::string::npos) ? name.size() : dot;
+        while (stem_len > 0 && name[stem_len - 1] == ' ')
+            --stem_len;
+        if (stem_len == 3 || stem_len == 4)
+        {
+            std::string upper;
+            upper.reserve(stem_len);
+            for (std::size_t i = 0; i < stem_len; ++i)
+            {
+                const unsigned char ch = static_cast<unsigned char>(name[i]);
+                upper.push_back(static_cast<char>(
+                    (ch >= 'a' && ch <= 'z') ? (ch - ('a' - 'A')) : ch));
+            }
+            if (upper == "CON" || upper == "PRN" || upper == "AUX" ||
+                upper == "NUL")
+                return false;
+            if (stem_len == 4 &&
+                (upper.compare(0, 3, "COM") == 0 ||
+                 upper.compare(0, 3, "LPT") == 0) &&
+                upper[3] >= '1' && upper[3] <= '9')
+                return false;
+        }
+        return true;
+    }
+
     static std::vector<std::string> ParseRoles(const json::Value &root,
                                                const std::string &field)
     {
@@ -959,7 +1014,14 @@ private:
                 throw TestcaseError("testcase manifest '" + field +
                                     "' entry requires a non-empty name");
             }
-            names.push_back(entry.At("name").string);
+            const std::string &role_name = entry.At("name").string;
+            if (!IsSafeRoleName(role_name))
+            {
+                throw TestcaseError("testcase manifest '" + field +
+                                    "' role name '" + role_name +
+                                    "' is not a safe single path component");
+            }
+            names.push_back(role_name);
         }
         if (names.empty())
             throw TestcaseError("testcase manifest '" + field + "' must not be empty");

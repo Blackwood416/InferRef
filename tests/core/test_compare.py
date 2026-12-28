@@ -570,7 +570,7 @@ def test_output_name_cannot_escape_engine_directory_fallback(tmp_path: Path) -> 
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     codec.write_array(tmp_path / "outside.irtensor", values)
 
-    with pytest.raises(ValueError, match="escapes root"):
+    with pytest.raises(ValueError, match="boundary_name_invalid"):
         compare_testcase(tmp_path / "tc", tmp_path / "engine")
 
 
