@@ -55,7 +55,7 @@ Implements [InferRef_SPEC.md](https://github.com/Blackwood416/InferRef/blob/main
 
 ## Install
 
-InferRef 0.15.0 is the current release. InferRef is available on
+InferRef 0.15.1 is the current release. InferRef is available on
 [PyPI](https://pypi.org/project/inferref/) for Python
 3.10 or newer:
 
@@ -263,6 +263,18 @@ Unknown profiles and deeper nesting are rejected. See the
 and the
 [quantization implementation plan](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_Quantization.md).
 
+**0.15.1 scope:** C++ sparse MoE expert-slice dequantization
+(`DequantizeExpertSliceToFloat32` for MLX affine and microscaling 3D weights),
+additive `frontends.mlx.capabilities` probing in `inferref doctor`,
+fail-closed hierarchical `nvfp4` `global_scale` diagnostics, Python 3.11
+packaging metadata, Windows CMake install/`find_package`/`add_subdirectory`
+consumer CI, evaluation MCP F4/F6/F7/F8 hardening, and consolidation of the
+post-0.15.0 Stitch Loop hardening wave (PRs #2–#55). Wire formats are
+unchanged from 0.15.0. See the
+[0.15.1 release notes](https://github.com/Blackwood416/InferRef/blob/main/docs/releases/0.15.1.md)
+and
+[0.15.1 specification](https://github.com/Blackwood416/InferRef/blob/main/docs/spec/InferRef_0.15.1_Hardening_and_Release.md).
+
 **0.15.0 scope:** MLX microscaling quantization (`mlx-mxfp4/v1`,
 `mlx-mxfp8/v1`, `mlx-nvfp4/v1`) across the Python reference, 6 linear
 contracts, C++ header, offline importer and frontend; first-class MoE
@@ -280,6 +292,9 @@ all bit widths `{2,3,4,5,6,8}`; the offline MLX importer; the optional
 `inferref[mlx]`/`inferref[mlx-lm]` module/region frontend and
 `inferref doctor --frontend` diagnostics; and evaluation MCP parity with 12
 tools (3 core + 9 alignment/verify) behind opaque `eval://alignment/*` URIs.
+`inferref doctor --frontend mlx --json` now also reports additive
+`frontends.mlx.capabilities` (`affine_bits`, `mxfp4`, `mxfp8`, `nvfp4`,
+`nvfp4_global_scale_matmul`) without failing when MLX or its backend is absent.
 0.14.1 hardened the MLX frontend and packaging (`mlx-lm` platform markers,
 effective `granularity="module"` flat traces, subclass re-entrant capture
 guard, eager `bfloat16` view evaluation). 0.14.2 hardens real-checkpoint and
@@ -588,7 +603,7 @@ duplicating their content. Release builds also attach
 working outside a source checkout:
 
 ```powershell
-tar -xzf inferref-skill-0.15.0.tar.gz -C "$HOME\.codex\skills"
+tar -xzf inferref-skill-0.15.1.tar.gz -C "$HOME\.codex\skills"
 ```
 
 ### Blind Agent repair evaluation

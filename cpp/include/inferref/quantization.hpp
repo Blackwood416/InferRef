@@ -42,6 +42,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1108,7 +1109,8 @@ inline Float32View BorrowOrWidenFloat32(const IRTensor &tensor,
     return view;
 }
 
-inline const IRTensor &Parameter(const std::map<std::int64_t, IRTensor> &values,
+template <typename ParameterMap>
+inline const IRTensor &Parameter(const ParameterMap &values,
                                  std::int64_t value_id, std::string_view label)
 {
     const auto found = values.find(value_id);
@@ -1850,6 +1852,343 @@ inline std::vector<float> DequantizeQuantizationFloat32(
             }
         });
     return out;
+}
+
+namespace detail
+{
+
+inline std::int64_t CheckedMultiply(std::int64_t left, std::int64_t right,
+                                    const std::string &what)
+{
+    if (left < 0 || right < 0)
+        throw QuantizationError(what + " must be nonnegative");
+    if (left != 0 && right > std::numeric_limits<std::int64_t>::max() / left)
+        throw QuantizationError(what + " overflows int64");
+    return left * right;
+}
+
+inline std::size_t CheckedPayloadBytes(std::int64_t count,
+                                       std::size_t element_size,
+                                       const std::string &label)
+{
+    if (count < 0)
+        throw QuantizationError(label + " element count must be nonnegative");
+    if (element_size == 0)
+        throw QuantizationError(label + " has an unsupported dtype");
+    const std::size_t maximum = std::numeric_limits<std::size_t>::max();
+    if (static_cast<std::size_t>(count) > maximum / element_size)
+        throw QuantizationError(label + " payload size overflows");
+    return static_cast<std::size_t>(count) * element_size;
+}
+
+inline void RequireParameterPayloadBytes(const IRTensor &tensor,
+                                         std::int64_t count,
+                                         const std::string &label)
+{
+    const std::size_t expected =
+        CheckedPayloadBytes(count, DataTypeSize(tensor.dtype), label);
+    if (tensor.data.size() != expected)
+        throw QuantizationError(label + " payload size mismatch");
+}
+
+inline std::size_t CheckedSliceOffset(std::int64_t index, std::size_t stride,
+                                      std::size_t total_bytes)
+{
+    if (index < 0)
+        throw QuantizationError("slice index must be nonnegative");
+    const auto unsigned_index = static_cast<std::size_t>(index);
+    if (stride != 0 && unsigned_index > total_bytes / stride)
+        throw QuantizationError("slice offset exceeds payload");
+    const std::size_t offset = unsigned_index * stride;
+    if (offset > total_bytes)
+        throw QuantizationError("slice offset exceeds payload");
+    return offset;
+}
+
+inline std::vector<std::int64_t> CanonicalStride(
+    const std::vector<std::int64_t> &shape)
+{
+    std::vector<std::int64_t> stride(shape.size(), 1);
+    std::int64_t running = 1;
+    for (std::size_t i = shape.size(); i-- > 0;)
+    {
+        stride[i] = running;
+        running *= shape[i] == 0 ? 1 : shape[i];
+    }
+    return stride;
+}
+
+inline IRTensor CanonicalSlice(const IRTensor &source, DataType dtype,
+                               const std::vector<std::int64_t> &shape,
+                               std::size_t offset_bytes,
+                               std::size_t slice_bytes)
+{
+    if (offset_bytes > source.data.size() ||
+        slice_bytes > source.data.size() - offset_bytes)
+    {
+        throw QuantizationError("expert slice exceeds parameter payload");
+    }
+    IRTensor slice;
+    slice.dtype = dtype;
+    slice.shape = shape;
+    slice.stride = CanonicalStride(shape);
+    slice.storage_offset = 0;
+    slice.flags = kFlagCanonicalContiguous;
+    slice.data.resize(slice_bytes);
+    if (slice_bytes != 0)
+    {
+        std::memcpy(slice.data.data(), source.data.data() + offset_bytes,
+                    slice_bytes);
+    }
+    return slice;
+}
+
+inline IRTensor CanonicalFloat32Tensor(
+    const std::vector<std::int64_t> &shape, const std::vector<float> &values)
+{
+    IRTensor tensor;
+    tensor.dtype = DataType::kFloat32;
+    tensor.shape = shape;
+    tensor.stride = CanonicalStride(shape);
+    tensor.storage_offset = 0;
+    tensor.flags = kFlagCanonicalContiguous;
+    tensor.data.resize(values.size() * sizeof(float));
+    if (!values.empty())
+    {
+        std::memcpy(tensor.data.data(), values.data(), tensor.data.size());
+    }
+    return tensor;
+}
+
+template <typename ParameterMap>
+inline IRTensor DequantizeExpertSliceToFloat32Impl(
+    const IRTensor &weight, const QuantizationSpec &spec,
+    std::int64_t expert_idx, const ParameterMap &parameter_tensors)
+{
+    if (spec.logical_shape.size() != 3)
+    {
+        throw QuantizationError(
+            "expert slice dequantization requires a rank-3 [E, O, I] descriptor");
+    }
+    const std::int64_t experts = spec.logical_shape[0];
+    const std::int64_t out_features = spec.logical_shape[1];
+    const std::int64_t in_features = spec.logical_shape[2];
+    if (experts < 0 || out_features < 0 || in_features < 0)
+        throw QuantizationError(
+            "expert slice logical_shape dimensions must be nonnegative");
+    if (expert_idx < 0 || expert_idx >= experts)
+    {
+        throw std::out_of_range(
+            "expert_idx " + std::to_string(expert_idx) + " is outside [0, " +
+            std::to_string(experts) + ")");
+    }
+    const bool affine = spec.IsMlxAffine();
+    const bool microscaling = spec.IsMlxMicroscaling();
+    if (!affine && !microscaling)
+    {
+        throw QuantizationError(
+            "expert slice dequantization supports only MLX affine and MLX microscaling schemes");
+    }
+    if (spec.granularity != "per_group")
+        throw QuantizationError(
+            "expert slice dequantization requires per_group granularity");
+    if (!spec.has_axis || spec.axis != 2)
+        throw QuantizationError(
+            "expert slice dequantization requires axis == 2");
+    if (!spec.has_group_size || spec.group_size < 1)
+        throw QuantizationError("group_size must be an integer >= 1");
+    if (affine)
+    {
+        if (spec.group_size != 32 && spec.group_size != 64 &&
+            spec.group_size != 128)
+            throw QuantizationError(
+                "MLX affine group_size must be 32, 64, or 128");
+        if (spec.has_zero_point || spec.has_codebook || !spec.has_bias)
+            throw QuantizationError(
+                "MLX affine quantization requires a bias and no zero point");
+        if (spec.has_global_scale)
+            throw QuantizationError(
+                "global scale is only supported for mlx-nvfp4/v1");
+        if (spec.bias_value_id == spec.scale_value_id)
+            throw QuantizationError(
+                "scale and bias must have distinct value IDs");
+    }
+    else
+    {
+        const std::int64_t expected_group =
+            spec.scheme == "mlx-nvfp4/v1" ? 16 : 32;
+        if (spec.group_size != expected_group)
+            throw QuantizationError(
+                "MLX microscaling " + spec.scheme + " requires group_size " +
+                std::to_string(expected_group));
+        if (spec.has_zero_point || spec.has_codebook || spec.has_bias)
+            throw QuantizationError(
+                "MLX microscaling quantization requires no bias, zero point, or codebook");
+        if (spec.has_global_scale && spec.scheme != "mlx-nvfp4/v1")
+            throw QuantizationError(
+                "global scale is only supported for mlx-nvfp4/v1");
+        if (spec.has_global_scale &&
+            spec.global_scale_value_id == spec.scale_value_id)
+            throw QuantizationError(
+                "scale and global_scale must have distinct value IDs");
+    }
+    if (in_features % spec.group_size != 0)
+        throw QuantizationError(
+            "logical_shape[2] must be divisible by group_size");
+
+    const DataType expected_dtype = StorageDataType(spec);
+    if (weight.dtype != expected_dtype || weight.shape != spec.logical_shape)
+    {
+        throw QuantizationError(
+            "weight must have dtype " + spec.storage_dtype + " and shape " +
+            ShapeText(spec.logical_shape) + " matching the descriptor");
+    }
+
+    const std::int64_t expert_numel = CheckedMultiply(
+        out_features, in_features, "expert element count");
+    const std::int64_t total_numel = CheckedMultiply(
+        experts, expert_numel, "weight element count");
+    std::size_t expert_bytes = 0;
+    if (expected_dtype == DataType::kUInt2)
+    {
+        if (expert_numel % 4 != 0)
+            throw QuantizationError(
+                "uint2 expert slice requires O * I divisible by 4 for exact byte alignment");
+        expert_bytes = static_cast<std::size_t>(expert_numel / 4);
+        ValidateCodePayload(weight);
+    }
+    else if (expected_dtype == DataType::kUInt4)
+    {
+        if (expert_numel % 2 != 0)
+            throw QuantizationError(
+                "uint4 expert slice requires O * I divisible by 2 for exact byte alignment");
+        expert_bytes = static_cast<std::size_t>(expert_numel / 2);
+        ValidateCodePayload(weight);
+    }
+    else if (expected_dtype == DataType::kUInt8)
+    {
+        expert_bytes = static_cast<std::size_t>(expert_numel);
+        ValidateCodePayload(weight);
+    }
+    else if (expected_dtype == DataType::kFloat8E4M3FN)
+    {
+        if (weight.data.size() != static_cast<std::size_t>(total_numel))
+            throw QuantizationError("FP8 codes payload size mismatch");
+        expert_bytes = static_cast<std::size_t>(expert_numel);
+    }
+    else
+    {
+        throw QuantizationError("unsupported MLX expert storage dtype");
+    }
+
+    const std::int64_t groups_per_row = in_features / spec.group_size;
+    const std::int64_t param_elems_per_expert = CheckedMultiply(
+        out_features, groups_per_row, "parameter element count");
+    const std::int64_t total_param_elems = CheckedMultiply(
+        experts, param_elems_per_expert, "parameter total element count");
+    const std::vector<std::int64_t> full_param_shape = {
+        experts, out_features, groups_per_row};
+    const std::vector<std::int64_t> slice_param_shape = {
+        out_features, groups_per_row};
+
+    std::map<std::int64_t, IRTensor> slice_parameters;
+    if (affine)
+    {
+        const IRTensor &scale_tensor = Parameter(
+            parameter_tensors, spec.scale_value_id, "scale");
+        RequireMlxParameter(scale_tensor, full_param_shape, "scale");
+        RequireParameterPayloadBytes(scale_tensor, total_param_elems, "scale");
+        const IRTensor &bias_tensor = Parameter(
+            parameter_tensors, spec.bias_value_id, "bias");
+        RequireMlxParameter(bias_tensor, full_param_shape, "bias");
+        RequireParameterPayloadBytes(bias_tensor, total_param_elems, "bias");
+
+        const std::size_t scale_bytes = CheckedPayloadBytes(
+            param_elems_per_expert, DataTypeSize(scale_tensor.dtype), "scale");
+        const std::size_t scale_offset = CheckedSliceOffset(
+            expert_idx, scale_bytes, scale_tensor.data.size());
+        slice_parameters.emplace(
+            spec.scale_value_id,
+            CanonicalSlice(scale_tensor, scale_tensor.dtype, slice_param_shape,
+                           scale_offset, scale_bytes));
+        const std::size_t bias_bytes = CheckedPayloadBytes(
+            param_elems_per_expert, DataTypeSize(bias_tensor.dtype), "bias");
+        const std::size_t bias_offset = CheckedSliceOffset(
+            expert_idx, bias_bytes, bias_tensor.data.size());
+        slice_parameters.emplace(
+            spec.bias_value_id,
+            CanonicalSlice(bias_tensor, bias_tensor.dtype, slice_param_shape,
+                           bias_offset, bias_bytes));
+    }
+    else
+    {
+        const DataType scale_dtype = spec.scheme == "mlx-nvfp4/v1"
+            ? DataType::kFloat8E4M3FN
+            : DataType::kUInt8;
+        const IRTensor &scale_tensor = Parameter(
+            parameter_tensors, spec.scale_value_id, "scale");
+        RequireParameterShape(scale_tensor, scale_dtype, full_param_shape,
+                              "scale");
+        RequireParameterPayloadBytes(scale_tensor, total_param_elems, "scale");
+        const std::size_t scale_bytes = CheckedPayloadBytes(
+            param_elems_per_expert, DataTypeSize(scale_tensor.dtype), "scale");
+        const std::size_t scale_offset = CheckedSliceOffset(
+            expert_idx, scale_bytes, scale_tensor.data.size());
+        slice_parameters.emplace(
+            spec.scale_value_id,
+            CanonicalSlice(scale_tensor, scale_tensor.dtype, slice_param_shape,
+                           scale_offset, scale_bytes));
+        if (spec.has_global_scale)
+        {
+            const IRTensor &global_tensor = Parameter(
+                parameter_tensors, spec.global_scale_value_id, "global scale");
+            RequireParameterShape(global_tensor, DataType::kFloat32, {},
+                                  "global scale");
+            if (global_tensor.data.size() != sizeof(float))
+                throw QuantizationError(
+                    "global scale must be a float32 scalar");
+            slice_parameters.emplace(spec.global_scale_value_id, global_tensor);
+        }
+    }
+
+    const std::size_t codes_offset = CheckedSliceOffset(
+        expert_idx, expert_bytes, weight.data.size());
+    IRTensor codes_slice = CanonicalSlice(
+        weight, expected_dtype, {out_features, in_features}, codes_offset,
+        expert_bytes);
+
+    QuantizationSpec slice_spec = spec;
+    slice_spec.logical_shape = {out_features, in_features};
+    slice_spec.axis = 1;
+
+    const std::vector<float> values = DequantizeQuantizationFloat32(
+        slice_spec, codes_slice, slice_parameters);
+    return CanonicalFloat32Tensor({out_features, in_features}, values);
+}
+
+} // namespace detail
+
+// Dequantize one expert slice [expert_idx, :, :] from a rank-3
+// [num_experts, out_features, in_features] MLX affine or MLX microscaling
+// weight (axis == 2, per_group) into a canonical contiguous [out_features,
+// in_features] float32 IRTensor.  Only the selected expert's codes and
+// parameter rows are copied; inactive experts are never materialized.
+inline IRTensor DequantizeExpertSliceToFloat32(
+    const IRTensor &weight, const QuantizationSpec &spec,
+    std::int64_t expert_idx,
+    const std::unordered_map<std::int64_t, IRTensor> &parameter_tensors)
+{
+    return detail::DequantizeExpertSliceToFloat32Impl(
+        weight, spec, expert_idx, parameter_tensors);
+}
+
+inline IRTensor DequantizeExpertSliceToFloat32(
+    const IRTensor &weight, const QuantizationSpec &spec,
+    std::int64_t expert_idx,
+    const std::map<std::int64_t, IRTensor> &parameter_tensors)
+{
+    return detail::DequantizeExpertSliceToFloat32Impl(
+        weight, spec, expert_idx, parameter_tensors);
 }
 
 } // namespace inferref

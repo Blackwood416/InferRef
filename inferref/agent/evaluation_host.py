@@ -52,9 +52,15 @@ from inferref.agent.adapter import (
     _windows_process_creationflags,
 )
 from inferref.agent.evaluation import (
+    ALIGNMENT_ADAPTER_URI,
+    ALIGNMENT_SCENARIO_URI,
+    ALIGNMENT_SESSION_URI,
+    ALIGNMENT_TOOLS,
+    ALIGNMENT_TRACE_URI,
     ATTESTATION_FORMAT,
     ATTESTATION_VERSION,
     CANDIDATE_URI,
+    ENGINE_RUN_TOOLS,
     EVALUATION_REPORT_FORMAT,
     EVALUATION_REPORT_VERSION,
     RUNS_URI,
@@ -892,6 +898,26 @@ def build_public_attestation(
     return attestation
 
 
+def _executed_engine_runs(
+    audit_records: Sequence[Mapping[str, Any]],
+    tools: frozenset[str],
+) -> list[Mapping[str, Any]]:
+    """Return audit records for *tools* that consumed one engine run."""
+
+    runs: list[Mapping[str, Any]] = []
+    previous_runs = 0
+    for item in audit_records:
+        engine_runs = item.get("engine_runs")
+        if isinstance(engine_runs, int) and not isinstance(engine_runs, bool):
+            delta = engine_runs - previous_runs
+            previous_runs = engine_runs
+        else:
+            delta = 0
+        if item.get("tool") in tools and delta == 1:
+            runs.append(item)
+    return runs
+
+
 def assess_candidate(
     benchmark: EvaluationBenchmark,
     *,
@@ -950,13 +976,17 @@ def assess_candidate(
         for name in set(initial_host_hashes) | set(final_host_hashes)
         if initial_host_hashes.get(name) != final_host_hashes.get(name)
     )
-    visible_tool = CHECKER_TOOL if no_inferref else "inferref_run_engine"
-    visible_runs = [
-        item for item in audit_records if item.get("tool") == visible_tool
-    ]
+    visible_tools = (
+        frozenset({CHECKER_TOOL}) if no_inferref else frozenset(ENGINE_RUN_TOOLS)
+    )
+    visible_runs = _executed_engine_runs(audit_records, visible_tools)
     pass_status = "ok" if no_inferref else "pass"
+    pass_tools = (
+        frozenset({CHECKER_TOOL}) if no_inferref else frozenset({"inferref_run_engine"})
+    )
     historical_visible_pass = any(
-        item.get("status") == pass_status for item in visible_runs
+        item.get("status") == pass_status and item.get("tool") in pass_tools
+        for item in visible_runs
     )
 
     classification = "pass"
@@ -1369,10 +1399,7 @@ def _agent_command(
                 + "\n",
                 encoding="utf-8",
             )
-            tools = (
-                "Read,Edit,mcp__inferref__inferref_capabilities,"
-                "mcp__inferref__inferref_context,mcp__inferref__inferref_run_engine"
-            )
+            tools = _claude_tool_list(benchmark)
             mcp_args = [
                 "--strict-mcp-config",
                 "--mcp-config",
@@ -2136,10 +2163,67 @@ def _run_process(
     )
 
 
+def _claude_tool_list(benchmark: EvaluationBenchmark) -> str:
+    tools = ["Read", "Edit"]
+    tools.extend(
+        f"mcp__inferref__{tool}" for tool in benchmark.required_tools
+    )
+    return ",".join(tools)
+
+
+def _candidate_alignment_instructions(benchmark: EvaluationBenchmark) -> str:
+    alignment = benchmark.alignment
+    required_alignment = [
+        tool for tool in benchmark.required_tools if tool in ALIGNMENT_TOOLS
+    ]
+    if alignment is None and not required_alignment:
+        return ""
+    if alignment is None:
+        return (
+            "This benchmark manifest also requires these alignment/verification "
+            "tools: "
+            + ", ".join(required_alignment)
+            + ". This benchmark provides no visible alignment trace, so "
+            "inferref_alignment_init returns alignment_unavailable; call the "
+            "required tool(s) once so they appear in the required-tool audit. "
+        )
+    scenario = (
+        f", scenario={ALIGNMENT_SCENARIO_URI}" if alignment.scenario else ""
+    )
+    instructions = (
+        "This benchmark provides a visible hierarchical alignment trace; use "
+        "the opaque alignment URIs reported by inferref_capabilities. Call "
+        f"inferref_alignment_init with trace={ALIGNMENT_TRACE_URI}, "
+        f"adapter={ALIGNMENT_ADAPTER_URI}{scenario}, then "
+        "inferref_alignment_plan, inferref_alignment_run with "
+        f"session={ALIGNMENT_SESSION_URI}, adapter={ALIGNMENT_ADAPTER_URI}, "
+        "and inferref_alignment_narrow. After each engine patch call "
+        f"inferref_verify_patch with session={ALIGNMENT_SESSION_URI}. You may "
+        "also call inferref_alignment_status, inferref_alignment_summary, "
+        "inferref_alignment_note, and inferref_alignment_report as needed. "
+        "Each inferref_alignment_run and inferref_verify_patch consumes one "
+        "engine run. "
+    )
+    if required_alignment:
+        instructions += (
+            "Call every required alignment/verification tool at least once: "
+            + ", ".join(required_alignment)
+            + ". "
+        )
+    return instructions
+
+
 def _candidate_prompt(benchmark: EvaluationBenchmark) -> str:
     task = (benchmark.directory / benchmark.task).read_text(encoding="utf-8")
     engine = (benchmark.directory / benchmark.editable_paths[0]).read_text(
         encoding="utf-8"
+    )
+    alignment_instructions = _candidate_alignment_instructions(benchmark)
+    finish = (
+        "Finish only after the repaired engine passes inferref_run_engine and "
+        "inferref_verify_patch."
+        if benchmark.alignment is not None
+        else "Finish only after the tool returns status pass."
     )
     return (
         "Repair this isolated candidate. The complete task and initial engine are "
@@ -2148,8 +2232,9 @@ def _candidate_prompt(benchmark: EvaluationBenchmark) -> str:
         "You may edit only engine.py. You must call inferref_capabilities, then "
         f"inferref_context with path {VISIBLE_URI}, and use inferref_run_engine with "
         f"testcase={VISIBLE_URI}, adapter={CANDIDATE_URI}, runs_root={RUNS_URI}. "
-        f"Use no more than {benchmark.max_engine_runs} engine runs. Finish only after "
-        "the tool returns status pass. Do not create or modify any other file.\n\n"
+        f"{alignment_instructions}"
+        f"Use no more than {benchmark.max_engine_runs} engine runs. {finish} "
+        "Do not create or modify any other file.\n\n"
         f"--- TASK.md ---\n{task}\n--- engine.py ---\n{engine}"
     )
 

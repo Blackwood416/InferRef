@@ -48,6 +48,9 @@ means the runtime is ready; a `warn` for PyTorch is fine when you only run the
 engine-side loop. Use `inferref doctor --frontend mlx` to require a working MLX
 frontend, `inferref doctor --frontend all` to require both PyTorch and MLX, and
 `inferref doctor --device metal` to require Metal on macOS Apple Silicon.
+`frontends.mlx.capabilities` in the JSON report probes `affine_bits`,
+`mxfp4`/`mxfp8`/`nvfp4` quantize modes and `nvfp4_global_scale_matmul` safely
+(returning complete all-false probe results when MLX or its backend is absent).
 
 For an MLX model, `inferref.frontend.mlx.compile_mlx_step_trace` records a
 module/region-level `TracePackage` that feeds `inferref align init` like any
@@ -71,7 +74,11 @@ with the weight last, and capture an optional nvfp4 `global_scale` attribute as
 a scalar `float32` parameter. Microscaling leaves reject non-`None` `biases`,
 wrong bits/group sizes or ranks, invalid E8M0/FP8 bytes and non-finite/non-scalar
 `global_scale`; unrecognized multi-input or wrong-rank quantized leaves fail
-closed.
+closed. On MLX builds that reject `global_scale` on both
+`mx.quantized_matmul` and `mx.dequantize`, tracing an nvfp4 module with a
+non-`None` `global_scale` raises a clear `HierarchicalTraceError`; builds that
+lack it only in `quantized_matmul` but support `mx.dequantize` remain
+capturable and are reported by `frontends.mlx.capabilities`.
 `trace_mlx_lm_step` wraps one prefill or decode step for a caller-supplied
 compatible model without importing `mlx_lm` (so it works on Windows `mlx-cpu`
 too); `prompt_tokens` must be 2D `[batch, seq_len]`. The upstream `mlx_lm`
@@ -198,7 +205,7 @@ The response is the standard envelope:
   "operation": "capabilities",
   "status": "ok",
   "data": {
-    "inferref_version": "0.15.0",
+    "inferref_version": "0.15.1",
     "formats": {"trace": "...", "testcase": "...", "suite": "...", "scenario": "...", "tensor": "...", "engine_adapter": "..."},
     "operations": [
       {"name": "context", "mutates": false, "description": "..."},

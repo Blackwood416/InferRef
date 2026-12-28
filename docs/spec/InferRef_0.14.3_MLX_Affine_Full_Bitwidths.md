@@ -1,6 +1,6 @@
 # InferRef 0.14.3 Specification — Complete MLX Affine Bit-Widths (2 / 3 / 5 / 6-bit)
 
-- **Status**: Draft Specification (Target Release: `0.14.3`)
+- **Status**: Implemented in `0.14.3` (released 2026-12-19)
 - **Baseline**: InferRef `0.14.2` (supports `mlx-affine-uint4/v1` and `mlx-affine-uint8/v1`)
 - **Scope**: Extend the MLX Affine quantization family across Python core, C++ header-only runtime, offline importer, built-in contracts, and `inferref[mlx]` frontend to cover all MLX `affine` bit-widths (`2, 3, 4, 5, 6, 8`-bit) with **zero wire format changes**.
 - **Explicit Non-Goals (Deferred to `0.15.0`)**: Microscaling float formats (`mxfp4`, `mxfp8`, `nvfp4`) and MoE multi-input ops (`QuantizedSwitchLinear` / `QuantizedGatherMM`).

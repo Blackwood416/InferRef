@@ -20,8 +20,14 @@ mcp = pytest.importorskip("mcp")
 from mcp import Client
 
 from inferref.agent import evaluation_host, evaluation_worker
+from inferref.agent.ablation.checker import CHECKER_TOOL, load_checker_audit
 from inferref.agent.evaluation import (
+    ALIGNMENT_ADAPTER_URI,
+    ALIGNMENT_SESSION_URI,
+    ALIGNMENT_TRACE_URI,
     CANDIDATE_URI,
+    EVALUATION_TOOLS,
+    REQUIRED_TOOLS,
     RUNS_URI,
     VISIBLE_URI,
     EvaluationBenchmark,
@@ -110,6 +116,35 @@ HARD_TASK_SPOILERS = {
 
 def _benchmark() -> EvaluationBenchmark:
     return EvaluationBenchmark.load(BENCHMARK_PATH)
+
+
+def _alignment_benchmark(
+    tmp_path: Path,
+    *,
+    required_tools: tuple[str, ...] | None = None,
+    with_alignment: bool = True,
+) -> EvaluationBenchmark:
+    directory = tmp_path / "benchmark"
+    directory.mkdir()
+    manifest = json.loads(BENCHMARK_PATH.read_text(encoding="utf-8"))
+    manifest["workspace_template"] = ["engine.py", "TASK.md"]
+    for name in ("engine.py", "TASK.md"):
+        (directory / name).write_bytes((BENCHMARK_PATH.parent / name).read_bytes())
+    if with_alignment:
+        (directory / "trace").mkdir()
+        (directory / "adapter.json").write_text("{}", encoding="utf-8")
+        manifest["workspace_template"].extend(["trace", "adapter.json"])
+        manifest["alignment"] = {
+            "trace": "trace",
+            "adapter": "adapter.json",
+            "session_name": "parity",
+        }
+    manifest["candidate"]["required_tools"] = list(
+        required_tools or EVALUATION_TOOLS
+    )
+    path = directory / "benchmark.json"
+    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return EvaluationBenchmark.load(path)
 
 
 def _process(
@@ -3339,3 +3374,246 @@ def test_hard_benchmarks_do_not_require_torch() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+def test_candidate_prompt_keeps_core_semantics_without_alignment() -> None:
+    benchmark = _benchmark()
+    prompt = evaluation_host._candidate_prompt(benchmark)
+
+    assert "inferref_capabilities" in prompt
+    assert f"inferref_context with path {VISIBLE_URI}" in prompt
+    assert (
+        f"testcase={VISIBLE_URI}, adapter={CANDIDATE_URI}, runs_root={RUNS_URI}"
+        in prompt
+    )
+    assert "You may edit only engine.py" in prompt
+    assert "Use no more than 4 engine runs." in prompt
+    assert "Finish only after the tool returns status pass." in prompt
+    assert "inferref_alignment_init" not in prompt
+    assert "inferref_verify_patch" not in prompt
+
+
+def test_candidate_prompt_mentions_alignment_tools_and_loop(tmp_path: Path) -> None:
+    benchmark = _alignment_benchmark(tmp_path)
+    prompt = evaluation_host._candidate_prompt(benchmark)
+
+    for tool in EVALUATION_TOOLS:
+        assert tool in prompt, tool
+    assert f"trace={ALIGNMENT_TRACE_URI}" in prompt
+    assert f"adapter={ALIGNMENT_ADAPTER_URI}" in prompt
+    assert f"session={ALIGNMENT_SESSION_URI}" in prompt
+    assert "visible hierarchical alignment trace" in prompt
+    assert "consumes one engine run" in prompt
+    assert str(tmp_path) not in prompt
+    assert str(benchmark.directory) not in prompt
+
+
+def test_candidate_prompt_mentions_required_alignment_tools_without_trace(
+    tmp_path: Path,
+) -> None:
+    required = (
+        *REQUIRED_TOOLS,
+        "inferref_alignment_init",
+    )
+    benchmark = _alignment_benchmark(
+        tmp_path, required_tools=required, with_alignment=False
+    )
+    prompt = evaluation_host._candidate_prompt(benchmark)
+
+    for tool in required:
+        assert tool in prompt, tool
+    assert "no visible alignment trace" in prompt
+    assert "alignment_unavailable" in prompt
+    assert "eval://alignment/" not in prompt
+    assert str(tmp_path) not in prompt
+
+
+def test_manifest_rejects_non_init_alignment_tools_without_trace(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(
+        AgentProtocolError,
+        match="may only require inferref_alignment_init",
+    ):
+        _alignment_benchmark(
+            tmp_path,
+            required_tools=(
+                *REQUIRED_TOOLS,
+                "inferref_alignment_init",
+                "inferref_verify_patch",
+            ),
+            with_alignment=False,
+        )
+
+
+def test_claude_driver_exposes_alignment_required_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    benchmark = _alignment_benchmark(tmp_path)
+    monkeypatch.setattr(evaluation_host, "_agent_executable", lambda agent: [agent])
+    session_root = tmp_path / "session"
+    session_root.mkdir()
+
+    command = evaluation_host._agent_command(
+        "claude",
+        "opus",
+        benchmark,
+        tmp_path / "workspace",
+        session_root,
+        tmp_path / "audit.jsonl",
+        claude_model_override="opus",
+    )
+
+    tools = command[command.index("--tools") + 1].split(",")
+    assert tools == [
+        "Read",
+        "Edit",
+        *(f"mcp__inferref__{tool}" for tool in EVALUATION_TOOLS),
+    ]
+    assert command[command.index("--allowedTools") + 1].split(",") == tools
+
+
+def test_visible_runs_counts_all_engine_consuming_tools(tmp_path: Path) -> None:
+    benchmark = _benchmark()
+    workspace = prepare_workspace(benchmark, tmp_path / "workspace")
+    engine = workspace / "engine.py"
+    engine.write_text(
+        engine.read_text(encoding="utf-8").replace(WRONG, FIXED), encoding="utf-8"
+    )
+    initial = workspace_hashes(workspace)
+    records = [
+        {
+            **_audit_record(1),
+            "tool": "inferref_capabilities",
+            "operation": "capabilities",
+            "status": "ok",
+            "engine_runs": 0,
+            "diagnostic_codes": [],
+        },
+        {
+            **_audit_record(2),
+            "tool": "inferref_context",
+            "operation": "context",
+            "status": "ok",
+            "engine_runs": 0,
+            "diagnostic_codes": [],
+        },
+        {
+            **_audit_record(3),
+            "tool": "inferref_run_engine",
+            "operation": "run_engine",
+            "status": "pass",
+            "engine_runs": 1,
+            "diagnostic_codes": [],
+        },
+        {
+            **_audit_record(4),
+            "tool": "inferref_alignment_init",
+            "operation": "alignment_init",
+            "status": "pass",
+            "engine_runs": 1,
+            "diagnostic_codes": [],
+        },
+        {
+            **_audit_record(5),
+            "tool": "inferref_alignment_run",
+            "operation": "alignment_run",
+            "status": "fail",
+            "engine_runs": 2,
+            "diagnostic_codes": [],
+        },
+        {
+            **_audit_record(6),
+            "tool": "inferref_verify_patch",
+            "operation": "verify_patch",
+            "status": "pass",
+            "engine_runs": 3,
+            "diagnostic_codes": [],
+        },
+        {
+            **_audit_record(7),
+            "tool": "inferref_alignment_run",
+            "operation": "alignment_run",
+            "status": "error",
+            "engine_runs": 3,
+            "diagnostic_codes": ["path_not_allowed"],
+        },
+    ]
+    audit_path = tmp_path / "audit.jsonl"
+    _write_sealed_audit(audit_path, records)
+    audit = load_audit(audit_path)
+    assert audit.valid, audit.error
+
+    result = assess_candidate(
+        benchmark,
+        agent="fake",
+        model="fake",
+        workspace=workspace,
+        agent_root=tmp_path / "agent",
+        process=_process(tmp_path),
+        initial_hashes=initial,
+        final_hashes=workspace_hashes(workspace),
+        audit=audit,
+    )
+
+    assert result["classification"] == "pass"
+    assert result["visible"]["runs"] == 3
+    assert result["visible"]["historical_passed"] is True
+
+
+def test_no_inferref_visible_runs_counts_only_executed_checker_calls(
+    tmp_path: Path,
+) -> None:
+    benchmark = _benchmark()
+    workspace = prepare_workspace(benchmark, tmp_path / "workspace")
+    engine = workspace / "engine.py"
+    engine.write_text(
+        engine.read_text(encoding="utf-8").replace(WRONG, FIXED), encoding="utf-8"
+    )
+    initial = workspace_hashes(workspace)
+    records = [
+        {
+            "tool": CHECKER_TOOL,
+            "operation": "run_engine",
+            "status": "fail",
+            "engine_runs": 1,
+            "diagnostic_codes": [],
+        },
+        {
+            "tool": CHECKER_TOOL,
+            "operation": "run_engine",
+            "status": "error",
+            "engine_runs": 1,
+            "diagnostic_codes": ["path_not_allowed"],
+        },
+        {
+            "tool": CHECKER_TOOL,
+            "operation": "run_engine",
+            "status": "ok",
+            "engine_runs": 2,
+            "diagnostic_codes": [],
+        },
+    ]
+    audit_path = tmp_path / "audit.jsonl"
+    _write_sealed_audit(audit_path, records)
+    audit = load_checker_audit(
+        audit_path, max_engine_runs=benchmark.max_engine_runs
+    )
+    assert audit.valid, audit.error
+
+    result = assess_candidate(
+        benchmark,
+        agent="fake",
+        model="fake",
+        workspace=workspace,
+        agent_root=tmp_path / "agent",
+        process=_process(tmp_path),
+        initial_hashes=initial,
+        final_hashes=workspace_hashes(workspace),
+        audit=audit,
+        arm="no_inferref",
+    )
+
+    assert result["classification"] == "pass"
+    assert result["visible"]["runs"] == 2
+    assert result["visible"]["historical_passed"] is True

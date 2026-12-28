@@ -38,6 +38,7 @@ from typing import Any
 
 import numpy as np
 
+from inferref import doctor as _doctor
 from inferref.frontend.mlx import convert
 from inferref.ir.graph import Graph, GraphIO
 from inferref.ir.manifest import (
@@ -1208,6 +1209,16 @@ def _prepare_microscaling_quantized_leaf(
         if not np.all(np.isfinite(global_scale_np)):
             raise HierarchicalTraceError(
                 f"quantized leaf {label!r}: global_scale must be finite"
+            )
+        if _doctor.probe_mlx_nvfp4_global_scale_capture(adapter) is False:
+            mlx_version = getattr(adapter, "__version__", None) or "unknown"
+            raise HierarchicalTraceError(
+                f"quantized leaf {label!r}: nvfp4 global_scale requires an MLX "
+                "build whose mx.quantized_matmul or mx.dequantize accepts "
+                "global_scale (MLX >= 0.33.0 with nvfp4 global_scale support); "
+                f"the active MLX {mlx_version} build rejects global_scale on "
+                "both entry points. Upgrade MLX or remove global_scale from "
+                "the module."
             )
 
     storage_dtype = MLX_MICROSCALING_SCHEMES[scheme]

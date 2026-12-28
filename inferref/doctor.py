@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.metadata
+import inspect
 import platform
 import re
 import sys
@@ -16,6 +17,14 @@ DOCTOR_FORMAT_VERSION = "0.1"
 
 FRONTENDS = ("auto", "pytorch", "mlx", "all")
 _DEVICE_PATTERN = r"(?:cpu|cuda|xpu|metal)(?::[0-9]+)?"
+
+#: Static MLX affine contract list; the bit-widths are independent of the build.
+MLX_AFFINE_BITS: tuple[int, ...] = (2, 3, 4, 5, 6, 8)
+_MLX_QUANTIZE_MODE_SHAPES: dict[str, tuple[int, int]] = {
+    "mxfp4": (4, 32),
+    "mxfp8": (8, 32),
+    "nvfp4": (4, 16),
+}
 
 
 @dataclass(frozen=True)
@@ -402,6 +411,7 @@ def _mlx_gpu_backend(mx_module: Any | None) -> str:
 
 def _frontends_section(torch_module: Any | None, mlx_state: dict[str, Any]) -> dict[str, Any]:
     torch_version = getattr(torch_module, "__version__", None) if torch_module else None
+    mlx_module = mlx_state.get("_mx") if mlx_state.get("installed") else None
     return {
         "pytorch": {
             "installed": torch_module is not None,
@@ -413,8 +423,367 @@ def _frontends_section(torch_module: Any | None, mlx_state: dict[str, Any]) -> d
             "backend": mlx_state["backend"],
             "backend_ok": mlx_state["backend_ok"],
             "mlx_lm_version": mlx_state["mlx_lm_version"],
+            "capabilities": probe_mlx_capabilities(mlx_module),
         },
     }
+
+
+def probe_mlx_capabilities(mx: Any | None) -> dict[str, Any]:
+    """Probe MLX build capabilities with tiny, exception-safe checks.
+
+    The static affine bit-width contract is always present. Every boolean probe
+    is false when ``mx`` is unavailable and any exception raised by a fake or
+    partially installed MLX build is contained.
+    """
+    capabilities: dict[str, Any] = {
+        "affine_bits": list(MLX_AFFINE_BITS),
+        "mxfp4": False,
+        "mxfp8": False,
+        "nvfp4": False,
+        "nvfp4_global_scale_matmul": False,
+    }
+    if mx is None:
+        return capabilities
+    for mode, (bits, group_size) in _MLX_QUANTIZE_MODE_SHAPES.items():
+        try:
+            capabilities[mode] = _mlx_quantize_mode_supported(
+                mx, mode, bits=bits, group_size=group_size
+            )
+        except Exception:
+            capabilities[mode] = False
+    try:
+        capabilities["nvfp4_global_scale_matmul"] = (
+            probe_mlx_nvfp4_global_scale_matmul(mx) is True
+        )
+    except Exception:
+        capabilities["nvfp4_global_scale_matmul"] = False
+    return capabilities
+
+
+def _nvfp4_global_scale_support(mx: Any) -> tuple[bool | None, bool | None]:
+    """Probe ``quantized_matmul`` and ``dequantize`` global_scale support."""
+
+    matmul_state = _probe_mlx_global_scale_callable(mx, "quantized_matmul")
+    dequantize_state = _probe_mlx_global_scale_callable(mx, "dequantize")
+    return matmul_state, dequantize_state
+
+
+def _probe_mlx_global_scale_callable(mx: Any, name: str) -> bool | None:
+    fn = getattr(mx, name, None)
+    if not callable(fn):
+        return None
+    state = _callable_keyword_support(fn, "global_scale")
+    if state is not None:
+        return state
+    return _tiny_nvfp4_global_scale_callable_probe(mx, fn, name)
+
+
+def probe_mlx_nvfp4_global_scale_matmul(mx: Any | None) -> bool | None:
+    """Return tri-state support for ``nvfp4`` ``global_scale`` in MLX.
+
+    ``True`` means ``mx.quantized_matmul`` accepts ``global_scale`` (or, when
+    that entry point is not introspectable, ``mx.dequantize`` does); ``False``
+    means ``mx.quantized_matmul`` definitively rejects it; ``None`` means a
+    duck-typed adapter does not expose enough information to decide.
+    """
+
+    if mx is None:
+        return None
+    matmul_state, dequantize_state = _nvfp4_global_scale_support(mx)
+    if matmul_state is not None:
+        return matmul_state
+    return dequantize_state
+
+
+def probe_mlx_nvfp4_global_scale_capture(mx: Any | None) -> bool | None:
+    """Return tri-state support for capturing nvfp4 ``global_scale`` modules.
+
+    Capture is only rejected when the runtime definitively rejects
+    ``global_scale`` on every available entry point; a build that lacks
+    ``global_scale`` in ``quantized_matmul`` but supports ``mx.dequantize``
+    still captures the descriptor and reference parameter.
+    """
+
+    if mx is None:
+        return None
+    matmul_state, dequantize_state = _nvfp4_global_scale_support(mx)
+    if matmul_state is True or dequantize_state is True:
+        return True
+    if matmul_state is False or dequantize_state is False:
+        return False
+    return None
+
+
+def _mlx_quantize_mode_supported(
+    mx: Any, mode: str, *, bits: int, group_size: int
+) -> bool:
+    quantize = getattr(mx, "quantize", None)
+    if not callable(quantize):
+        return False
+    signature_state = _callable_keyword_support(quantize, "mode")
+    if signature_state is False:
+        return False
+    docstring_state = _docstring_mode_support(quantize, mode)
+    probe = _tiny_quantize_mode_probe(
+        mx, quantize, mode, bits=bits, group_size=group_size
+    )
+    if probe is not None:
+        return probe
+    if docstring_state is not None:
+        return docstring_state
+    return signature_state is True
+
+
+def _callable_keyword_support(fn: Any, keyword: str) -> bool | None:
+    if not callable(fn):
+        return False
+    signature_state = _signature_keyword_state(fn, keyword)
+    if signature_state is not None:
+        return signature_state
+    docstring_params = _docstring_signature_parameters(fn)
+    if docstring_params is not None:
+        return keyword in docstring_params
+    docstring_mention = _docstring_keyword_mention(fn, keyword)
+    if docstring_mention is not None:
+        return docstring_mention
+    return None
+
+
+def _signature_keyword_state(fn: Any, keyword: str) -> bool | None:
+    try:
+        signature = inspect.signature(fn)
+    except Exception:
+        return None
+    parameter = signature.parameters.get(keyword)
+    if parameter is not None:
+        if parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
+            return False
+        return True
+    if any(
+        item.kind is inspect.Parameter.VAR_KEYWORD
+        for item in signature.parameters.values()
+    ):
+        return None
+    return False
+
+
+def _docstring_signature_parameters(fn: Any) -> set[str] | None:
+    try:
+        docstring = inspect.getdoc(fn)
+    except Exception:
+        return None
+    if not docstring:
+        return None
+    first_line = next(
+        (line.strip() for line in docstring.splitlines() if line.strip()), ""
+    )
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_.]*\s*\(", first_line):
+        return None
+    open_index = first_line.find("(")
+    depth = 0
+    close_index = -1
+    for index, character in enumerate(first_line[open_index:], open_index):
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                close_index = index
+                break
+    if close_index < 0:
+        return None
+    inner = first_line[open_index + 1 : close_index]
+    parts: list[str] = []
+    current: list[str] = []
+    bracket_depth = 0
+    for character in inner:
+        if character in "([{":
+            bracket_depth += 1
+        elif character in ")]}":
+            bracket_depth -= 1
+        if character == "," and bracket_depth == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(character)
+    if current:
+        parts.append("".join(current))
+    names: set[str] = set()
+    for part in parts:
+        candidate = part.strip()
+        if not candidate or candidate in ("/", "*"):
+            continue
+        if candidate.startswith("**"):
+            candidate = candidate[2:].strip()
+        elif candidate.startswith("*"):
+            candidate = candidate[1:].strip()
+        name = re.split(r"[:=\s]", candidate, maxsplit=1)[0].strip()
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            names.add(name)
+    return names or None
+
+
+def _docstring_keyword_mention(fn: Any, keyword: str) -> bool | None:
+    try:
+        docstring = inspect.getdoc(fn) or ""
+    except Exception:
+        return None
+    if not docstring:
+        return None
+    escaped = re.escape(keyword)
+    if re.search(
+        rf"\b(?:no|not|without|unsupported)\b[^\n]{{0,40}}\b{escaped}\b",
+        docstring,
+        re.IGNORECASE,
+    ):
+        return False
+    if re.search(rf"\b{escaped}\b", docstring):
+        return True
+    return None
+
+
+def _docstring_mode_support(fn: Any, mode: str) -> bool | None:
+    try:
+        docstring = inspect.getdoc(fn) or ""
+    except Exception:
+        return None
+    if not docstring:
+        return None
+    escaped = re.escape(mode)
+    if re.search(
+        rf"\b(?:no|not|without|unsupported)\b[^\n]{{0,40}}\b{escaped}\b",
+        docstring,
+        re.IGNORECASE,
+    ):
+        return False
+    if re.search(rf"\b{escaped}\b", docstring):
+        return True
+    lowered = docstring.lower()
+    if "quantiz" in lowered and "mode" in lowered:
+        return False
+    return None
+
+
+def _tiny_array(mx: Any, values: Any, dtype_name: str) -> Any | None:
+    array_fn = getattr(mx, "array", None)
+    if not callable(array_fn):
+        return None
+    dtype = getattr(mx, dtype_name, None)
+    try:
+        if dtype is not None:
+            return array_fn(values, dtype=dtype)
+        return array_fn(values)
+    except Exception:
+        try:
+            return array_fn(values)
+        except Exception:
+            return None
+
+
+def _tiny_quantize_mode_probe(
+    mx: Any, quantize: Any, mode: str, *, bits: int, group_size: int
+) -> bool | None:
+    values = [[1.0] * group_size for _ in range(2)]
+    weight = _tiny_array(mx, values, "float32")
+    if weight is None:
+        weight = values
+    try:
+        result = quantize(weight, group_size=group_size, bits=bits, mode=mode)
+    except Exception as exc:
+        if _mode_error_is_unsupported(exc, mode):
+            return False
+        return None
+    if result is None:
+        return None
+    if isinstance(result, tuple) and len(result) < 2:
+        return None
+    return True
+
+
+def _mode_error_is_unsupported(exc: Exception, mode: str) -> bool:
+    message = str(exc).lower()
+    mode_lower = mode.lower()
+    if isinstance(exc, (TypeError, ValueError)) and (
+        "mode" in message or mode_lower in message
+    ):
+        return True
+    if mode_lower in message and any(
+        token in message
+        for token in ("support", "invalid", "unknown", "not ", "no ")
+    ):
+        return True
+    return any(
+        token in message
+        for token in (
+            "unsupported quantization mode",
+            "unknown quantization mode",
+            "invalid quantization mode",
+        )
+    )
+
+
+def _tiny_nvfp4_global_scale_callable_probe(
+    mx: Any, fn: Any, name: str
+) -> bool | None:
+    input_array = _tiny_array(mx, [[1.0] * 16], "float32")
+    weight = _tiny_array(mx, [[0, 0]], "uint32")
+    scales = _tiny_array(mx, [[0x38]], "uint8")
+    global_scale = _tiny_array(mx, 1.0, "float32")
+    if input_array is None:
+        input_array = [[1.0] * 16]
+    if weight is None:
+        weight = [[0, 0]]
+    if scales is None:
+        scales = [[0x38]]
+    if global_scale is None:
+        global_scale = 1.0
+    try:
+        if name == "quantized_matmul":
+            fn(
+                input_array,
+                weight,
+                scales=scales,
+                biases=None,
+                transpose=True,
+                group_size=16,
+                bits=4,
+                mode="nvfp4",
+                global_scale=global_scale,
+            )
+        else:
+            dtype = getattr(mx, "float32", None)
+            fn(
+                weight,
+                scales=scales,
+                biases=None,
+                group_size=16,
+                bits=4,
+                mode="nvfp4",
+                global_scale=global_scale,
+                dtype=dtype,
+            )
+    except Exception as exc:
+        return _keyword_probe_error_state(exc, "global_scale")
+    return True
+
+
+def _keyword_probe_error_state(exc: Exception, keyword: str) -> bool | None:
+    message = str(exc).lower()
+    escaped = re.escape(keyword.lower())
+    patterns = (
+        rf"(?:unexpected|unrecognized|unknown|unsupported)\s+keyword"
+        rf"(?:\s+argument)?\s*[:=]?\s*['\"]?{escaped}['\"]?",
+        rf"keyword(?:\s+argument)?\s*['\"]?{escaped}['\"]?\s+"
+        rf"(?:is\s+)?(?:not\s+supported|unsupported|unknown|invalid|unexpected)",
+        rf"no\s+argument\s+named\s+['\"]?{escaped}['\"]?",
+        rf"(?:does\s+not|doesn't|do\s+not|don't)\s+accept\s+"
+        rf"(?:the\s+)?(?:keyword\s+)?(?:argument\s+)?['\"]?{escaped}['\"]?",
+        rf"['\"]?{escaped}['\"]?\s+is\s+not\s+(?:a\s+)?"
+        rf"(?:supported|valid|recognized)\s+keyword",
+    )
+    if any(re.search(pattern, message) for pattern in patterns):
+        return False
+    return None
 
 
 def _mlx_checks(

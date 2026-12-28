@@ -40,6 +40,8 @@
   (implemented in 0.15.0),
   [execution plan](spec/InferRef_0.15_Execution_Plan.md), and
   [microscaling/MoE freeze](spec/InferRef_0.15_MLX_Microscaling_and_MoE_Contract.md)
+- [0.15.1 hardening and release spec](spec/InferRef_0.15.1_Hardening_and_Release.md)
+  (implemented in 0.15.1)
 - [0.13 quantization and Agent loop spec](spec/InferRef_0.13_Quantization_and_Agent_Loop.md),
   [execution plan](spec/InferRef_0.13_Execution_Plan.md),
   [KV cache freeze](spec/InferRef_0.13_KV_Cache_Contract.md),
@@ -48,6 +50,7 @@
   [MoE/GDN contract freeze](spec/InferRef_0.13_MoE_GDN_Contract.md),
   [scaled FP8/importer freeze](spec/InferRef_0.13_Scaled_FP8_Importers.md), and
   [Evaluation v0.3 freeze](spec/InferRef_0.13_Evaluation_v0.3.md)
+- [0.15.1 release notes](releases/0.15.1.md)
 - [0.15.0 release notes](releases/0.15.0.md)
 - [0.14.3 release notes](releases/0.14.3.md)
 - [0.14.2 patch brief](spec/InferRef_0.14.2_MLX_Real_Checkpoint_Hardening.md)

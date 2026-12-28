@@ -3,6 +3,97 @@
 User-facing changes belong here. Historical implementation evidence remains in
 [development status](docs/dev/status/README.md).
 
+## 0.15.1 — 2026-12-28
+
+Hardening and release-consolidation patch implementing the 0.15.1
+specification on top of the post-0.15.0 Stitch Loop wave (PRs #2–#55). Wire
+formats, schema versions, existing contract versions and existing Python/C++
+APIs are unchanged from 0.15.0.
+
+### Added
+
+- **C++ sparse MoE expert-slice dequantization**: header-only
+  `DequantizeExpertSliceToFloat32` in `cpp/include/inferref/quantization.hpp`
+  dequantizes a single expert from rank-3 `[E, O, I]` MLX affine
+  (`uint2/3/4/5/6/8`) or MLX microscaling (`mxfp4`/`mxfp8`/`nvfp4`, with
+  optional scalar `global_scale`) weights with `axis == 2` and `per_group`.
+  It validates full descriptor/parameter shapes and payloads, computes exact
+  packed byte offsets without materializing inactive experts, supports both
+  `std::map` and `std::unordered_map` parameter maps, returns a canonical
+  float32 `[O, I]` `IRTensor`, and matches `DequantizeQuantizationFloat32`
+  bit-for-bit. Self-tests cover all nine schemes, positive/negative/zero
+  `global_scale`, packed byte-boundary cases and fail-closed negatives.
+- **MLX capability probing**: `inferref doctor` adds additive
+  `frontends.mlx.capabilities` (`affine_bits`, `mxfp4`, `mxfp8`, `nvfp4`,
+  `nvfp4_global_scale_matmul`) with exception-safe signature/docstring/tiny
+  CPU probes; missing MLX or a missing backend still returns a complete,
+  JSON-serializable schema without crashing.
+- **Hierarchical nvfp4 `global_scale` fail-closed gate**:
+  `compile_mlx_step_trace` raises a clear `HierarchicalTraceError` when a
+  traced `nvfp4` module exposes `global_scale` on an MLX build that rejects
+  `global_scale` on both `mx.quantized_matmul` and `mx.dequantize`. Builds
+  that lack it only in `quantized_matmul` but support `mx.dequantize` remain
+  capturable, and `mxfp4`/`mxfp8`/`affine` paths are unaffected.
+- **Packaging and CI**: Python 3.11 classifier in `pyproject.toml`; Windows
+  `cpp-windows` CircleCI install/`find_package(inferref_cpp CONFIG REQUIRED)`
+  and `add_subdirectory(cpp)` consumer smoke tests; `.gitignore` covers
+  `.scratch/` and all `cpp/build*` directories; shipped `0.14.3`/`0.15.0`
+  specs marked `Implemented`.
+- **Evaluation MCP follow-ups closed**: F4 redacts flat/nested numeric
+  payload lists in alignment responses while preserving metadata lists
+  (redacted payloads report `length`); F6 candidate prompts and Claude
+  `--tools` expose every required tool and the alignment/verify loop, and
+  manifests without an alignment block reject non-`init` alignment
+  requirements; F7 attestation `visible.runs` counts all executed
+  engine-consuming tools while `historical_passed` still reflects the visible
+  engine run; F8 clarifies scrubber scope in the frozen contract.
+
+### Changed
+
+- Consolidated the post-0.15.0 Stitch Loop hardening wave (PRs #2–#55):
+  pinned Ruff `E9/E722/F/EXE/B/UP`, mypy 2.4.1 with zero suppressions
+  (including `scripts/.circleci` and `examples`), `RuntimeWarning` pytest
+  filter, deterministic tests with a `benchmark` marker, per-leg JUnit skip
+  budgets and expanded CI matrix (Windows agent, Linux MLX, Windows docs,
+  FP8 zero-skip gates, nightly consolidation), C++ `-Werror`/`/WX`, CMake
+  install/subproject guards, Debug ASan+UBSan self-tests, standalone
+  C++17/C++20 header checks, release archive `--verify`, and hardened Agent
+  workflow skill checks.
+- Core/alignment/agent performance and reliability work from the same wave:
+  lazy Graph/TracePackage indices and execution spans, SourceMapper frame
+  walking/caches, alignment tail-read snapshot replay, prebuilt quantization
+  registry and boundary evidence pre-indexing, cached trace/testcase
+  validation and extraction indices, zero-copy/streaming tensor codec and
+  C++ IRTensor/comparator/dequantizer paths, FP8 LUTs, exact float32/float64
+  BLAS matmul in W8A8 references, vectorized MoE routing/top-k classification,
+  shared compare diagnostics, bulk GGUF metadata decoding, artifact digest
+  deduplication, scenario deduplication, bounded process waiting, testcase
+  role path-component validation, suite HTML escaping, binary fingerprint
+  cache invalidation, and torch-safe metadata entry-point mocks.
+- Bumped `INFERREF_VERSION` and `pyproject.toml` to `0.15.1`; updated
+  `README.md`, `docs/index.md`, `docs/DISTRIBUTION.md`, `docs/AGENT_WORKFLOW.md`,
+  `skills/inferref/`, and added `docs/releases/0.15.1.md`.
+
+### Tests
+
+- Added C++ expert-slice selftests for all MLX affine/microscaling schemes,
+  both parameter-map overloads, byte-boundary offsets and negative cases.
+- Added doctor capability schema/mock tests and real/fake MLX hierarchical
+  `global_scale` tests; added packaging, `.gitignore`, Windows CMake consumer
+  CI and spec-status regression tests; added F4/F6/F7 evaluation tests.
+
+### Known limitations
+
+- Unified `inferref agent evaluate` integration for `cpp_lut_q2_kernel`
+  remains explicitly deferred to 0.16.0; the benchmark continues to run via
+  adapter v0.3, alignment and `verify_patch`.
+- On MLX builds where `quantized_matmul` lacks `global_scale` but
+  `mx.dequantize` supports it, `frontends.mlx.capabilities.nvfp4_global_scale_matmul`
+  reports `false` while hierarchical capture remains available via the
+  dequantize reference path.
+- F4 metadata preservation is key-aware and int-only; new alignment response
+  metadata fields carrying integer lists must be added to the allowlist.
+
 ## 0.15.0 — 2026-12-24
 
 Release adding the MLX microscaling floating-point family and first-class MoE

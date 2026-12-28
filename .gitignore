@@ -28,5 +28,4 @@ xpu-junit.xml
 xpu-transformers-junit.xml
 
 # C++
-cpp/build/
-cpp/build-*/
+cpp/build*/

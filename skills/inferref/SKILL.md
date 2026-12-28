@@ -1,6 +1,6 @@
 ---
 name: inferref
-description: "Validate and debug inference engines with InferRef 0.15.0: alignment orchestrator sessions (including 2D Step x Layer narrowing), trace inspection, testcase extraction, Engine Adapter v0.3, numerical comparison, diagnostic fingerprints, verify-patch loops, stateful scenarios, quantization contracts (including MLX affine, MLX microscaling and MoE switch-linear), optional MLX frontend tracing, and suite validation. Use when a coding agent must validate an engine or kernel against InferRef artifacts, align an engine through an alignment session, isolate a failing region from a trace, write or run an engine adapter, interpret an InferRef agent response envelope, or run a prefill/decode scenario."
+description: "Validate and debug inference engines with InferRef 0.15.1: alignment orchestrator sessions (including 2D Step x Layer narrowing), trace inspection, testcase extraction, Engine Adapter v0.3, numerical comparison, diagnostic fingerprints, verify-patch loops, stateful scenarios, quantization contracts (including MLX affine, MLX microscaling and MoE switch-linear), optional MLX frontend tracing, and suite validation. Use when a coding agent must validate an engine or kernel against InferRef artifacts, align an engine through an alignment session, isolate a failing region from a trace, write or run an engine adapter, interpret an InferRef agent response envelope, or run a prefill/decode scenario."
 ---
 
 # InferRef Engine Validation
@@ -121,6 +121,9 @@ For standalone workflows or multi-step chains:
 
 - Check the MLX backend with `inferref doctor --frontend mlx`;
   `inferref doctor --device metal` requires Metal on macOS Apple Silicon.
+  The doctor JSON report includes additive `frontends.mlx.capabilities`
+  (`affine_bits`, `mxfp4`, `mxfp8`, `nvfp4`, `nvfp4_global_scale_matmul`);
+  probes never crash when MLX or its backend is missing.
 - Import MLX affine weights offline with
   `inferref.quantization.importers.mlx.import_mlx_affine_linear_testcase`,
   `import_mlx_affine_weight`, or `unpack_mlx_uint32_weight` (also lazily
@@ -170,7 +173,11 @@ For standalone workflows or multi-step chains:
   duck-typed leaves fail closed) capture 3D `[experts, out_features, in_features]` affine and microscaling
   weights with `axis=2`, preserve every dynamic input (`x`, expert `indices`,
   ...) with the weight last, and capture an optional nvfp4 `global_scale`
-  attribute as a scalar `float32` parameter. Microscaling leaves reject
+  attribute as a scalar `float32` parameter. On MLX builds that reject
+  `global_scale` on both `mx.quantized_matmul` and `mx.dequantize`, tracing an
+  nvfp4 module with a non-`None` `global_scale` raises a clear
+  `HierarchicalTraceError`; builds that lack it only in `quantized_matmul`
+  but support `mx.dequantize` remain capturable. Microscaling leaves reject
   non-`None` `biases`, wrong bits/group sizes or ranks, invalid scale/code
   bytes and non-finite/non-scalar `global_scale`; unrecognized multi-input or
   wrong-rank quantized leaves fail closed instead of dropping inputs. Tied
@@ -207,7 +214,7 @@ For standalone workflows or multi-step chains:
   float32 for nonzero codes and fails closed in reference dequantization and
   C++ while MLX yields `inf` (E8M0 `0xFF` is rejected as NaN everywhere).
 
-## 0.15.0 contract quick reference
+## 0.15.x contract quick reference
 
 - Quantized KV: `kv-cache/quantized-append/v1`, `attention/sdpa-gqa-quant-kv/v1`.
 - Quantization/linear: `linear/affine-int8/v1`, `linear/affine-int8-bias/v1`, `linear/affine-w4a16/v1`, `linear/affine-w4a16-bf16/v1`, `linear/nf4-w4a16/v1`, `linear/nf4-w4a16-bf16/v1`, `linear/lut-q2-w2a16/v1`, `linear/lut-q2-w2a16-bf16/v1`, `linear/mlx-affine-w2a16/v1`, `linear/mlx-affine-w2a16-bf16/v1`, `linear/mlx-affine-w3a16/v1`, `linear/mlx-affine-w3a16-bf16/v1`, `linear/mlx-affine-w4a16/v1`, `linear/mlx-affine-w4a16-bf16/v1`, `linear/mlx-affine-w5a16/v1`, `linear/mlx-affine-w5a16-bf16/v1`, `linear/mlx-affine-w6a16/v1`, `linear/mlx-affine-w6a16-bf16/v1`, `linear/mlx-affine-w8a16/v1`, `linear/mlx-affine-w8a16-bf16/v1`, `linear/mlx-mxfp4-w4a16/v1`, `linear/mlx-mxfp4-w4a16-bf16/v1`, `linear/mlx-mxfp8-w8a16/v1`, `linear/mlx-mxfp8-w8a16-bf16/v1`, `linear/mlx-nvfp4-w4a16/v1`, `linear/mlx-nvfp4-w4a16-bf16/v1`, `linear/w8a8-int32-accum/v1`, `linear/scaled-fp8/v1`, `linear/w8a8-int32-accum-bias/v1`.

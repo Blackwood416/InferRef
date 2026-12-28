@@ -776,6 +776,93 @@ jobs:
                 throw "C++ configure/build/self-test failed"
             }
       - run:
+          name: Install and CMake consumer smoke tests
+          shell: powershell.exe
+          command: |
+            $ErrorActionPreference = "Stop"
+            $CMake = "C:\Program Files\CMake\bin\cmake.exe"
+            $Vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+            if (-not (Test-Path -LiteralPath $Vswhere)) {
+                $Vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+            }
+            $VsPath = & $Vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if (-not $VsPath) {
+                throw "Visual Studio C++ tools were not found by vswhere"
+            }
+            $VsDevCmd = Join-Path $VsPath "Common7\Tools\VsDevCmd.bat"
+            $Root = (Get-Location).Path
+            $CppSource = (Join-Path $Root "cpp") -replace "\\", "/"
+            $Temp = Join-Path $Root ".scratch\cpp-consumer"
+            if (Test-Path -LiteralPath $Temp) {
+                Remove-Item -LiteralPath $Temp -Recurse -Force
+            }
+            New-Item -ItemType Directory -Force -Path $Temp | Out-Null
+
+            $Install = Join-Path $Temp "install"
+            & $CMake --install cpp/build --prefix $Install
+            if ($LASTEXITCODE -ne 0) {
+                throw "cmake --install failed"
+            }
+            $Headers = @("bridge.hpp", "compare.hpp", "irtensor.hpp", "json.hpp", "kv_contract.hpp", "quantization.hpp", "testcase.hpp")
+            foreach ($Header in $Headers) {
+                $Installed = Join-Path $Install "include\inferref\$Header"
+                if (-not (Test-Path -LiteralPath $Installed)) {
+                    throw "Installed header missing: $Installed"
+                }
+            }
+
+            $ConsumerMain = @(
+                '#include "inferref/bridge.hpp"',
+                '#include "inferref/compare.hpp"',
+                '#include "inferref/irtensor.hpp"',
+                '#include "inferref/json.hpp"',
+                '#include "inferref/kv_contract.hpp"',
+                '#include "inferref/quantization.hpp"',
+                '#include "inferref/testcase.hpp"',
+                '',
+                'int main() {',
+                '    inferref::IRTensor tensor{};',
+                '    return tensor.dtype == inferref::DataType::kInvalid ? 0 : 1;',
+                '}'
+            )
+
+            $FindPkg = Join-Path $Temp "find-package"
+            New-Item -ItemType Directory -Force -Path $FindPkg | Out-Null
+            $FindPkgCMake = @(
+                'cmake_minimum_required(VERSION 3.16)',
+                'project(inferref_find_package_consumer LANGUAGES CXX)',
+                'find_package(inferref_cpp CONFIG REQUIRED)',
+                'add_executable(consumer main.cpp)',
+                'target_link_libraries(consumer PRIVATE inferref::headers)'
+            )
+            Set-Content -LiteralPath (Join-Path $FindPkg "CMakeLists.txt") -Value $FindPkgCMake -Encoding Ascii
+            Set-Content -LiteralPath (Join-Path $FindPkg "main.cpp") -Value $ConsumerMain -Encoding Ascii
+            $FindBuild = Join-Path $Temp "find-package-build"
+            $FindCmd = "`"$CMake`" -S `"$FindPkg`" -B `"$FindBuild`" -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release `"-DCMAKE_PREFIX_PATH=$Install`" && `"$CMake`" --build `"$FindBuild`" && `"$FindBuild\consumer.exe`""
+            cmd /c "call `"$VsDevCmd`" -arch=x64 -host_arch=x64 >nul && $FindCmd"
+            if ($LASTEXITCODE -ne 0) {
+                throw "find_package(inferref_cpp CONFIG REQUIRED) consumer failed"
+            }
+
+            $Subdir = Join-Path $Temp "add-subdirectory"
+            New-Item -ItemType Directory -Force -Path $Subdir | Out-Null
+            $SubdirCMake = @(
+                'cmake_minimum_required(VERSION 3.16)',
+                'project(inferref_add_subdirectory_consumer LANGUAGES CXX)',
+                'add_subdirectory("${INFERREF_CPP_SOURCE_DIR}" inferref_cpp)',
+                'add_executable(consumer main.cpp)',
+                'target_link_libraries(consumer PRIVATE inferref::headers)'
+            )
+            Set-Content -LiteralPath (Join-Path $Subdir "CMakeLists.txt") -Value $SubdirCMake -Encoding Ascii
+            Set-Content -LiteralPath (Join-Path $Subdir "main.cpp") -Value $ConsumerMain -Encoding Ascii
+            $SubdirBuild = Join-Path $Temp "add-subdirectory-build"
+            $SubdirCmd = "`"$CMake`" -S `"$Subdir`" -B `"$SubdirBuild`" -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release `"-DINFERREF_CPP_SOURCE_DIR=$CppSource`" && `"$CMake`" --build `"$SubdirBuild`" && `"$SubdirBuild\consumer.exe`""
+            cmd /c "call `"$VsDevCmd`" -arch=x64 -host_arch=x64 >nul && $SubdirCmd"
+            if ($LASTEXITCODE -ne 0) {
+                throw "add_subdirectory(inferref_cpp) consumer failed"
+            }
+            Write-Host "Windows install, find_package and add_subdirectory consumers verified"
+      - run:
           name: Cross-language wire agreement without PyTorch
           shell: bash.exe
           command: |

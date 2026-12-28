@@ -23,14 +23,16 @@ from inferref.agent.evaluation import (
     VISIBLE_URI,
     EvaluationBenchmark,
     EvaluationSession,
+    _ALIGNMENT_METADATA_NUMERIC_KEYS,
     _audit_line,
     load_audit,
     prepare_workspace,
+    sanitize_alignment_response,
     workspace_hashes,
 )
 from inferref.agent.evaluation_host import _protected_host_paths
 from inferref.agent.evaluation_mcp import create_evaluation_server
-from inferref.agent.protocol import AgentProtocolError
+from inferref.agent.protocol import AgentProtocolError, AgentResponse
 from inferref.ir.graph import Graph
 from inferref.ir.manifest import Manifest
 from inferref.ir.module import ModuleRecord
@@ -417,24 +419,33 @@ _FORBIDDEN_PAYLOAD_KEYS = {
     "inputs_data",
 }
 
+_METADATA_NUMERIC_KEYS = _ALIGNMENT_METADATA_NUMERIC_KEYS
 
-def _assert_no_reference_payloads(payload: Any) -> None:
+
+def _assert_no_reference_payloads(
+    payload: Any, *, key: str | None = None
+) -> None:
     if isinstance(payload, Mapping):
-        for key, value in payload.items():
-            assert str(key) not in _FORBIDDEN_PAYLOAD_KEYS, key
-            _assert_no_reference_payloads(value)
+        for item_key, value in payload.items():
+            assert str(item_key) not in _FORBIDDEN_PAYLOAD_KEYS, item_key
+            _assert_no_reference_payloads(value, key=str(item_key))
         return
     if isinstance(payload, list):
-        if payload and all(
-            isinstance(row, (list, tuple))
-            and row
+        if (
+            payload
             and all(
                 isinstance(item, (int, float)) and not isinstance(item, bool)
-                for item in row
+                for item in payload
             )
-            for row in payload
+            and not (
+                key in _METADATA_NUMERIC_KEYS
+                and all(
+                    isinstance(item, int) and not isinstance(item, bool)
+                    for item in payload
+                )
+            )
         ):
-            raise AssertionError("reference numeric matrix payload leaked")
+            raise AssertionError("reference numeric payload leaked")
         for item in payload:
             _assert_no_reference_payloads(item)
 
@@ -1163,3 +1174,58 @@ def test_alignment_audit_state_machine_rejects_invalid_records(
     _write_sealed_audit(path, valid_records)
     audit = load_audit(path)
     assert audit.valid, audit.error
+
+
+def test_alignment_scrubber_redacts_flat_and_nested_numeric_payloads(
+    tmp_path: Path,
+) -> None:
+    _, _, session, _ = _hierarchical_session(tmp_path)
+    response = AgentResponse(
+        operation="alignment_plan",
+        status="ok",
+        data={
+            "shape": [1, 2, 4, 8],
+            "stride": [64, 32, 8, 1],
+            "node_ids": [10, 20],
+            "inputs": [1, 2],
+            "outputs": [3],
+            "counts": {"failing": 1},
+            "samples": [1.5, 2.5, 3.5],
+            "nested": [[1.0, 2.0], [3.0, 4.0]],
+            "deep": [[[1.0, 2.0], [3.0, 4.0]]],
+            "mixed": [1.0, [2.0, 3.0]],
+            "values": [9.0, 8.0],
+            "payload": {"nested": [7.0, 6.0]},
+        },
+    )
+
+    scrubbed = sanitize_alignment_response(response, session)
+
+    assert scrubbed.data["shape"] == [1, 2, 4, 8]
+    assert scrubbed.data["stride"] == [64, 32, 8, 1]
+    assert scrubbed.data["node_ids"] == [10, 20]
+    assert scrubbed.data["inputs"] == [1, 2]
+    assert scrubbed.data["outputs"] == [3]
+    assert scrubbed.data["counts"] == {"failing": 1}
+    assert scrubbed.data["samples"] == {
+        "redacted": "numeric_payload",
+        "length": 3,
+    }
+    assert scrubbed.data["nested"] == {
+        "redacted": "numeric_payload",
+        "length": 2,
+    }
+    assert scrubbed.data["deep"] == {
+        "redacted": "numeric_payload",
+        "length": 1,
+    }
+    assert scrubbed.data["mixed"] == {
+        "redacted": "numeric_payload",
+        "length": 2,
+    }
+    assert "values" not in scrubbed.data
+    assert "payload" not in scrubbed.data
+    _assert_no_reference_payloads(scrubbed.data)
+    rendered = json.dumps(scrubbed.data)
+    for leaked in ("1.5", "2.5", "3.5", "9.0", "7.0"):
+        assert leaked not in rendered

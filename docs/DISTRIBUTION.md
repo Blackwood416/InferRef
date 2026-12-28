@@ -1,17 +1,17 @@
 # Package distribution
 
-InferRef 0.15.0 is the current release. Install it with:
+InferRef 0.15.1 is the current release. Install it with:
 
 ```bash
-python -m pip install inferref==0.15.0
+python -m pip install inferref==0.15.1
 ```
 
 Optional MLX frontend extras require Python 3.11 or newer (the core package
 remains Python 3.10 or newer):
 
 ```bash
-python -m pip install "inferref[mlx]==0.15.0"
-python -m pip install "inferref[mlx-lm]==0.15.0"
+python -m pip install "inferref[mlx]==0.15.1"
+python -m pip install "inferref[mlx-lm]==0.15.1"
 ```
 
 The `mlx` extra uses platform markers to select the MLX backend: `mlx` on macOS
@@ -23,11 +23,11 @@ imports `mlx_lm` and works on Windows with a compatible model. The built wheel
 and sdist carry the same optional-dependency metadata; the PyPI distribution
 remains Python-only and does not bundle the C++ SDK or Agent skill.
 
-The immutable `v0.15.0` source tag can also be installed directly without a
+The immutable `v0.15.1` source tag can also be installed directly without a
 manual clone:
 
 ```bash
-python -m pip install "inferref @ git+https://github.com/Blackwood416/InferRef.git@v0.15.0"
+python -m pip install "inferref @ git+https://github.com/Blackwood416/InferRef.git@v0.15.1"
 ```
 
 ## Build and verify locally
@@ -129,15 +129,15 @@ repository. The skill archive extracts as `inferref/` for a skills directory.
 The local asset builder is:
 
 ```powershell
-python scripts/build_release_assets.py --output .scratch/release-assets-0.15.0 --verify
+python scripts/build_release_assets.py --output .scratch/release-assets-0.15.1 --verify
 ```
 
 To include wheel/sdist hashes in `SHA256SUMS`, pass them explicitly:
 
 ```powershell
-python scripts/build_release_assets.py --output .scratch/release-assets-0.15.0 `
-  --extra-artifact .scratch/release-0.15.0/inferref-0.15.0-py3-none-any.whl `
-  --extra-artifact .scratch/release-0.15.0/inferref-0.15.0.tar.gz `
+python scripts/build_release_assets.py --output .scratch/release-assets-0.15.1 `
+  --extra-artifact .scratch/release-0.15.1/inferref-0.15.1-py3-none-any.whl `
+  --extra-artifact .scratch/release-0.15.1/inferref-0.15.1.tar.gz `
   --verify
 ```
 
@@ -148,14 +148,15 @@ and publish the GitHub Release. Releasing a new version is a separate operation
 from merging these QA fixes. The workflow is not retroactively triggered for
 the already published v0.10.0 release.
 
-For the 0.15.0 release, tag `v0.15.0` is created only after branch CI and the
-release decision. Qualification for 0.15.0 includes full MLX microscaling
-(`mxfp4`/`mxfp8`/`nvfp4`) scheme, contract, reference, C++ parity, importer and
-frontend gates; MoE `QuantizedSwitchLinear` reference/contracts/capture gates;
-the 0.14.3/0.14.2/0.14.1/0.14.0 affine, hardening and packaging checks;
-optional `@pytest.mark.mlx` integration checks on Windows `mlx-cpu`
-(`mlx==0.33.0`); evaluation MCP parity; and CLI/skill/README parity. See
-[release notes](releases/0.15.0.md).
+For the 0.15.1 release, tag `v0.15.1` is created only after branch CI and the
+release decision. Qualification for 0.15.1 includes the C++ sparse MoE
+expert-slice dequantization selftests (all MLX affine and microscaling
+schemes, bit-exact parity, negative cases), additive MLX capability probing
+and hierarchical `nvfp4` `global_scale` fail-closed tests, Python 3.11
+packaging metadata, Windows CMake install/`find_package`/`add_subdirectory`
+consumer smoke tests, the evaluation MCP F4/F6/F7/F8 fixes, the consolidated
+post-0.15.0 Stitch Loop hardening wave (PRs #2–#55), and CLI/skill/README
+parity. See [release notes](releases/0.15.1.md).
 
 ## PyPI publication
 
@@ -165,8 +166,8 @@ exact wheel and sdist built from the release tag, after tag qualification:
 ```powershell
 uv publish --publish-url https://upload.pypi.org/legacy/ `
   --token $env:UV_PUBLISH_TOKEN `
-  .scratch/release-0.15.0/inferref-0.15.0-py3-none-any.whl `
-  .scratch/release-0.15.0/inferref-0.15.0.tar.gz
+  .scratch/release-0.15.1/inferref-0.15.1-py3-none-any.whl `
+  .scratch/release-0.15.1/inferref-0.15.1.tar.gz
 ```
 
 Verify PyPI project-name ownership, configure credentials or a trusted publisher

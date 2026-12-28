@@ -88,6 +88,11 @@ ALIGNMENT_TOOLS = (
     "inferref_verify_patch",
 )
 EVALUATION_TOOLS = REQUIRED_TOOLS + ALIGNMENT_TOOLS
+ENGINE_RUN_TOOLS = (
+    "inferref_run_engine",
+    "inferref_alignment_run",
+    "inferref_verify_patch",
+)
 BLOCKED_AUDIT_CODES = frozenset(
     {"required_tool_sequence", "path_not_allowed", "budget_exhausted"}
 )
@@ -385,6 +390,16 @@ class EvaluationBenchmark:
             templates=templates,
             directory=source.parent,
         )
+        if alignment is None:
+            blocked = sorted(
+                set(required) & (set(ALIGNMENT_TOOLS) - {"inferref_alignment_init"})
+            )
+            if blocked:
+                raise AgentProtocolError(
+                    "candidate.required_tools may only require "
+                    "inferref_alignment_init when the benchmark has no alignment: "
+                    + ", ".join(blocked)
+                )
         return cls(
             source=source,
             source_sha256=hashlib.sha256(source_bytes).hexdigest(),
@@ -2657,27 +2672,53 @@ def _scrub_alignment_string(
     return _redact_embedded_absolute_paths(rewritten)
 
 
-def _looks_like_numeric_matrix(value: Any) -> bool:
+_ALIGNMENT_METADATA_NUMERIC_KEYS = frozenset(
+    {
+        "shape",
+        "stride",
+        "node_ids",
+        "inputs",
+        "outputs",
+        "value_ids",
+        "operator_ids",
+        "uncovered_causal_nodes",
+    }
+)
+
+
+def _is_numeric_scalar(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _looks_like_numeric_payload(value: Any) -> bool:
+    """Return True for flat or nested numeric sequences."""
+
     if not isinstance(value, (list, tuple)) or not value:
         return False
-    return all(
-        isinstance(row, (list, tuple))
-        and bool(row)
-        and all(
-            isinstance(item, (int, float)) and not isinstance(item, bool)
-            for item in row
-        )
-        for row in value
+    for item in value:
+        if _is_numeric_scalar(item):
+            continue
+        if isinstance(item, (list, tuple)) and _looks_like_numeric_payload(item):
+            continue
+        return False
+    return True
+
+
+def _is_metadata_numeric_list(key: str | None, value: Any) -> bool:
+    return (
+        key in _ALIGNMENT_METADATA_NUMERIC_KEYS
+        and isinstance(value, (list, tuple))
+        and all(isinstance(item, int) and not isinstance(item, bool) for item in value)
     )
 
 
 def _scrub_alignment_value(
-    value: Any, replacements: list[tuple[str, str]]
+    value: Any, replacements: list[tuple[str, str]], *, key: str | None = None
 ) -> Any:
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
-        for key, item in value.items():
-            key_text = _scrub_alignment_string(str(key), replacements)
+        for raw_key, item in value.items():
+            key_text = _scrub_alignment_string(str(raw_key), replacements)
             if key_text is None:
                 continue
             if key_text in _ALIGNMENT_PAYLOAD_KEYS:
@@ -2687,7 +2728,9 @@ def _scrub_alignment_value(
                 if rewritten is not None and rewritten.startswith("eval://"):
                     result[key_text] = rewritten
                 continue
-            rewritten_item = _scrub_alignment_value(item, replacements)
+            rewritten_item = _scrub_alignment_value(
+                item, replacements, key=key_text
+            )
             if rewritten_item is None and isinstance(
                 item, (str, Path, bytes, bytearray, memoryview)
             ):
@@ -2695,8 +2738,10 @@ def _scrub_alignment_value(
             result[key_text] = rewritten_item
         return result
     if isinstance(value, (list, tuple)):
-        if _looks_like_numeric_matrix(value):
-            return {"redacted": "numeric_payload", "rows": len(value)}
+        if _looks_like_numeric_payload(value):
+            if _is_metadata_numeric_list(key, value):
+                return list(value)
+            return {"redacted": "numeric_payload", "length": len(value)}
         items: list[Any] = []
         for item in value:
             rewritten = _scrub_alignment_value(item, replacements)

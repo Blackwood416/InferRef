@@ -641,14 +641,22 @@ support needs a directory copy).
   `AgentResponse.error("alignment_init", "benchmark does not provide a visible hierarchical trace", code="alignment_unavailable")`; other alignment/verify
   tools without successful init return `required_tool_sequence`; no host path
   or reference payload leaks.
-- Response scrubbing: every alignment/verify response (full and status_only)
-  is recursively scrubbed of host paths before return: replace resolved
-  workspace/root/session/trace/adapter/scenario paths with the opaque URI
-  constants (longest prefix first), drop any `cwd`/`output_dir`/absolute path
-  strings not covered, and ensure no raw reference tensor payloads (values
-  arrays, `inputs` data, etc.) appear. Add a helper
-  `sanitize_alignment_response(response, session)` used before `audit` and
-  return; `sanitize_evaluation_response` remains the status_only reducer.
+- Response scrubbing scope: the 9 alignment/verify tools
+  (`inferref_alignment_*` and `inferref_verify_patch`) pass every response
+  through `sanitize_alignment_response(response, session)` in both `full` and
+  `status_only` modes, before `audit` and return. That helper recursively
+  scrubs host paths: replace resolved workspace/root/session/trace/adapter/
+  scenario paths with the opaque URI constants (longest prefix first), drop any
+  `cwd`/`output_dir`/absolute path strings not covered, and ensure no raw
+  reference tensor payloads (values arrays, flat or nested numeric payload
+  lists, `inputs` data, etc.) appear while preserving metadata such as
+  `shape`/`stride`/ids/counts (metadata integer lists are ids/shape only,
+  never tensor data). Redacted numeric payloads use
+  `{"redacted": "numeric_payload", "length": <count>}`. The 3 core tools (`inferref_capabilities`,
+  `inferref_context`, `inferref_run_engine`) do not pass through
+  `sanitize_alignment_response`; they retain their existing opaque-URI paths
+  and `status_only` reduction. `sanitize_evaluation_response` remains the
+  `status_only` reducer for all 12 tools.
 - `status_only` mode: `_status_only_data` adds allowlisted reductions for all 9
   new operations that contain only ids/status/counts/classification names
   (no paths, no payloads, no detailed diagnostics messages beyond the

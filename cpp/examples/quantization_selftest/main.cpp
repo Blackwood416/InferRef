@@ -26,7 +26,9 @@
 #include <limits>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -4189,6 +4191,738 @@ void TestStreamingDequantizationEdgeCases()
     }
 }
 
+inferref::QuantizationSpec ParseDescriptorSpec(const DescriptorFields &fields)
+{
+    return inferref::ParseQuantizationSpec(
+        inferref::json::Parse(Descriptor(fields)));
+}
+
+inferref::IRTensor MakeMlxParam(inferref::DataType dtype,
+                                const std::vector<std::int64_t> &shape,
+                                const std::vector<float> &values)
+{
+    if (dtype == inferref::DataType::kFloat32)
+        return MakeFloat32(shape, values);
+    std::vector<std::uint16_t> bits;
+    bits.reserve(values.size());
+    for (const float value : values)
+    {
+        bits.push_back(dtype == inferref::DataType::kFloat16
+                           ? inferref::EncodeFloat16(value)
+                           : inferref::EncodeBFloat16(value));
+    }
+    return MakeReduced16(dtype, shape, bits);
+}
+
+std::vector<float> TensorFloatValues(const inferref::IRTensor &tensor)
+{
+    std::vector<float> values(static_cast<std::size_t>(tensor.Numel()));
+    if (!values.empty())
+    {
+        std::memcpy(values.data(), tensor.data.data(),
+                    values.size() * sizeof(float));
+    }
+    return values;
+}
+
+bool FloatBitsEqual(const std::vector<float> &left,
+                    const std::vector<float> &right)
+{
+    if (left.size() != right.size())
+        return false;
+    for (std::size_t i = 0; i < left.size(); ++i)
+    {
+        if (FloatBits(left[i]) != FloatBits(right[i]))
+        {
+            std::printf("       first mismatch at %zu: got 0x%08x, want 0x%08x\n",
+                        i, FloatBits(left[i]), FloatBits(right[i]));
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<float> SliceRange(const std::vector<float> &values,
+                              std::size_t begin, std::size_t count)
+{
+    return std::vector<float>(
+        values.begin() + static_cast<std::ptrdiff_t>(begin),
+        values.begin() + static_cast<std::ptrdiff_t>(begin + count));
+}
+
+bool CanonicalFloat32Shape(const inferref::IRTensor &tensor,
+                           std::int64_t rows, std::int64_t cols)
+{
+    return tensor.dtype == inferref::DataType::kFloat32 &&
+           tensor.shape == std::vector<std::int64_t>({rows, cols}) &&
+           tensor.stride == std::vector<std::int64_t>({cols, 1}) &&
+           tensor.storage_offset == 0 &&
+           tensor.IsCanonicalContiguous() &&
+           tensor.data.size() ==
+               static_cast<std::size_t>(rows * cols) * sizeof(float);
+}
+
+void TestMlxExpertSliceAffine()
+{
+    std::printf("MLX affine expert slice dequantization parity\n");
+    struct WidthCase
+    {
+        const char *scheme;
+        const char *storage;
+        int bits;
+        inferref::DataType scale_dtype;
+        inferref::DataType bias_dtype;
+    };
+    const WidthCase cases[] = {
+        {"mlx-affine-uint2/v1", "uint2", 2,
+         inferref::DataType::kFloat32, inferref::DataType::kFloat32},
+        {"mlx-affine-uint3/v1", "uint8", 3,
+         inferref::DataType::kFloat16, inferref::DataType::kBFloat16},
+        {"mlx-affine-uint4/v1", "uint4", 4,
+         inferref::DataType::kBFloat16, inferref::DataType::kFloat16},
+        {"mlx-affine-uint5/v1", "uint8", 5,
+         inferref::DataType::kFloat32, inferref::DataType::kFloat16},
+        {"mlx-affine-uint6/v1", "uint8", 6,
+         inferref::DataType::kFloat16, inferref::DataType::kFloat32},
+        {"mlx-affine-uint8/v1", "uint8", 8,
+         inferref::DataType::kBFloat16, inferref::DataType::kBFloat16},
+    };
+    const std::int64_t experts = 3;
+    const std::int64_t out_features = 2;
+    const std::int64_t in_features = 64;
+    const std::int64_t group_size = 32;
+    const std::int64_t groups_per_row = in_features / group_size;
+    const std::int64_t expert_numel = out_features * in_features;
+    const std::int64_t total_numel = experts * expert_numel;
+
+    for (const WidthCase &width : cases)
+    {
+        const std::string label = width.scheme;
+        const int max_code = (1 << width.bits) - 1;
+        std::vector<int> codes;
+        codes.reserve(static_cast<std::size_t>(total_numel));
+        for (std::int64_t e = 0; e < experts; ++e)
+        {
+            for (std::int64_t o = 0; o < out_features; ++o)
+            {
+                for (std::int64_t i = 0; i < in_features; ++i)
+                {
+                    codes.push_back(static_cast<int>(
+                        (e * 7 + o * 3 + i * 5 + 1) % (max_code + 1)));
+                }
+            }
+        }
+        inferref::IRTensor weight;
+        if (width.bits == 2)
+        {
+            weight = MakePacked2(inferref::DataType::kUInt2,
+                                 {experts, out_features, in_features}, codes);
+        }
+        else if (width.bits == 4)
+        {
+            weight = MakePacked4(inferref::DataType::kUInt4,
+                                 {experts, out_features, in_features}, codes);
+        }
+        else
+        {
+            weight = MakeUInt8({experts, out_features, in_features}, codes);
+        }
+
+        std::vector<float> scale_values;
+        std::vector<float> bias_values;
+        for (std::int64_t e = 0; e < experts; ++e)
+        {
+            for (std::int64_t o = 0; o < out_features; ++o)
+            {
+                for (std::int64_t g = 0; g < groups_per_row; ++g)
+                {
+                    const std::int64_t flat =
+                        (e * out_features + o) * groups_per_row + g;
+                    scale_values.push_back(
+                        0.25f + 0.125f * static_cast<float>((flat * 3 + 1) % 7));
+                    bias_values.push_back(
+                        -0.5f + 0.25f * static_cast<float>((flat * 5 + 2) % 5));
+                }
+            }
+        }
+        inferref::IRTensor scale = MakeMlxParam(
+            width.scale_dtype, {experts, out_features, groups_per_row},
+            scale_values);
+        inferref::IRTensor bias = MakeMlxParam(
+            width.bias_dtype, {experts, out_features, groups_per_row},
+            bias_values);
+
+        DescriptorFields fields;
+        fields.scheme = width.scheme;
+        fields.storage_dtype = width.storage;
+        fields.logical_shape = {experts, out_features, in_features};
+        fields.zero_point_value_id = "null";
+        fields.bias_value_id = "13";
+        fields.granularity = "per_group";
+        fields.axis = "2";
+        fields.group_size = "32";
+        const inferref::QuantizationSpec spec = ParseDescriptorSpec(fields);
+
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = scale;
+        params[13] = bias;
+        std::unordered_map<std::int64_t, inferref::IRTensor> unordered_params(
+            params.begin(), params.end());
+
+        const std::vector<float> full =
+            inferref::DequantizeQuantizationFloat32(spec, weight, params);
+        Check(full.size() == static_cast<std::size_t>(total_numel),
+              label + " full dequantization produces E*O*I values");
+        for (std::int64_t e = 0; e < experts; ++e)
+        {
+            const std::string expert_label =
+                label + " expert " + std::to_string(e);
+            const std::vector<float> expected = SliceRange(
+                full, static_cast<std::size_t>(e * expert_numel),
+                static_cast<std::size_t>(expert_numel));
+
+            const inferref::IRTensor slice =
+                inferref::DequantizeExpertSliceToFloat32(weight, spec, e, params);
+            Check(CanonicalFloat32Shape(slice, out_features, in_features),
+                  expert_label + " is canonical contiguous [O, I] float32");
+            Check(FloatBitsEqual(TensorFloatValues(slice), expected),
+                  expert_label + " matches full dequantization slice");
+
+            const inferref::IRTensor unordered_slice =
+                inferref::DequantizeExpertSliceToFloat32(
+                    weight, spec, e, unordered_params);
+            Check(FloatBitsEqual(TensorFloatValues(unordered_slice), expected),
+                  expert_label + " unordered_map overload matches");
+        }
+    }
+
+    // Explicit packed byte-boundary checks: O * I = 64 elements means an
+    // expert slice is 16 bytes for uint2 and 32 bytes for uint4.
+    auto check_packed_boundary = [&](const char *scheme, const char *storage,
+                                     int bits, inferref::DataType packed_dtype,
+                                     int code_value) {
+        const std::int64_t e_count = 3;
+        const std::int64_t o_count = 2;
+        const std::int64_t i_count = 32;
+        std::vector<int> packed_codes;
+        for (std::int64_t e = 0; e < e_count; ++e)
+        {
+            for (std::int64_t i = 0; i < o_count * i_count; ++i)
+                packed_codes.push_back(static_cast<int>(e) * code_value);
+        }
+        inferref::IRTensor weight = bits == 2
+            ? MakePacked2(packed_dtype, {e_count, o_count, i_count}, packed_codes)
+            : MakePacked4(packed_dtype, {e_count, o_count, i_count}, packed_codes);
+        std::vector<float> scales(static_cast<std::size_t>(e_count * o_count), 1.0f);
+        std::vector<float> biases(static_cast<std::size_t>(e_count * o_count), 0.0f);
+        DescriptorFields fields;
+        fields.scheme = scheme;
+        fields.storage_dtype = storage;
+        fields.logical_shape = {e_count, o_count, i_count};
+        fields.zero_point_value_id = "null";
+        fields.bias_value_id = "13";
+        fields.granularity = "per_group";
+        fields.axis = "2";
+        fields.group_size = "32";
+        const inferref::QuantizationSpec spec = ParseDescriptorSpec(fields);
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = MakeFloat32({e_count, o_count, 1}, scales);
+        params[13] = MakeFloat32({e_count, o_count, 1}, biases);
+        for (std::int64_t e = 0; e < e_count; ++e)
+        {
+            const inferref::IRTensor slice =
+                inferref::DequantizeExpertSliceToFloat32(weight, spec, e, params);
+            std::vector<float> expected(
+                static_cast<std::size_t>(o_count * i_count),
+                static_cast<float>(e) * static_cast<float>(code_value));
+            Check(FloatBitsEqual(TensorFloatValues(slice), expected),
+                  std::string(scheme) + " expert " + std::to_string(e) +
+                      " starts at the exact packed byte boundary");
+        }
+    };
+    check_packed_boundary("mlx-affine-uint2/v1", "uint2", 2,
+                          inferref::DataType::kUInt2, 1);
+    check_packed_boundary("mlx-affine-uint4/v1", "uint4", 4,
+                          inferref::DataType::kUInt4, 5);
+}
+
+void TestMlxExpertSliceMicroscaling()
+{
+    std::printf("MLX microscaling expert slice dequantization parity\n");
+    const std::int64_t experts = 3;
+    const std::int64_t out_features = 2;
+    const std::int64_t in_features = 64;
+    const std::int64_t group_size = 32;
+    const std::int64_t groups_per_row = in_features / group_size;
+    const std::int64_t expert_numel = out_features * in_features;
+    const std::int64_t total_numel = experts * expert_numel;
+
+    auto check_micro = [&](const std::string &label,
+                           const inferref::QuantizationSpec &spec,
+                           const inferref::IRTensor &weight,
+                           const std::map<std::int64_t, inferref::IRTensor> &params) {
+        std::unordered_map<std::int64_t, inferref::IRTensor> unordered_params(
+            params.begin(), params.end());
+        const std::vector<float> full =
+            inferref::DequantizeQuantizationFloat32(spec, weight, params);
+        Check(full.size() == static_cast<std::size_t>(total_numel),
+              label + " full dequantization produces E*O*I values");
+        for (std::int64_t e = 0; e < experts; ++e)
+        {
+            const std::string expert_label = label + " expert " + std::to_string(e);
+            const std::vector<float> expected = SliceRange(
+                full, static_cast<std::size_t>(e * expert_numel),
+                static_cast<std::size_t>(expert_numel));
+            const inferref::IRTensor slice =
+                inferref::DequantizeExpertSliceToFloat32(weight, spec, e, params);
+            Check(CanonicalFloat32Shape(slice, out_features, in_features),
+                  expert_label + " is canonical contiguous [O, I] float32");
+            Check(FloatBitsEqual(TensorFloatValues(slice), expected),
+                  expert_label + " matches full dequantization slice");
+            const inferref::IRTensor unordered_slice =
+                inferref::DequantizeExpertSliceToFloat32(
+                    weight, spec, e, unordered_params);
+            Check(FloatBitsEqual(TensorFloatValues(unordered_slice), expected),
+                  expert_label + " unordered_map overload matches");
+        }
+    };
+
+    {
+        std::vector<int> codes;
+        codes.reserve(static_cast<std::size_t>(total_numel));
+        for (std::int64_t e = 0; e < experts; ++e)
+            for (std::int64_t o = 0; o < out_features; ++o)
+                for (std::int64_t i = 0; i < in_features; ++i)
+                    codes.push_back(static_cast<int>((e * 5 + o * 3 + i) % 16));
+        const inferref::IRTensor weight = MakePacked4(
+            inferref::DataType::kUInt4, {experts, out_features, in_features},
+            codes);
+        std::vector<int> scale_bits;
+        for (std::int64_t e = 0; e < experts; ++e)
+            for (std::int64_t o = 0; o < out_features; ++o)
+                for (std::int64_t g = 0; g < groups_per_row; ++g)
+                    scale_bits.push_back(
+                        120 + static_cast<int>((e * 3 + o * 5 + g * 7) % 15));
+        const inferref::IRTensor scale = MakeUInt8(
+            {experts, out_features, groups_per_row}, scale_bits);
+        DescriptorFields fields;
+        fields.scheme = "mlx-mxfp4/v1";
+        fields.storage_dtype = "uint4";
+        fields.logical_shape = {experts, out_features, in_features};
+        fields.zero_point_value_id = "null";
+        fields.granularity = "per_group";
+        fields.axis = "2";
+        fields.group_size = "32";
+        const inferref::QuantizationSpec spec = ParseDescriptorSpec(fields);
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = scale;
+        check_micro("mxfp4", spec, weight, params);
+    }
+
+    {
+        const std::vector<int> finite_codes = {
+            0x00, 0x38, 0xB8, 0x30, 0x40, 0x7E, 0xFE,
+            0x80, 0x01, 0x08, 0xC0, 0x34, 0x7D, 0xFD};
+        std::vector<int> codes;
+        codes.reserve(static_cast<std::size_t>(total_numel));
+        for (std::int64_t e = 0; e < experts; ++e)
+            for (std::int64_t o = 0; o < out_features; ++o)
+                for (std::int64_t i = 0; i < in_features; ++i)
+                    codes.push_back(finite_codes[static_cast<std::size_t>(
+                        (e * 7 + o * 3 + i) % static_cast<std::int64_t>(
+                            finite_codes.size()))]);
+        const inferref::IRTensor weight = MakeFloat8E4M3(
+            {experts, out_features, in_features}, codes);
+        std::vector<int> scale_bits;
+        for (std::int64_t e = 0; e < experts; ++e)
+            for (std::int64_t o = 0; o < out_features; ++o)
+                for (std::int64_t g = 0; g < groups_per_row; ++g)
+                    scale_bits.push_back(
+                        120 + static_cast<int>((e * 5 + o * 7 + g * 3) % 15));
+        const inferref::IRTensor scale = MakeUInt8(
+            {experts, out_features, groups_per_row}, scale_bits);
+        DescriptorFields fields;
+        fields.scheme = "mlx-mxfp8/v1";
+        fields.storage_dtype = "float8_e4m3fn";
+        fields.logical_shape = {experts, out_features, in_features};
+        fields.zero_point_value_id = "null";
+        fields.granularity = "per_group";
+        fields.axis = "2";
+        fields.group_size = "32";
+        const inferref::QuantizationSpec spec = ParseDescriptorSpec(fields);
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = scale;
+        check_micro("mxfp8", spec, weight, params);
+    }
+
+    {
+        const std::int64_t nv_in_features = 32;
+        const std::int64_t nv_experts = 3;
+        const std::int64_t nv_out_features = 2;
+        const std::int64_t nv_groups = nv_in_features / 16;
+        const std::int64_t nv_expert_numel = nv_out_features * nv_in_features;
+        std::vector<int> codes;
+        codes.reserve(static_cast<std::size_t>(nv_experts * nv_expert_numel));
+        for (std::int64_t e = 0; e < nv_experts; ++e)
+            for (std::int64_t o = 0; o < nv_out_features; ++o)
+                for (std::int64_t i = 0; i < nv_in_features; ++i)
+                    codes.push_back(static_cast<int>((e * 3 + o * 5 + i) % 16));
+        const inferref::IRTensor weight = MakePacked4(
+            inferref::DataType::kUInt4,
+            {nv_experts, nv_out_features, nv_in_features}, codes);
+        const std::vector<int> scale_bits = {
+            0x38, 0x40, 0xB8, 0x3C, 0x30, 0x34,
+            0x7E, 0xFE, 0x80, 0x01, 0x08, 0xC0};
+        const inferref::IRTensor scale = MakeFloat8E4M3(
+            {nv_experts, nv_out_features, nv_groups}, scale_bits);
+        DescriptorFields fields;
+        fields.scheme = "mlx-nvfp4/v1";
+        fields.storage_dtype = "uint4";
+        fields.logical_shape = {nv_experts, nv_out_features, nv_in_features};
+        fields.zero_point_value_id = "null";
+        fields.granularity = "per_group";
+        fields.axis = "2";
+        fields.group_size = "16";
+        const inferref::QuantizationSpec spec = ParseDescriptorSpec(fields);
+        std::map<std::int64_t, inferref::IRTensor> params;
+        params[10] = scale;
+        const std::int64_t nv_total = nv_experts * nv_expert_numel;
+        auto check_nv = [&](const std::string &label,
+                            const inferref::QuantizationSpec &nv_spec,
+                            const std::map<std::int64_t, inferref::IRTensor> &nv_params) {
+            const std::vector<float> full =
+                inferref::DequantizeQuantizationFloat32(nv_spec, weight, nv_params);
+            Check(full.size() == static_cast<std::size_t>(nv_total),
+                  label + " full dequantization produces E*O*I values");
+            for (std::int64_t e = 0; e < nv_experts; ++e)
+            {
+                const std::vector<float> expected = SliceRange(
+                    full, static_cast<std::size_t>(e * nv_expert_numel),
+                    static_cast<std::size_t>(nv_expert_numel));
+                const inferref::IRTensor slice =
+                    inferref::DequantizeExpertSliceToFloat32(
+                        weight, nv_spec, e, nv_params);
+                Check(CanonicalFloat32Shape(slice, nv_out_features, nv_in_features),
+                      label + " expert " + std::to_string(e) +
+                          " is canonical contiguous [O, I] float32");
+                Check(FloatBitsEqual(TensorFloatValues(slice), expected),
+                      label + " expert " + std::to_string(e) +
+                          " matches full dequantization slice");
+            }
+        };
+        check_nv("nvfp4 without global_scale", spec, params);
+
+        DescriptorFields global_fields = fields;
+        global_fields.global_scale_value_id = "13";
+        const inferref::QuantizationSpec global_spec =
+            ParseDescriptorSpec(global_fields);
+        const float global_values[] = {3.0f, -2.5f, 0.0f};
+        for (const float global_value : global_values)
+        {
+            std::map<std::int64_t, inferref::IRTensor> global_params = params;
+            global_params[13] = MakeFloat32({}, {global_value});
+            check_nv("nvfp4 global_scale " + std::to_string(global_value),
+                     global_spec, global_params);
+        }
+    }
+}
+
+void TestMlxExpertSliceFailClosed()
+{
+    std::printf("MLX expert slice fail-closed validation\n");
+    const std::int64_t experts = 3;
+    const std::int64_t out_features = 2;
+    const std::int64_t in_features = 64;
+    const std::int64_t group_size = 32;
+    const std::int64_t groups_per_row = in_features / group_size;
+
+    std::vector<int> codes;
+    for (std::int64_t e = 0; e < experts; ++e)
+        for (std::int64_t i = 0; i < out_features * in_features; ++i)
+            codes.push_back(static_cast<int>((e + i) % 16));
+    inferref::IRTensor weight = MakePacked4(
+        inferref::DataType::kUInt4, {experts, out_features, in_features},
+        codes);
+    const std::vector<float> scale_values(
+        static_cast<std::size_t>(experts * out_features * groups_per_row), 0.5f);
+    const std::vector<float> bias_values(
+        static_cast<std::size_t>(experts * out_features * groups_per_row), -0.25f);
+    inferref::IRTensor scale = MakeFloat32(
+        {experts, out_features, groups_per_row}, scale_values);
+    inferref::IRTensor bias = MakeFloat32(
+        {experts, out_features, groups_per_row}, bias_values);
+    DescriptorFields fields;
+    fields.scheme = "mlx-affine-uint4/v1";
+    fields.storage_dtype = "uint4";
+    fields.logical_shape = {experts, out_features, in_features};
+    fields.zero_point_value_id = "null";
+    fields.bias_value_id = "13";
+    fields.granularity = "per_group";
+    fields.axis = "2";
+    fields.group_size = "32";
+    const inferref::QuantizationSpec spec = ParseDescriptorSpec(fields);
+    std::map<std::int64_t, inferref::IRTensor> params;
+    params[10] = scale;
+    params[13] = bias;
+
+    {
+        const inferref::IRTensor ok =
+            inferref::DequantizeExpertSliceToFloat32(weight, spec, 0, params);
+        Check(CanonicalFloat32Shape(ok, out_features, in_features),
+              "baseline expert slice succeeds");
+    }
+
+    auto expect_out_of_range = [&](const std::string &what, auto &&fn) {
+        bool rejected = false;
+        try
+        {
+            (void)fn();
+        }
+        catch (const std::out_of_range &)
+        {
+            rejected = true;
+        }
+        catch (...)
+        {
+        }
+        Check(rejected, what);
+    };
+    auto expect_quantization_error = [&](const std::string &what, auto &&fn) {
+        bool rejected = false;
+        try
+        {
+            (void)fn();
+        }
+        catch (const inferref::QuantizationError &)
+        {
+            rejected = true;
+        }
+        catch (...)
+        {
+        }
+        Check(rejected, what);
+    };
+
+    expect_out_of_range("negative expert_idx throws std::out_of_range", [&] {
+        return inferref::DequantizeExpertSliceToFloat32(weight, spec, -1, params);
+    });
+    expect_out_of_range("expert_idx == E throws std::out_of_range", [&] {
+        return inferref::DequantizeExpertSliceToFloat32(
+            weight, spec, experts, params);
+    });
+    expect_out_of_range("expert_idx > E throws std::out_of_range", [&] {
+        return inferref::DequantizeExpertSliceToFloat32(
+            weight, spec, experts + 1, params);
+    });
+
+    {
+        inferref::QuantizationSpec rank2 = spec;
+        rank2.logical_shape = {out_features, in_features};
+        expect_quantization_error("non-3D descriptor is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(weight, rank2, 0, params);
+        });
+    }
+    {
+        inferref::QuantizationSpec axis1 = spec;
+        axis1.axis = 1;
+        expect_quantization_error("axis != 2 is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(weight, axis1, 0, params);
+        });
+    }
+    {
+        inferref::QuantizationSpec no_axis = spec;
+        no_axis.has_axis = false;
+        expect_quantization_error("missing axis is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(weight, no_axis, 0, params);
+        });
+    }
+    {
+        inferref::QuantizationSpec not_per_group = spec;
+        not_per_group.granularity = "per_axis";
+        expect_quantization_error("non-per_group granularity is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                weight, not_per_group, 0, params);
+        });
+    }
+    {
+        inferref::QuantizationSpec bad_group = spec;
+        bad_group.group_size = 0;
+        expect_quantization_error("group_size 0 is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                weight, bad_group, 0, params);
+        });
+        bad_group.group_size = 16;
+        expect_quantization_error("affine group_size 16 is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                weight, bad_group, 0, params);
+        });
+    }
+    {
+        inferref::QuantizationSpec not_divisible = spec;
+        not_divisible.logical_shape[2] = 33;
+        expect_quantization_error("I not divisible by group_size is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                weight, not_divisible, 0, params);
+        });
+    }
+    {
+        DescriptorFields non_mlx;
+        non_mlx.scheme = "affine-int8/v1";
+        non_mlx.storage_dtype = "int8";
+        non_mlx.logical_shape = {experts, out_features, in_features};
+        non_mlx.zero_point_value_id = "null";
+        non_mlx.granularity = "per_tensor";
+        non_mlx.axis = "null";
+        non_mlx.group_size = "null";
+        const inferref::QuantizationSpec non_mlx_spec =
+            ParseDescriptorSpec(non_mlx);
+        expect_quantization_error("non-MLX scheme is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                weight, non_mlx_spec, 0, params);
+        });
+    }
+    {
+        inferref::IRTensor bad_weight = weight;
+        bad_weight.shape = {experts, out_features, in_features / 2};
+        expect_quantization_error("weight shape mismatch is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                bad_weight, spec, 0, params);
+        });
+        bad_weight = weight;
+        bad_weight.dtype = inferref::DataType::kUInt8;
+        expect_quantization_error("weight dtype mismatch is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                bad_weight, spec, 0, params);
+        });
+        bad_weight = weight;
+        bad_weight.data.resize(bad_weight.data.size() - 1);
+        expect_quantization_error("truncated packed weight payload is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                bad_weight, spec, 0, params);
+        });
+    }
+    {
+        std::map<std::int64_t, inferref::IRTensor> bad_params = params;
+        bad_params[10] = MakeFloat32(
+            {experts, out_features, groups_per_row - 1}, {});
+        expect_quantization_error("wrong scale shape is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                weight, spec, 0, bad_params);
+        });
+        bad_params = params;
+        bad_params[13] = MakeFloat32(
+            {experts, out_features, groups_per_row + 1}, {});
+        expect_quantization_error("wrong bias shape is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                weight, spec, 0, bad_params);
+        });
+        bad_params = params;
+        bad_params[10] = MakeInt8(
+            {experts, out_features, groups_per_row}, {});
+        expect_quantization_error("wrong scale dtype is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                weight, spec, 0, bad_params);
+        });
+        bad_params = params;
+        bad_params[13] = MakeFloat8E4M3(
+            {experts, out_features, groups_per_row}, {});
+        expect_quantization_error("wrong bias dtype is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                weight, spec, 0, bad_params);
+        });
+        bad_params = params;
+        bad_params[10] = scale;
+        bad_params[10].data.resize(bad_params[10].data.size() - 1);
+        expect_quantization_error("truncated scale payload is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                weight, spec, 0, bad_params);
+        });
+        bad_params = params;
+        bad_params.erase(10);
+        expect_quantization_error("missing scale parameter is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                weight, spec, 0, bad_params);
+        });
+    }
+    {
+        // Out-of-range code in the active expert is rejected.
+        std::vector<int> uint3_codes(
+            static_cast<std::size_t>(experts * out_features * in_features), 0);
+        uint3_codes[static_cast<std::size_t>(out_features * in_features)] = 8;
+        const inferref::IRTensor uint3_weight = MakeUInt8(
+            {experts, out_features, in_features}, uint3_codes);
+        DescriptorFields uint3_fields;
+        uint3_fields.scheme = "mlx-affine-uint3/v1";
+        uint3_fields.storage_dtype = "uint8";
+        uint3_fields.logical_shape = {experts, out_features, in_features};
+        uint3_fields.zero_point_value_id = "null";
+        uint3_fields.bias_value_id = "13";
+        uint3_fields.granularity = "per_group";
+        uint3_fields.axis = "2";
+        uint3_fields.group_size = "32";
+        const inferref::QuantizationSpec uint3_spec =
+            ParseDescriptorSpec(uint3_fields);
+        expect_quantization_error("out-of-range active expert code is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                uint3_weight, uint3_spec, 1, params);
+        });
+    }
+    {
+        // nvfp4 global_scale scalar validation (and it is never sliced).
+        const std::int64_t nv_experts = 2;
+        const std::int64_t nv_out = 2;
+        const std::int64_t nv_in = 32;
+        const std::int64_t nv_groups = nv_in / 16;
+        std::vector<int> nv_codes(
+            static_cast<std::size_t>(nv_experts * nv_out * nv_in), 1);
+        const inferref::IRTensor nv_weight = MakePacked4(
+            inferref::DataType::kUInt4, {nv_experts, nv_out, nv_in}, nv_codes);
+        const inferref::IRTensor nv_scale = MakeFloat8E4M3(
+            {nv_experts, nv_out, nv_groups},
+            std::vector<int>(static_cast<std::size_t>(nv_experts * nv_out * nv_groups), 0x38));
+        DescriptorFields nv_fields;
+        nv_fields.scheme = "mlx-nvfp4/v1";
+        nv_fields.storage_dtype = "uint4";
+        nv_fields.logical_shape = {nv_experts, nv_out, nv_in};
+        nv_fields.zero_point_value_id = "null";
+        nv_fields.granularity = "per_group";
+        nv_fields.axis = "2";
+        nv_fields.group_size = "16";
+        nv_fields.global_scale_value_id = "13";
+        const inferref::QuantizationSpec nv_spec =
+            ParseDescriptorSpec(nv_fields);
+        std::map<std::int64_t, inferref::IRTensor> nv_params;
+        nv_params[10] = nv_scale;
+        nv_params[13] = MakeFloat32({}, {3.0f});
+        const inferref::IRTensor nv_ok =
+            inferref::DequantizeExpertSliceToFloat32(
+                nv_weight, nv_spec, 1, nv_params);
+        Check(CanonicalFloat32Shape(nv_ok, nv_out, nv_in),
+              "nvfp4 scalar global_scale slice succeeds for expert 1");
+
+        nv_params[13] = MakeFloat32({1}, {3.0f});
+        expect_quantization_error("global_scale shape [1] is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                nv_weight, nv_spec, 0, nv_params);
+        });
+        nv_params[13] = MakeFloat32({2}, {3.0f, 4.0f});
+        expect_quantization_error("non-scalar global_scale shape [2] is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                nv_weight, nv_spec, 0, nv_params);
+        });
+        nv_params[13] = MakeFloat16Bits({}, {0x4200u});
+        expect_quantization_error("non-float32 global_scale is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                nv_weight, nv_spec, 0, nv_params);
+        });
+        nv_params[13] = MakeFloat32({}, {std::numeric_limits<float>::quiet_NaN()});
+        expect_quantization_error("non-finite global_scale is rejected", [&] {
+            return inferref::DequantizeExpertSliceToFloat32(
+                nv_weight, nv_spec, 0, nv_params);
+        });
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -4213,6 +4947,9 @@ int main(int argc, char **argv)
         TestMlxAffineFailClosed(base);
         TestMlxMicroscaling(base);
         TestMlxMicroscalingFailClosed(base);
+        TestMlxExpertSliceAffine();
+        TestMlxExpertSliceMicroscaling();
+        TestMlxExpertSliceFailClosed();
         TestFailClosedRules(base);
         TestHoistedGranularityLayouts();
         TestStreamingDequantizationEdgeCases();

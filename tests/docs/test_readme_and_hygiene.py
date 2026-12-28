@@ -528,6 +528,80 @@ def test_gitignore_and_release_assets_cover_caches_and_xpu_outputs() -> None:
         )
 
 
+def test_pyproject_classifiers_cover_supported_python_minors() -> None:
+    pyproject_text = PYPROJECT_PATH.read_text(encoding="utf-8")
+    classifiers_match = re.search(
+        r"^classifiers\s*=\s*\[(.*?)\]",
+        pyproject_text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert classifiers_match is not None, (
+        "pyproject.toml is missing [project].classifiers"
+    )
+    classifiers = set(re.findall(r'"([^"]+)"', classifiers_match.group(1)))
+    expected = {
+        "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
+    }
+    missing = sorted(expected - classifiers)
+    assert not missing, f"pyproject.toml classifiers are missing: {missing}"
+
+
+def test_cpp_windows_job_runs_install_and_consumer_smoke_tests() -> None:
+    config_text = CIRCLECI_CONFIG_PATH.read_text(encoding="utf-8")
+    job_match = re.search(
+        r"^  cpp-windows:\s*$(.*?)(?=^\S|\Z)",
+        config_text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert job_match is not None, ".circleci/config.yml is missing the cpp-windows job"
+    job_text = job_match.group(1)
+    required_markers = [
+        "--install cpp/build --prefix",
+        "find_package(inferref_cpp CONFIG REQUIRED)",
+        'add_subdirectory("${INFERREF_CPP_SOURCE_DIR}" inferref_cpp)',
+        "target_link_libraries(consumer PRIVATE inferref::headers)",
+    ]
+    for marker in required_markers:
+        assert marker in job_text, (
+            f"cpp-windows job is missing CMake consumer smoke marker: {marker}"
+        )
+
+
+def test_gitignore_covers_scratch_and_cpp_build_directories() -> None:
+    gitignore_entries = _gitignore_entries(GITIGNORE_PATH.read_text(encoding="utf-8"))
+    assert ".scratch" in gitignore_entries, ".gitignore must ignore .scratch/"
+    assert "cpp/build*" in gitignore_entries, (
+        ".gitignore must ignore cpp/build*/ so every C++ build tree is excluded"
+    )
+
+    if (REPO_ROOT / ".git").exists():
+        # Trailing slashes make git treat the non-existent scratch build paths
+        # as directories, matching how CMake creates them.
+        check_paths = [
+            ".scratch/foo",
+            "cpp/build/",
+            "cpp/build-asan/",
+            "cpp/build-any/",
+        ]
+        result = subprocess.run(
+            ["git", "check-ignore", *check_paths],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, (
+            f"git check-ignore failed for {check_paths}: "
+            f"stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
+        ignored = set(result.stdout.splitlines())
+        missing = sorted(set(check_paths) - ignored)
+        assert not missing, f".gitignore does not ignore: {missing}"
+
+
 def test_tracked_files_have_no_hardcoded_author_paths() -> None:
     offenders = _find_author_path_offenders(REPO_ROOT, _tracked_hygiene_files())
     assert not offenders, (

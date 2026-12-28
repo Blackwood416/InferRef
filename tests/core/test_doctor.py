@@ -141,6 +141,7 @@ def _fake_mlx_state(
     mlx_lm_import_ok: bool = False,
     mlx_lm_error: str | None = None,
     error: str | None = None,
+    mx: object | None = None,
 ) -> dict:
     return {
         "installed": installed,
@@ -151,8 +152,93 @@ def _fake_mlx_state(
         "mlx_lm_import_ok": mlx_lm_import_ok,
         "mlx_lm_error": mlx_lm_error,
         "error": error,
-        "_mx": _FakeMx() if installed and backend_ok else None,
+        "_mx": mx if mx is not None else (_FakeMx() if installed and backend_ok else None),
     }
+
+
+_CAPABILITY_KEYS = {
+    "affine_bits",
+    "mxfp4",
+    "mxfp8",
+    "nvfp4",
+    "nvfp4_global_scale_matmul",
+}
+_AFFINE_BITS = [2, 3, 4, 5, 6, 8]
+
+
+class _SupportedGlobalScaleMx(_FakeMx):
+    def quantized_matmul(
+        self,
+        x,
+        w,
+        scales,
+        biases=None,
+        transpose=True,
+        group_size=None,
+        bits=None,
+        mode="affine",
+        global_scale=None,
+    ):
+        return x
+
+    def dequantize(
+        self,
+        w,
+        scales,
+        biases=None,
+        group_size=None,
+        bits=None,
+        mode="affine",
+        global_scale=None,
+        dtype=None,
+    ):
+        return w
+
+
+class _LegacyGlobalScaleMx(_FakeMx):
+    def quantized_matmul(
+        self,
+        x,
+        w,
+        scales,
+        biases=None,
+        transpose=True,
+        group_size=None,
+        bits=None,
+        mode="affine",
+    ):
+        return x
+
+    def dequantize(
+        self,
+        w,
+        scales,
+        biases=None,
+        group_size=None,
+        bits=None,
+        mode="affine",
+        dtype=None,
+    ):
+        return w
+
+
+class _ExplodingCapabilityMx(_FakeMx):
+    def quantize(self, *args, **kwargs):
+        raise RuntimeError("MLX backend unavailable")
+
+    def quantized_matmul(self, *args, **kwargs):
+        raise RuntimeError("MLX backend unavailable")
+
+    def dequantize(self, *args, **kwargs):
+        raise RuntimeError("MLX backend unavailable")
+
+
+def _assert_capabilities_schema(capabilities: dict) -> None:
+    assert set(capabilities) == _CAPABILITY_KEYS
+    assert capabilities["affine_bits"] == _AFFINE_BITS
+    for key in _CAPABILITY_KEYS - {"affine_bits"}:
+        assert isinstance(capabilities[key], bool)
+    json.dumps(capabilities)
 
 
 def _patch_torch_missing(monkeypatch) -> None:
@@ -177,12 +263,21 @@ def test_doctor_frontends_section_is_additive(monkeypatch) -> None:
         "backend",
         "backend_ok",
         "mlx_lm_version",
+        "capabilities",
     }
     assert frontends["mlx"]["installed"] is True
     assert frontends["mlx"]["version"] == "9.9.9"
     assert frontends["mlx"]["backend"] == "cpu"
     assert frontends["mlx"]["backend_ok"] is True
     assert frontends["mlx"]["mlx_lm_version"] is None
+    _assert_capabilities_schema(frontends["mlx"]["capabilities"])
+    assert frontends["mlx"]["capabilities"] == {
+        "affine_bits": _AFFINE_BITS,
+        "mxfp4": False,
+        "mxfp8": False,
+        "nvfp4": False,
+        "nvfp4_global_scale_matmul": False,
+    }
     assert {item["id"] for item in report["checks"]} >= {
         "frontend.mlx",
         "device.mlx.cpu.smoke",
@@ -224,6 +319,15 @@ def test_doctor_explicit_mlx_fails_when_missing(monkeypatch) -> None:
     )
     assert mlx_check["status"] == "fail"
     assert "inferref[mlx]" in mlx_check["remediation"]
+    capabilities = report["frontends"]["mlx"]["capabilities"]
+    _assert_capabilities_schema(capabilities)
+    assert capabilities == {
+        "affine_bits": _AFFINE_BITS,
+        "mxfp4": False,
+        "mxfp8": False,
+        "nvfp4": False,
+        "nvfp4_global_scale_matmul": False,
+    }
 
     auto = run_doctor(frontend="auto")
     auto_check = next(
@@ -251,12 +355,70 @@ def test_doctor_mlx_wrapper_without_backend_is_reported(monkeypatch) -> None:
     assert explicit["frontends"]["mlx"]["installed"] is True
     assert explicit["frontends"]["mlx"]["backend"] is None
     assert explicit["frontends"]["mlx"]["backend_ok"] is False
+    capabilities = explicit["frontends"]["mlx"]["capabilities"]
+    _assert_capabilities_schema(capabilities)
+    assert capabilities == {
+        "affine_bits": _AFFINE_BITS,
+        "mxfp4": False,
+        "mxfp8": False,
+        "nvfp4": False,
+        "nvfp4_global_scale_matmul": False,
+    }
 
     auto = run_doctor(frontend="auto")
     auto_check = next(
         item for item in auto["checks"] if item["id"] == "frontend.mlx"
     )
     assert auto_check["status"] == "warn"
+
+
+def test_doctor_mlx_capabilities_report_supported_global_scale(monkeypatch) -> None:
+    state = _fake_mlx_state(mx=_SupportedGlobalScaleMx())
+    monkeypatch.setattr("inferref.doctor._probe_mlx", lambda: state)
+    report = run_doctor(frontend="mlx")
+    capabilities = report["frontends"]["mlx"]["capabilities"]
+    _assert_capabilities_schema(capabilities)
+    assert capabilities["nvfp4_global_scale_matmul"] is True
+
+
+def test_doctor_mlx_capabilities_report_unsupported_global_scale(monkeypatch) -> None:
+    state = _fake_mlx_state(mx=_LegacyGlobalScaleMx())
+    monkeypatch.setattr("inferref.doctor._probe_mlx", lambda: state)
+    report = run_doctor(frontend="mlx")
+    capabilities = report["frontends"]["mlx"]["capabilities"]
+    _assert_capabilities_schema(capabilities)
+    assert capabilities["nvfp4_global_scale_matmul"] is False
+
+
+def test_doctor_mlx_capabilities_probe_never_raises(monkeypatch) -> None:
+    state = _fake_mlx_state(mx=_ExplodingCapabilityMx())
+    monkeypatch.setattr("inferref.doctor._probe_mlx", lambda: state)
+    report = run_doctor(frontend="mlx")
+    capabilities = report["frontends"]["mlx"]["capabilities"]
+    _assert_capabilities_schema(capabilities)
+    assert capabilities["mxfp4"] is False
+    assert capabilities["mxfp8"] is False
+    assert capabilities["nvfp4"] is False
+    assert capabilities["nvfp4_global_scale_matmul"] is False
+    json.dumps(report)
+
+
+def test_doctor_mlx_capabilities_detect_quantize_modes(monkeypatch) -> None:
+    class _ModesMx(_SupportedGlobalScaleMx):
+        def quantize(self, w, group_size=None, bits=None, mode="affine"):
+            if mode not in ("affine", "mxfp4", "nvfp4"):
+                raise ValueError(f"unsupported quantization mode {mode!r}")
+            return w, w
+
+    state = _fake_mlx_state(mx=_ModesMx())
+    monkeypatch.setattr("inferref.doctor._probe_mlx", lambda: state)
+    report = run_doctor(frontend="mlx")
+    capabilities = report["frontends"]["mlx"]["capabilities"]
+    _assert_capabilities_schema(capabilities)
+    assert capabilities["mxfp4"] is True
+    assert capabilities["mxfp8"] is False
+    assert capabilities["nvfp4"] is True
+    assert capabilities["nvfp4_global_scale_matmul"] is True
 
 
 def test_doctor_mlx_lm_is_informational(monkeypatch) -> None:
