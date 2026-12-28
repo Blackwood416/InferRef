@@ -352,3 +352,175 @@ inferref adapter scaffold testcase/ `
         "unknown flag '--bogus-continuation-flag' for inferref adapter scaffold"
         in bad_result.stderr
     )
+
+
+def test_load_cli_metadata_fails_loudly_on_nonzero_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=["python", "-c", "..."],
+            returncode=2,
+            stdout="",
+            stderr="ModuleNotFoundError: No module named 'numpy'\n",
+        )
+
+    monkeypatch.setattr(_CHECKER.subprocess, "run", _fake_run)
+    with pytest.raises(_CHECKER.MetadataProbeError) as exc_info:
+        _CHECKER.load_cli_metadata(REPO_ROOT)
+    assert "exit code 2" in str(exc_info.value)
+    assert "No module named 'numpy'" in str(exc_info.value)
+
+
+def test_load_cli_metadata_fails_loudly_on_invalid_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=["python", "-c", "..."],
+            returncode=0,
+            stdout="{not-valid-json",
+            stderr="warning: partial output\n",
+        )
+
+    monkeypatch.setattr(_CHECKER.subprocess, "run", _fake_run)
+    with pytest.raises(_CHECKER.MetadataProbeError) as exc_info:
+        _CHECKER.load_cli_metadata(REPO_ROOT)
+    assert "invalid JSON" in str(exc_info.value)
+    assert "warning: partial output" in str(exc_info.value)
+
+
+def test_main_exits_nonzero_with_stderr_when_probe_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _valid_repo(tmp_path, MINIMAL_GUIDE)
+
+    def _boom(repo_root: Path = REPO_ROOT) -> object:
+        raise _CHECKER.MetadataProbeError("CLI metadata probe failed: simulated error")
+
+    monkeypatch.setattr(_CHECKER, "load_cli_metadata", _boom)
+    result = _run(repo, metadata=None)
+    assert result.returncode == 1
+    assert "CLI metadata probe failed: simulated error" in result.stderr
+
+
+def test_check_rejects_escaping_relative_links_in_references_and_skill(
+    tmp_path: Path, cli_metadata: object
+) -> None:
+    repo = _valid_repo(tmp_path, MINIMAL_GUIDE)
+    # Target exists in the outer repo, but escapes skills/inferref/.
+    _write(repo, "docs/EXTENDING.md", "# Extending\n")
+    _write(
+        repo,
+        "skills/inferref/references/workflows.md",
+        "# Workflows\n\n- [EXTENDING](../../../docs/EXTENDING.md)\n",
+    )
+    _write(
+        repo,
+        "skills/inferref/SKILL.md",
+        MINIMAL_SKILL + "\n- [EXTENDING](../../docs/EXTENDING.md)\n",
+    )
+    result = _run(repo, cli_metadata)
+    assert result.returncode == 1
+    assert (
+        "skills/inferref/references/workflows.md: relative link escapes "
+        "skills/inferref: ../../../docs/EXTENDING.md"
+    ) in result.stderr
+    assert (
+        "skills/inferref/SKILL.md: relative link escapes "
+        "skills/inferref: ../../docs/EXTENDING.md"
+    ) in result.stderr
+
+
+def test_check_validates_missing_and_valid_links_in_references(
+    tmp_path: Path, cli_metadata: object
+) -> None:
+    valid_repo = _valid_repo(tmp_path / "valid", MINIMAL_GUIDE)
+    _write(valid_repo, "skills/inferref/references/cli.md", "# CLI\n")
+    _write(
+        valid_repo,
+        "skills/inferref/references/workflows.md",
+        "# Workflows\n\n"
+        "- [CLI](cli.md#mcp-tools)\n"
+        "- [Skill](../SKILL.md)\n"
+        "- [Repo](https://github.com/Blackwood416/InferRef)\n",
+    )
+    valid_result = _run(valid_repo, cli_metadata)
+    assert valid_result.returncode == 0, valid_result.stderr
+
+    broken_repo = _valid_repo(tmp_path / "broken", MINIMAL_GUIDE)
+    _write(
+        broken_repo,
+        "skills/inferref/references/workflows.md",
+        "# Workflows\n\n- [Missing](does_not_exist.md)\n",
+    )
+    broken_result = _run(broken_repo, cli_metadata)
+    assert broken_result.returncode == 1
+    assert (
+        "skills/inferref/references/workflows.md: referenced file does not exist: "
+        "does_not_exist.md"
+    ) in broken_result.stderr
+
+
+def test_load_mcp_tool_params_parses_all_server_tools_without_importing_mcp() -> None:
+    tool_params = _CHECKER.load_mcp_tool_params(REPO_ROOT)
+    assert len(tool_params) == 15
+    for tool_name in (
+        "inferref_compare_outputs",
+        "inferref_run_engine",
+        "inferref_run_scenario",
+    ):
+        assert {"comparator", "comparison_config"} <= tool_params[tool_name]
+
+
+def test_check_detects_missing_and_unknown_mcp_parameters_in_cli_ref(
+    tmp_path: Path, cli_metadata: object
+) -> None:
+    missing_repo = _valid_repo(tmp_path / "missing", MINIMAL_GUIDE)
+    _write(
+        missing_repo,
+        "skills/inferref/references/cli.md",
+        "# CLI\n\n"
+        "- `inferref_compare_outputs(testcase, engine_output, atol, rtol, "
+        "ignore_stride, strict_layout, first_failure)`.\n",
+    )
+    missing_result = _run(missing_repo, cli_metadata)
+    assert missing_result.returncode == 1
+    assert (
+        "missing MCP parameter 'comparator' for inferref_compare_outputs"
+        in missing_result.stderr
+    )
+    assert (
+        "missing MCP parameter 'comparison_config' for inferref_compare_outputs"
+        in missing_result.stderr
+    )
+
+    unknown_repo = _valid_repo(tmp_path / "unknown", MINIMAL_GUIDE)
+    _write(
+        unknown_repo,
+        "skills/inferref/references/cli.md",
+        "# CLI\n\n"
+        "- `inferref_verify_patch(session, rebuild, include_neighbors, bogus_arg)`.\n",
+    )
+    unknown_result = _run(unknown_repo, cli_metadata)
+    assert unknown_result.returncode == 1
+    assert (
+        "unknown MCP parameter 'bogus_arg' for inferref_verify_patch"
+        in unknown_result.stderr
+    )
+
+
+def test_check_accepts_shorthand_mcp_parameters_in_cli_ref(
+    tmp_path: Path, cli_metadata: object
+) -> None:
+    repo = _valid_repo(tmp_path, MINIMAL_GUIDE)
+    _write(
+        repo,
+        "skills/inferref/references/cli.md",
+        "# CLI\n\n"
+        "- `inferref_capabilities()`\n"
+        "- `inferref_extract_testcase(trace, output, region|op_id, name, "
+        "input_names, output_names, contracts)`.\n",
+    )
+    result = _run(repo, cli_metadata)
+    assert result.returncode == 0, result.stderr

@@ -354,14 +354,16 @@ payloads in full and `status_only` modes.
 
 ## Deeper docs
 
-- [0.15 MLX microscaling and MoE](../../../docs/spec/InferRef_0.15_MLX_Microscaling_and_MoE.md)
-- [0.15 microscaling/MoE freeze](../../../docs/spec/InferRef_0.15_MLX_Microscaling_and_MoE_Contract.md)
-- [0.14 MLX quantization and frontend](../../../docs/spec/InferRef_0.14_MLX_Quantization_and_Frontend.md)
-- [0.14 MLX affine and evaluation MCP freeze](../../../docs/spec/InferRef_0.14_MLX_Affine_Contract.md)
-- [0.13 quantization and Agent loop](../../../docs/spec/InferRef_0.13_Quantization_and_Agent_Loop.md)
-- [0.13 2D alignment and Adapter v0.3](../../../docs/spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md)
-- [0.13 Evaluation v0.3](../../../docs/spec/InferRef_0.13_Evaluation_v0.3.md)
-- [Agent Protocol v0.1](../../../docs/spec/InferRef_Agent_Protocol_v0.1.md)
-- [Scenario v0.1](../../../docs/spec/InferRef_Scenario_v0.1.md)
-- [0.6 Contract Ecosystem](../../../docs/spec/InferRef_0.6_Contract_Ecosystem.md)
-- [EXTENDING](../../../docs/EXTENDING.md)
+In the InferRef source repository:
+
+- 0.15 MLX microscaling and MoE: `docs/spec/InferRef_0.15_MLX_Microscaling_and_MoE.md`
+- 0.15 microscaling/MoE freeze: `docs/spec/InferRef_0.15_MLX_Microscaling_and_MoE_Contract.md`
+- 0.14 MLX quantization and frontend: `docs/spec/InferRef_0.14_MLX_Quantization_and_Frontend.md`
+- 0.14 MLX affine and evaluation MCP freeze: `docs/spec/InferRef_0.14_MLX_Affine_Contract.md`
+- 0.13 quantization and Agent loop: `docs/spec/InferRef_0.13_Quantization_and_Agent_Loop.md`
+- 0.13 2D alignment and Adapter v0.3: `docs/spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md`
+- 0.13 Evaluation v0.3: `docs/spec/InferRef_0.13_Evaluation_v0.3.md`
+- Agent Protocol v0.1: `docs/spec/InferRef_Agent_Protocol_v0.1.md`
+- Scenario v0.1: `docs/spec/InferRef_Scenario_v0.1.md`
+- 0.6 Contract Ecosystem: `docs/spec/InferRef_0.6_Contract_Ecosystem.md`
+- EXTENDING: `docs/EXTENDING.md`
