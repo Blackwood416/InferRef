@@ -231,12 +231,12 @@ Start the server with `inferref-mcp --read-root <workspace> --write-root <runs>`
 - `inferref_capabilities()` - discover formats, operations, and MCP tools.
 - `inferref_context(path)` - summarise and validate a trace or testcase.
 - `inferref_extract_testcase(trace, output, region|op_id, name, input_names, output_names, contracts)`.
-- `inferref_compare_outputs(testcase, engine_output, atol, rtol, ignore_stride, strict_layout, first_failure)`.
+- `inferref_compare_outputs(testcase, engine_output, comparator, comparison_config, atol, rtol, ignore_stride, strict_layout, first_failure)`.
   With `first_failure`/`--first-failure` in full mode, failing numeric
   comparisons include `diagnostic_fingerprints` (`pattern_id`, `confidence`,
   `root_cause_class`, `evidence`); `status_only` omits the field.
-- `inferref_run_engine(testcase, adapter, runs_root, atol, rtol, ignore_stride, strict_layout, first_failure)`.
-- `inferref_run_scenario(scenario, adapter, runs_root, state_mode, compare_state, atol, rtol, ignore_stride, strict_layout, first_failure)`.
+- `inferref_run_engine(testcase, adapter, runs_root, comparator, comparison_config, atol, rtol, ignore_stride, strict_layout, first_failure)`.
+- `inferref_run_scenario(scenario, adapter, runs_root, state_mode, compare_state, comparator, comparison_config, atol, rtol, ignore_stride, strict_layout, first_failure)`.
 - `inferref_alignment_init(trace, adapter, session_dir, name, force, scenario)`.
 - `inferref_alignment_plan(session, trace, adapter)`.
 - `inferref_alignment_run(session, adapter, limit, boundaries, continue_on_fail, engine_revision, external_testcase, fixture_kind, fixture_tags, comparator, atol, rtol, ignore_stride, strict_layout)`.

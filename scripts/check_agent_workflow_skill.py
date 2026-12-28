@@ -24,6 +24,7 @@ Exit code is 0 when every check passes and 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import ast
 import dataclasses
 import json
 import re
@@ -37,6 +38,8 @@ GUIDE_REL = Path("docs") / "AGENT_WORKFLOW.md"
 SKILL_REL = Path("skills") / "inferref" / "SKILL.md"
 OPENAI_YAML_REL = Path("skills") / "inferref" / "agents" / "openai.yaml"
 SKILL_DIR_REL = Path("skills") / "inferref"
+CLI_REF_REL = SKILL_DIR_REL / "references" / "cli.md"
+MCP_SERVER_REL = Path("inferref") / "agent" / "mcp_server.py"
 
 _PATH_PATTERNS = (
     (re.compile(r"E:\\RiderProjects", re.IGNORECASE), "author machine path"),
@@ -61,6 +64,11 @@ _COMMAND_RE = re.compile(
     r"\binferref\b((?:\s+[a-z][a-z0-9_-]*(?![A-Za-z0-9_./:\\-]))+)"
 )
 _FLAG_RE = re.compile(r"(?<![A-Za-z0-9])(--[a-z][a-z0-9-]*|-[a-z])(?![A-Za-z0-9])")
+_MCP_CALL_RE = re.compile(r"\b(inferref_[a-z_]+)\(([^()\n]*)\)")
+
+
+class MetadataProbeError(RuntimeError):
+    """Raised when CLI or MCP metadata cannot be collected reliably."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,6 +76,9 @@ class CliMetadata:
     subcommands: dict[tuple[str, ...], frozenset[str]]
     command_flags: dict[tuple[str, ...], frozenset[str]]
     mcp_tools: frozenset[str]
+    mcp_tool_params: dict[str, frozenset[str]] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 _METADATA_PROBE = r"""
@@ -130,8 +141,57 @@ print(
 """
 
 
+def _is_server_tool_decorator(decorator: ast.expr) -> bool:
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    return (
+        isinstance(target, ast.Attribute)
+        and target.attr == "tool"
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "server"
+    )
+
+
+def load_mcp_tool_params(repo: Path = REPO_ROOT) -> dict[str, frozenset[str]]:
+    """Parse @server.tool() function parameter names via stdlib ast."""
+    server_path = repo / MCP_SERVER_REL
+    try:
+        source = server_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise MetadataProbeError(
+            f"failed to read MCP server source {MCP_SERVER_REL.as_posix()}: {exc}"
+        ) from exc
+    try:
+        tree = ast.parse(source, filename=str(server_path))
+    except SyntaxError as exc:
+        raise MetadataProbeError(
+            f"failed to parse MCP server source {MCP_SERVER_REL.as_posix()}: {exc}"
+        ) from exc
+
+    tool_params: dict[str, frozenset[str]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not any(_is_server_tool_decorator(dec) for dec in node.decorator_list):
+            continue
+        params = frozenset(
+            arg.arg
+            for arg in (
+                *node.args.posonlyargs,
+                *node.args.args,
+                *node.args.kwonlyargs,
+            )
+        )
+        tool_params[node.name] = params
+
+    if not tool_params:
+        raise MetadataProbeError(
+            f"no @server.tool() definitions found in {MCP_SERVER_REL.as_posix()}"
+        )
+    return tool_params
+
+
 def load_cli_metadata(repo: Path = REPO_ROOT) -> CliMetadata:
-    """Collect CLI subcommands, per-command flags, and MCP tools in one subprocess."""
+    """Collect CLI subcommands, per-command flags, and MCP tool metadata."""
     result = subprocess.run(
         [
             sys.executable,
@@ -145,18 +205,21 @@ def load_cli_metadata(repo: Path = REPO_ROOT) -> CliMetadata:
         check=False,
     )
     if result.returncode != 0:
-        return CliMetadata(
-            subcommands={},
-            command_flags={},
-            mcp_tools=frozenset(),
+        stderr = result.stderr.strip() or "<no stderr>"
+        raise MetadataProbeError(
+            f"CLI metadata probe failed with exit code {result.returncode}: {stderr}"
         )
     try:
         raw = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return CliMetadata(
-            subcommands={},
-            command_flags={},
-            mcp_tools=frozenset(),
+    except json.JSONDecodeError as exc:
+        stderr = result.stderr.strip()
+        detail = f"; stderr: {stderr}" if stderr else ""
+        raise MetadataProbeError(
+            f"CLI metadata probe emitted invalid JSON: {exc}{detail}"
+        ) from exc
+    if not isinstance(raw, dict):
+        raise MetadataProbeError(
+            f"CLI metadata probe emitted non-object JSON: {type(raw).__name__}"
         )
 
     subcommands: dict[tuple[str, ...], frozenset[str]] = {
@@ -167,11 +230,13 @@ def load_cli_metadata(repo: Path = REPO_ROOT) -> CliMetadata:
         tuple(key.split()): frozenset(flag_list)
         for key, flag_list in raw.get("command_flags", {}).items()
     }
+    mcp_tool_params = load_mcp_tool_params(repo)
 
     return CliMetadata(
         subcommands=subcommands,
         command_flags=command_flags,
         mcp_tools=frozenset(raw.get("mcp_tools", ())),
+        mcp_tool_params=mcp_tool_params,
     )
 
 
@@ -205,13 +270,21 @@ def main(
     if skill_path.is_file():
         skill_text = skill_path.read_text(encoding="utf-8")
         _check_frontmatter(skill_text, errors)
-        _check_reference_links(skill_path, skill_text, errors)
+    _check_reference_links(repo, errors)
 
     files = _scanned_files(repo)
     if files:
         _check_cleanliness(files, errors)
         mentions = _extract_mentions(files)
-        _check_commands(mentions, errors, metadata=metadata)
+        resolved_metadata = metadata
+        if resolved_metadata is None:
+            try:
+                resolved_metadata = load_cli_metadata(REPO_ROOT)
+            except MetadataProbeError as exc:
+                errors.append(str(exc))
+        if resolved_metadata is not None:
+            _check_commands(mentions, errors, metadata=resolved_metadata)
+            _check_mcp_signatures(repo, errors, metadata=resolved_metadata)
 
     if errors:
         for message in errors:
@@ -257,18 +330,41 @@ def _check_frontmatter(skill_text: str, errors: list[str]) -> None:
         )
 
 
-def _check_reference_links(
-    skill_path: Path, skill_text: str, errors: list[str]
-) -> None:
-    skill_dir = skill_path.parent
-    for link in re.findall(r"\[[^\]]+\]\(([^)]+)\)", skill_text):
-        if link.startswith(("http://", "https://", "#", "mailto:")):
-            continue
-        target = (skill_dir / link).resolve()
-        if not target.is_file():
-            errors.append(
-                f"{SKILL_REL.as_posix()}: referenced file does not exist: {link}"
-            )
+def _skill_markdown_files(repo: Path) -> list[Path]:
+    files: list[Path] = []
+    skill_path = repo / SKILL_REL
+    if skill_path.is_file():
+        files.append(skill_path)
+    references = repo / SKILL_DIR_REL / "references"
+    if references.is_dir():
+        files.extend(sorted(references.glob("*.md")))
+    return files
+
+
+def _check_reference_links(repo: Path, errors: list[str]) -> None:
+    bundle_root = (repo / SKILL_DIR_REL).resolve()
+    for doc_path in _skill_markdown_files(repo):
+        rel_doc = _display(doc_path, repo)
+        text = doc_path.read_text(encoding="utf-8")
+        for raw_link in re.findall(r"\[[^\]]+\]\(([^)]+)\)", text):
+            link = raw_link.strip()
+            if link.startswith(("http://", "https://", "#", "mailto:")):
+                continue
+            # Strip optional markdown link title and fragment/query suffix.
+            link_path = link.split()[0].split("#", 1)[0].split("?", 1)[0].strip()
+            if not link_path:
+                continue
+            target = (doc_path.parent / link_path).resolve()
+            if not target.is_relative_to(bundle_root):
+                errors.append(
+                    f"{rel_doc}: relative link escapes "
+                    f"{SKILL_DIR_REL.as_posix()}: {link}"
+                )
+                continue
+            if not target.is_file():
+                errors.append(
+                    f"{rel_doc}: referenced file does not exist: {link}"
+                )
 
 
 def _scanned_files(repo: Path) -> list[Path]:
@@ -342,7 +438,11 @@ def _check_commands(
 ) -> None:
     commands, tools, flags = mentions
     if metadata is None:
-        metadata = load_cli_metadata(REPO_ROOT)
+        try:
+            metadata = load_cli_metadata(REPO_ROOT)
+        except MetadataProbeError as exc:
+            errors.append(str(exc))
+            return
 
     subcommands = metadata.subcommands
     command_flags = metadata.command_flags
@@ -374,6 +474,55 @@ def _check_commands(
     for tool in sorted(tools):
         if tool not in mcp_tools:
             errors.append(f"unknown MCP tool: {tool}")
+
+
+def _parse_mcp_call_params(raw_args: str) -> set[str]:
+    params: set[str] = set()
+    for chunk in raw_args.split(","):
+        token = chunk.strip()
+        if not token or token == "...":
+            continue
+        if "=" in token:
+            token = token.split("=", 1)[0].strip()
+        for alt in token.split("|"):
+            name = alt.strip()
+            if name and name != "...":
+                params.add(name)
+    return params
+
+
+def _check_mcp_signatures(
+    repo: Path,
+    errors: list[str],
+    *,
+    metadata: CliMetadata,
+) -> None:
+    cli_ref_path = repo / CLI_REF_REL
+    if not cli_ref_path.is_file():
+        return
+    text = cli_ref_path.read_text(encoding="utf-8")
+    rel_cli = CLI_REF_REL.as_posix()
+    for _, span in _code_spans(text):
+        for match in _MCP_CALL_RE.finditer(span):
+            tool_name = match.group(1)
+            raw_args = match.group(2)
+            expected_params = metadata.mcp_tool_params.get(tool_name)
+            if expected_params is None:
+                if tool_name in metadata.mcp_tools:
+                    errors.append(
+                        f"{rel_cli}: MCP tool {tool_name} has no parsed "
+                        f"signature in {MCP_SERVER_REL.as_posix()}"
+                    )
+                continue
+            documented_params = _parse_mcp_call_params(raw_args)
+            for param in sorted(documented_params - expected_params):
+                errors.append(
+                    f"{rel_cli}: unknown MCP parameter {param!r} for {tool_name}"
+                )
+            for param in sorted(expected_params - documented_params):
+                errors.append(
+                    f"{rel_cli}: missing MCP parameter {param!r} for {tool_name}"
+                )
 
 
 def _code_spans(text: str) -> list[tuple[str, str]]:
@@ -443,9 +592,9 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
     return frontmatter
 
 
-def _display(path: Path) -> str:
+def _display(path: Path, root: Path = REPO_ROOT) -> str:
     try:
-        return str(path.relative_to(REPO_ROOT)).replace("\\", "/")
+        return str(path.relative_to(root)).replace("\\", "/")
     except ValueError:
         return str(path)
 
