@@ -624,43 +624,82 @@ def _spawn_for_wait_with_limits(
 def test_wait_with_limits_defers_initial_scan_and_avoids_sleep_polling(
     tmp_path: Path, monkeypatch
 ) -> None:
+    import subprocess
     from inferref.agent import process_policy
 
+    output_dir = tmp_path / "output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    captures = (
+        process_policy.StreamCapture(tmp_path / "stdout.log", 1024),
+        process_policy.StreamCapture(tmp_path / "stderr.log", 1024),
+    )
+
+    clock = 100.0
     scan_calls = 0
+    sleep_calls: list[float] = []
+    wait_timeouts: list[float | None] = []
     original_scan = process_policy.scan_artifacts
+
+    def fake_monotonic() -> float:
+        return clock
+
+    def counting_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
 
     def counting_scan(*args, **kwargs):
         nonlocal scan_calls
         scan_calls += 1
         return original_scan(*args, **kwargs)
 
-    monkeypatch.setattr(process_policy, "scan_artifacts", counting_scan)
-    # Use a large poll cap so fixed sleep-polling would visibly stall past it,
-    # while bounded process.wait wakes immediately when the fast child exits.
-    monkeypatch.setattr(process_policy, "_RESOURCE_POLL_SECONDS", 0.5)
+    class _FakeProcess:
+        pid = 999999
 
-    process, output_dir, captures = _spawn_for_wait_with_limits(
-        tmp_path,
-        "import time; time.sleep(0.01)",
-    )
-    started = time.monotonic()
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self._wait_calls = 0
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            nonlocal clock
+            wait_timeouts.append(timeout)
+            self._wait_calls += 1
+            if timeout is not None and self._wait_calls == 1:
+                # First bounded wait expires before _ARTIFACT_SCAN_SECONDS;
+                # loop must wake and retry without sleeping or scanning early.
+                clock += timeout
+                raise subprocess.TimeoutExpired(cmd=["fake"], timeout=timeout)
+            self.returncode = 0
+            return 0
+
+    monkeypatch.setattr(process_policy.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(process_policy.time, "sleep", counting_sleep)
+    monkeypatch.setattr(process_policy, "scan_artifacts", counting_scan)
+    monkeypatch.setattr(process_policy, "_RESOURCE_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(process_policy, "_ARTIFACT_SCAN_SECONDS", 0.25)
+    if os.name != "nt":
+        monkeypatch.setattr(process_policy.os, "killpg", lambda _pid, _sig: None)
+
+    process = _FakeProcess()
     status, scan = process_policy.wait_with_limits(
-        process,
-        deadline=time.monotonic() + 5.0,
+        process,  # type: ignore[arg-type]
+        deadline=clock + 5.0,
         output_path=output_dir,
         max_artifact_bytes=1024 * 1024,
         max_artifact_files=64,
         captures=captures,
         windows_job=None,
     )
-    elapsed = time.monotonic() - started
-    for capture in captures:
-        capture.join()
 
     assert status == "completed"
     assert scan.limit is None
     assert scan_calls == 1
-    assert elapsed < process_policy._RESOURCE_POLL_SECONDS
+    assert sleep_calls == []
+    bounded_waits = [t for t in wait_timeouts if t is not None]
+    assert len(bounded_waits) == 2
+    assert all(0.0 < t <= process_policy._RESOURCE_POLL_SECONDS for t in bounded_waits)
+    assert wait_timeouts[-1] is None
 
 
 def test_wait_with_limits_enforces_timeout_output_and_artifact_limits(

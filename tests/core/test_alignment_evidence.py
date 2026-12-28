@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from inferref.alignment.evidence import (
     build_comparison_evidence,
     build_manual_note_evidence,
@@ -707,53 +709,120 @@ def test_fixture_matrix_tied_timestamps_eviction_and_stale_boundaries(monkeypatc
     assert parse_calls <= 5
 
 
+def _build_scaling_inputs(num_boundaries: int, num_prospective: int = 0):
+    prov_cur = _mock_provenance("rev-2")
+    prov_old = _mock_provenance("rev-1")
+    boundaries = [f"region:{i:04d}" for i in range(num_boundaries)]
+    evidence = []
+    for i, b in enumerate(boundaries):
+        evidence.append(
+            build_comparison_evidence(
+                subject={"boundary": b, "name": f"layer{i}"},
+                fixture={"kind": "reference_derived", "tags": []},
+                provenance=prov_old if i % 5 == 0 else prov_cur,
+                comparison_report={"status": "pass"},
+                created_at=f"2026-09-03T00:{(i // 60) % 60:02d}:{i % 60:02d}Z",
+                evidence_id=f"ev-{i:08x}0001",
+            )
+        )
+        evidence.append(
+            build_comparison_evidence(
+                subject={"boundary": b, "name": f"layer{i}"},
+                fixture={"kind": "reference_derived", "tags": []},
+                provenance=prov_cur,
+                comparison_report={"status": "pass"},
+                created_at=f"2026-09-03T01:{(i // 60) % 60:02d}:{i % 60:02d}Z",
+                evidence_id=f"ev-{i:08x}0002",
+            )
+        )
+    prospective = [
+        build_comparison_evidence(
+            subject={"boundary": boundaries[j % num_boundaries], "name": f"layer{j}"},
+            fixture={"kind": "reference_derived", "tags": []},
+            provenance=prov_cur,
+            comparison_report={"status": "pass"},
+            created_at=f"2026-09-03T02:{(j // 60) % 60:02d}:{j % 60:02d}Z",
+            evidence_id=f"ev-f{j:07x}0003",
+        )
+        for j in range(num_prospective)
+    ]
+    return boundaries, evidence, prospective
+
+
+def test_fixture_matrix_subquadratic_work_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    import inferref.alignment.matrix as matrix_mod
+
+    session = _mock_session()
+    orig_parse = matrix_mod._parse_timestamp
+    orig_engine_eq = matrix_mod.engine_identities_equal
+    orig_normalize = matrix_mod.normalize_engine_identity
+
+    def _measure_work(num_boundaries: int, num_prospective: int = 0) -> dict[str, int]:
+        boundaries, evidence, prospective = _build_scaling_inputs(
+            num_boundaries, num_prospective
+        )
+        counts = {"parse": 0, "engine_eq": 0, "normalize": 0}
+
+        def _counting_parse(iso_str: str):
+            counts["parse"] += 1
+            return orig_parse(iso_str)
+
+        def _counting_engine_eq(left, right):
+            counts["engine_eq"] += 1
+            return orig_engine_eq(left, right)
+
+        def _counting_normalize(identity):
+            counts["normalize"] += 1
+            return orig_normalize(identity)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(matrix_mod, "_parse_timestamp", _counting_parse)
+            mp.setattr(matrix_mod, "engine_identities_equal", _counting_engine_eq)
+            mp.setattr(matrix_mod, "normalize_engine_identity", _counting_normalize)
+            res = build_fixture_matrix(
+                evidence,
+                session,
+                known_boundaries=boundaries,
+                prospective_evidence=prospective or None,
+            )
+
+        total_records = len(evidence) + len(prospective)
+        assert res.to_dict()["counts"]["verified"] == num_boundaries
+        assert res.metrics["inferref_validation_steps"] == total_records
+        # Each record's timestamp is parsed once (+1 for session.created_at).
+        assert counts["parse"] == total_records + 1
+        # Engine identity equality is checked once per numerical record.
+        assert counts["engine_eq"] == total_records
+        # Normalization runs at most twice per record (active_engine scan + distinct_engines).
+        assert counts["normalize"] <= 2 * total_records
+        return counts
+
+    # 4x increase in boundaries & evidence: linear work grows ~4x, quadratic grows ~16x.
+    small = _measure_work(50)
+    large = _measure_work(200)
+    assert large["parse"] / small["parse"] <= 4.5
+    assert large["engine_eq"] / small["engine_eq"] <= 4.5
+    assert large["normalize"] / small["normalize"] <= 4.5
+
+    # 4x increase with prospective evidence: linear work grows ~4x, O(P*(E+P)) grows ~16x.
+    p_small = _measure_work(50, num_prospective=25)
+    p_large = _measure_work(200, num_prospective=100)
+    assert p_large["parse"] / p_small["parse"] <= 4.5
+    assert p_large["engine_eq"] / p_small["engine_eq"] <= 4.5
+    assert p_large["normalize"] / p_small["normalize"] <= 4.5
+
+
+@pytest.mark.benchmark
 def test_fixture_matrix_subquadratic_scaling() -> None:
     import statistics
     import time
 
     session = _mock_session()
-    prov_cur = _mock_provenance("rev-2")
-    prov_old = _mock_provenance("rev-1")
-
-    def _build_inputs(num_boundaries: int, num_prospective: int = 0):
-        boundaries = [f"region:{i:04d}" for i in range(num_boundaries)]
-        evidence = []
-        for i, b in enumerate(boundaries):
-            evidence.append(
-                build_comparison_evidence(
-                    subject={"boundary": b, "name": f"layer{i}"},
-                    fixture={"kind": "reference_derived", "tags": []},
-                    provenance=prov_old if i % 5 == 0 else prov_cur,
-                    comparison_report={"status": "pass"},
-                    created_at=f"2026-09-03T00:{(i // 60) % 60:02d}:{i % 60:02d}Z",
-                    evidence_id=f"ev-{i:08x}0001",
-                )
-            )
-            evidence.append(
-                build_comparison_evidence(
-                    subject={"boundary": b, "name": f"layer{i}"},
-                    fixture={"kind": "reference_derived", "tags": []},
-                    provenance=prov_cur,
-                    comparison_report={"status": "pass"},
-                    created_at=f"2026-09-03T01:{(i // 60) % 60:02d}:{i % 60:02d}Z",
-                    evidence_id=f"ev-{i:08x}0002",
-                )
-            )
-        prospective = [
-            build_comparison_evidence(
-                subject={"boundary": boundaries[j % num_boundaries], "name": f"layer{j}"},
-                fixture={"kind": "reference_derived", "tags": []},
-                provenance=prov_cur,
-                comparison_report={"status": "pass"},
-                created_at=f"2026-09-03T02:{(j // 60) % 60:02d}:{j % 60:02d}Z",
-                evidence_id=f"ev-f{j:07x}0003",
-            )
-            for j in range(num_prospective)
-        ]
-        return boundaries, evidence, prospective
 
     def _median_seconds(num_boundaries: int, num_prospective: int = 0, repeats: int = 3) -> float:
-        boundaries, evidence, prospective = _build_inputs(num_boundaries, num_prospective)
+        boundaries, evidence, prospective = _build_scaling_inputs(
+            num_boundaries, num_prospective
+        )
         # Warmup and correctness check
         res = build_fixture_matrix(
             evidence,

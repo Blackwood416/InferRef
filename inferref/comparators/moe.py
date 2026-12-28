@@ -189,7 +189,8 @@ def moe_topk_route_combine_reference(
 
     # Numerically stable full float32 softmax over all E logits.
     row_max = np.max(logits32, axis=1, keepdims=True)
-    shifted = logits32 - row_max
+    with np.errstate(invalid="ignore"):
+        shifted = logits32 - row_max
     exponentials = np.exp(shifted)
     denominator = np.sum(exponentials, axis=1, keepdims=True, dtype=np.float32)
     probabilities = exponentials / denominator

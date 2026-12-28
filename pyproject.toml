@@ -89,6 +89,9 @@ markers = [
     "benchmark: wall-clock timing microbenchmarks (run on demand with -m benchmark)",
 ]
 addopts = ["-m", "not slow and not cpp and not benchmark"]
+filterwarnings = [
+    "error::RuntimeWarning",
+]
 
 [tool.ruff.lint]
 # Explicit baseline rule set so active checks do not drift with upstream Ruff

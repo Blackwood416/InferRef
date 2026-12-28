@@ -558,7 +558,9 @@ def _lexsort_moe_oracle(
         )
         indices[token] = order[:top_k].astype(np.int32)
     row_max = np.max(logits32, axis=1, keepdims=True)
-    exponentials = np.exp(logits32 - row_max).astype(np.float32)
+    with np.errstate(invalid="ignore"):
+        shifted = logits32 - row_max
+    exponentials = np.exp(shifted).astype(np.float32)
     denominator = np.sum(exponentials, axis=1, keepdims=True, dtype=np.float32)
     probabilities = (exponentials / denominator).astype(np.float32)
     weights = np.take_along_axis(probabilities, indices, axis=1).astype(np.float32)
