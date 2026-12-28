@@ -647,9 +647,8 @@ jobs:
             for std in c++17 c++20; do
               for header in cpp/include/inferref/*.hpp; do
                 echo "Checking ${header} (${std})"
-                c++ -std="${std}" -Icpp/include -Wall -Wextra -Werror -x c++ -c -o /dev/null - <<EOF
-            #include "${header#cpp/include/}"
-            EOF
+                printf '#include "%s"\n' "${header#cpp/include/}" | \
+                  c++ -std="${std}" -Icpp/include -Wall -Wextra -Werror -x c++ -c -o /dev/null -
                 count=$((count + 1))
               done
             done
@@ -668,27 +667,27 @@ jobs:
               test -f "${TMPDIR}/install/include/inferref/${header}"
             done
             mkdir -p "${TMPDIR}/consumer"
-            cat > "${TMPDIR}/consumer/CMakeLists.txt" <<'EOF'
-            cmake_minimum_required(VERSION 3.16)
-            project(inferref_consumer LANGUAGES CXX)
-            find_package(inferref_cpp CONFIG REQUIRED)
-            add_executable(consumer main.cpp)
-            target_link_libraries(consumer PRIVATE inferref::headers)
-            EOF
-            cat > "${TMPDIR}/consumer/main.cpp" <<'EOF'
-            #include "inferref/bridge.hpp"
-            #include "inferref/compare.hpp"
-            #include "inferref/irtensor.hpp"
-            #include "inferref/json.hpp"
-            #include "inferref/kv_contract.hpp"
-            #include "inferref/quantization.hpp"
-            #include "inferref/testcase.hpp"
-
-            int main() {
-                inferref::IRTensor tensor{};
-                return tensor.dtype == inferref::DataType::kInvalid ? 0 : 1;
-            }
-            EOF
+            printf '%s\n' \
+              'cmake_minimum_required(VERSION 3.16)' \
+              'project(inferref_consumer LANGUAGES CXX)' \
+              'find_package(inferref_cpp CONFIG REQUIRED)' \
+              'add_executable(consumer main.cpp)' \
+              'target_link_libraries(consumer PRIVATE inferref::headers)' \
+              > "${TMPDIR}/consumer/CMakeLists.txt"
+            printf '%s\n' \
+              '#include "inferref/bridge.hpp"' \
+              '#include "inferref/compare.hpp"' \
+              '#include "inferref/irtensor.hpp"' \
+              '#include "inferref/json.hpp"' \
+              '#include "inferref/kv_contract.hpp"' \
+              '#include "inferref/quantization.hpp"' \
+              '#include "inferref/testcase.hpp"' \
+              '' \
+              'int main() {' \
+              '    inferref::IRTensor tensor{};' \
+              '    return tensor.dtype == inferref::DataType::kInvalid ? 0 : 1;' \
+              '}' \
+              > "${TMPDIR}/consumer/main.cpp"
             cmake -S "${TMPDIR}/consumer" -B "${TMPDIR}/consumer-build" \
               -DCMAKE_PREFIX_PATH="${TMPDIR}/install"
             cmake --build "${TMPDIR}/consumer-build"
