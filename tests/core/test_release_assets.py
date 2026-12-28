@@ -248,7 +248,7 @@ def test_verify_cpp_archive_runs_documented_cmake_commands_outside_repo(
     builder.verify_cpp_archive(archive, "0.15.0", run_cmake=True)
 
     assert [cmd for cmd, _ in recorded] == [
-        ["cmake", "-S", "inferref-cpp-0.15.0/cpp", "-B", "build"],
+        ["cmake", "-S", "inferref-cpp-0.15.0/cpp", "-B", "build", "-DCMAKE_BUILD_TYPE=Release"],
         ["cmake", "--build", "build", "--config", "Release"],
         ["ctest", "--test-dir", "build", "-C", "Release", "--output-on-failure"],
     ]

@@ -79,7 +79,7 @@ jobs:
           passed = {item["context"] for item in status["statuses"] if item["state"] == "success"}
           if status["state"] != "success" or not required <= passed:
               raise SystemExit("Branch and release-tag qualification must finish green before asset upload")
-      - name: Build C++ and skill release assets
+      - name: Build and verify C++ and skill release assets
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
@@ -88,7 +88,8 @@ jobs:
             --version "$version" \
             --output release-assets \
             --extra-artifact "dist/inferref-${version}-py3-none-any.whl" \
-            --extra-artifact "dist/inferref-${version}.tar.gz"
+            --extra-artifact "dist/inferref-${version}.tar.gz" \
+            --verify
       - name: Attach distributions without overwriting existing assets
         env:
           GH_TOKEN: ${{ github.token }}

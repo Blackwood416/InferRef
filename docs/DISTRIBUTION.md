@@ -129,7 +129,7 @@ repository. The skill archive extracts as `inferref/` for a skills directory.
 The local asset builder is:
 
 ```powershell
-python scripts/build_release_assets.py --output .scratch/release-assets-0.15.0
+python scripts/build_release_assets.py --output .scratch/release-assets-0.15.0 --verify
 ```
 
 To include wheel/sdist hashes in `SHA256SUMS`, pass them explicitly:
@@ -137,7 +137,8 @@ To include wheel/sdist hashes in `SHA256SUMS`, pass them explicitly:
 ```powershell
 python scripts/build_release_assets.py --output .scratch/release-assets-0.15.0 `
   --extra-artifact .scratch/release-0.15.0/inferref-0.15.0-py3-none-any.whl `
-  --extra-artifact .scratch/release-0.15.0/inferref-0.15.0.tar.gz
+  --extra-artifact .scratch/release-0.15.0/inferref-0.15.0.tar.gz `
+  --verify
 ```
 
 Before releasing: update both source version declarations, move Unreleased
