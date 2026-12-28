@@ -10,6 +10,46 @@ class PathBoundaryError(ValueError):
     """Raised when an artifact path escapes its configured root."""
 
 
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_UNSAFE_ROLE_CHARS = frozenset('/\\:<>"|?*')
+
+
+def is_safe_role_name(name: str) -> bool:
+    """Return whether ``name`` is a single cross-platform safe path component.
+
+    Strictly narrower than ``resolve_contained_path``: role names are used as
+    single filename stems (``<name>.irtensor``) and must not contain path
+    separators, parent traversal, drive prefixes, control characters, trailing
+    dots/spaces, or Windows-reserved device names.
+    """
+
+    if not isinstance(name, str) or not name:
+        return False
+    if name in (".", ".."):
+        return False
+    if name.endswith((".", " ")):
+        return False
+    if ".." in name:
+        return False
+    for ch in name:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or ch in _UNSAFE_ROLE_CHARS:
+            return False
+    stem = name.split(".", 1)[0].rstrip(" ").upper()
+    if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+        return False
+    return True
+
+
 def resolve_contained_path(
     root: str | Path,
     relative: str | Path,

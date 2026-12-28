@@ -23,7 +23,7 @@ from inferref.quantization.artifacts import (
 )
 from inferref.quantization.spec import QuantizationError, QuantizationSpec
 from inferref.tensor import codec
-from inferref.testcase.extract import extract_operator, extract_region
+from inferref.testcase.extract import ExtractionError, extract_operator, extract_region
 
 
 class _CountingList(list):
@@ -337,3 +337,24 @@ def test_validate_graph_quantization_closure_fail_closed(tmp_path: Path) -> None
     )
     with pytest.raises(QuantizationError, match="nested quantized parameters"):
         validate_graph_quantization_closure(package.graph, [40])
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    ["../escaped_canary", r"..\escaped_canary", "nested/out", "C:out", "..", ".", "CON"],
+)
+def test_extract_rejects_unsafe_explicit_role_names(
+    tmp_path: Path, bad_name: str
+) -> None:
+    package = _build_package(tmp_path / "trace.irtrace", quantized=False)
+    out_dir = tmp_path / "extracted_op"
+    with pytest.raises(ExtractionError, match="safe single path component"):
+        extract_operator(package, 0, out_dir, output_names=[bad_name])
+    assert not out_dir.exists()
+    assert not (tmp_path / "escaped_canary.irtensor").exists()
+
+    region_dir = tmp_path / "extracted_region"
+    region = package.regions[0]
+    with pytest.raises(ExtractionError, match="safe single path component"):
+        extract_region(package, region, region_dir, input_names=[bad_name])
+    assert not region_dir.exists()

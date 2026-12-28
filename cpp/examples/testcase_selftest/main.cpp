@@ -261,6 +261,92 @@ void TestErrors(const std::string &base)
     }
     Check(unsafe_rejected, "unsafe payload path rejected at load");
 
+    const std::vector<std::string> unsafe_roles = {
+        "../escaped_canary",
+        "nested/out",
+        "nested\\\\out",
+        "C:out",
+        "..",
+        ".",
+        "out.",
+        "out ",
+        "CON",
+        "con.out",
+        "LPT1",
+        "bad\\nname",
+        "bad\\u0000name",
+    };
+    for (std::size_t i = 0; i < unsafe_roles.size(); ++i)
+    {
+        const std::string role_dir =
+            base + "/unsafe-output-role-" + std::to_string(i);
+        std::filesystem::create_directories(role_dir);
+        WriteFile(role_dir + "/testcase.json",
+                  "{\"format\": \"inferref-testcase\","
+                  " \"format_version\": \"0.2\","
+                  " \"inputs\": [{\"name\": \"x\"}],"
+                  " \"outputs\": [{\"name\": \"" + unsafe_roles[i] + "\"}]}");
+        bool role_rejected = false;
+        try
+        {
+            (void)inferref::Testcase::Load(role_dir);
+        }
+        catch (const inferref::TestcaseError &)
+        {
+            role_rejected = true;
+        }
+        Check(role_rejected,
+              "unsafe output role name rejected at load: " + unsafe_roles[i]);
+
+        const std::string in_role_dir =
+            base + "/unsafe-input-role-" + std::to_string(i);
+        std::filesystem::create_directories(in_role_dir);
+        WriteFile(in_role_dir + "/testcase.json",
+                  "{\"format\": \"inferref-testcase\","
+                  " \"format_version\": \"0.2\","
+                  " \"inputs\": [{\"name\": \"" + unsafe_roles[i] + "\"}],"
+                  " \"outputs\": [{\"name\": \"y\"}]}");
+        bool in_role_rejected = false;
+        try
+        {
+            (void)inferref::Testcase::Load(in_role_dir);
+        }
+        catch (const inferref::TestcaseError &)
+        {
+            in_role_rejected = true;
+        }
+        Check(in_role_rejected,
+              "unsafe input role name rejected at load: " + unsafe_roles[i]);
+    }
+
+    // Valid role names with _, -, and internal . remain accepted, while
+    // WriteOutput defensively rejects unsafe role names without escaping.
+    {
+        const std::string safe_role_dir = base + "/safe-role-names";
+        const std::string safe_out_dir = safe_role_dir + "/out";
+        std::filesystem::create_directories(safe_role_dir);
+        WriteFile(safe_role_dir + "/testcase.json",
+                  "{\"format\": \"inferref-testcase\","
+                  " \"format_version\": \"0.2\","
+                  " \"inputs\": [{\"name\": \"layer0.x_in-1\"}],"
+                  " \"outputs\": [{\"name\": \"layer0.out_1\"}]}");
+        inferref::Testcase tc = inferref::Testcase::Load(safe_role_dir);
+        tc.SetOutputDir(safe_out_dir);
+        bool write_rejected = false;
+        try
+        {
+            tc.WriteOutput("../escaped_canary", MakeFloat32({1}, {1.0f}));
+        }
+        catch (const inferref::TestcaseError &)
+        {
+            write_rejected = true;
+        }
+        Check(write_rejected,
+              "WriteOutput defensively rejects traversal role name");
+        Check(!std::filesystem::exists(safe_role_dir + "/escaped_canary.irtensor"),
+              "no escaped_canary.irtensor written outside output directory");
+    }
+
     bool missing_dir_rejected = false;
     try
     {

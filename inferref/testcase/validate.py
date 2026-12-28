@@ -11,7 +11,11 @@ from inferref.contracts import (
     contract_boundary_issues,
     get_contract,
 )
-from inferref.ir.paths import PathBoundaryError, resolve_contained_path
+from inferref.ir.paths import (
+    PathBoundaryError,
+    is_safe_role_name,
+    resolve_contained_path,
+)
 from inferref.ir.version import TESTCASE_FORMAT, TESTCASE_READ_VERSIONS
 from inferref.quantization.spec import QuantizationError, reject_embedded_quantization
 from inferref.tensor import codec
@@ -351,6 +355,13 @@ def _boundary(
                 result,
                 "boundary_name_invalid",
                 f"{name}[{index}].name must be a non-empty string",
+                f"{name}[{index}].name",
+            )
+        elif not is_safe_role_name(label):
+            _error(
+                result,
+                "boundary_name_invalid",
+                f"{name}[{index}].name {label!r} is not a safe single path component",
                 f"{name}[{index}].name",
             )
         elif label in observed_names:
