@@ -34,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pytest tests/core -q --junitxml=test-results/core/results.xml
-          python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 2 --label nightly-core
+          python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 1 --label nightly-core
 
       - name: Slow contract acceptance gate
         run: |
