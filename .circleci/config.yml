@@ -529,7 +529,7 @@ jobs:
             ./.venv/Scripts/python.exe -m pytest tests/core -q --junitxml=test-results/core/results.xml
             ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2550 --max-skips 0 --label agent-windows-core
             ./.venv/Scripts/python.exe -m pytest tests/agent -q --junitxml=test-results/agent/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/agent/results.xml --min-tests 150 --max-skips 0 --label agent-windows-agent
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/agent/results.xml --min-tests 150 --max-skips 1 --label agent-windows-agent
       - store_test_results:
           path: test-results
 

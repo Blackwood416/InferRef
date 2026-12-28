@@ -597,18 +597,31 @@ def test_real_mlx_quantized_linear_nvfp4_global_scale_trace_and_reference(
     )
     assert reference.dtype == np.dtype("float16")
     # MLX 0.33.0 QuantizedLinear.__call__ does not pass global_scale to
-    # quantized_matmul, so parity is checked against the direct MLX call.
-    direct = mx.quantized_matmul(
-        x,
-        packed,
-        scales=scales,
-        biases=None,
-        transpose=True,
-        group_size=group_size,
-        bits=bits,
-        mode="nvfp4",
-        global_scale=global_scale_mx,
-    )
+    # quantized_matmul, so parity is checked against the direct MLX call when
+    # the installed MLX build supports it; older CPU builds omit that keyword.
+    try:
+        direct = mx.quantized_matmul(
+            x,
+            packed,
+            scales=scales,
+            biases=None,
+            transpose=True,
+            group_size=group_size,
+            bits=bits,
+            mode="nvfp4",
+            global_scale=global_scale_mx,
+        )
+    except TypeError:
+        dequantized_weight = mx.dequantize(
+            packed,
+            scales,
+            group_size=group_size,
+            bits=bits,
+            mode="nvfp4",
+            global_scale=global_scale_mx,
+            dtype=mx.float16,
+        )
+        direct = mx.matmul(x, dequantized_weight.T)
     np.testing.assert_allclose(
         reference.astype(np.float32),
         np.array(direct, dtype=np.float32),
