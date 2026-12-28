@@ -210,6 +210,7 @@ def extract_testcase(
                 contracts=contracts,
             )
         else:
+            assert op_id is not None
             result = extract_operator(
                 package,
                 int(op_id),
@@ -359,7 +360,7 @@ def run_engine(
                     "reason": "Inspect adapter stderr, exit code, command, and cwd.",
                 },
             )
-        diagnostics = ()
+        diagnostics: tuple[dict[str, Any], ...] = ()
         if response_status == "error":
             detail = result.get("comparison") or result.get("execution") or {}
             diagnostics = (
@@ -446,7 +447,7 @@ def run_scenario(
                 "reason": "Inspect the first errored step's run record and adapter stderr.",
             },
         )
-    diagnostics = ()
+    diagnostics: tuple[dict[str, Any], ...] = ()
     if response_status != "pass":
         step = failed_steps[0]
         detail = step.get("run") or {}
@@ -657,7 +658,7 @@ def alignment_init(
 
         pkg = TracePackage.load(t_path)
         adapter = EngineAdapter.load(a_path)
-        trace_sha = trace_metadata_sha256(pkg.root, package=pkg)
+        trace_sha = trace_metadata_sha256(pkg.root or t_path, package=pkg)
         adapter_sha = normalized_adapter_sha256(adapter.to_dict())
 
         if force and s_dir.exists():
@@ -968,7 +969,7 @@ def alignment_status(
         inventory = inventory_boundaries(pkg)
 
         narrowing = compute_narrowing(inventory, evidence_by_b)
-        candidates: list[Any] = []
+        candidates: tuple[Any, ...] = ()
         if narrowing.smallest_confirmed_failure:
             notes = [ev for ev in store.evidence.values() if ev.type == "manual_note"]
             candidates, _ = classify_failure_domain(
@@ -1188,7 +1189,7 @@ def alignment_narrow(
             session=store.snapshot if is_two_d else None,
             session_root=s_dir if is_two_d else None,
         )
-        candidates: list[Any] = []
+        candidates: tuple[Any, ...] = ()
         if narrowing.smallest_confirmed_failure:
             notes = [ev for ev in store.evidence.values() if ev.type == "manual_note"]
             candidates, _ = classify_failure_domain(

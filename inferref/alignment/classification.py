@@ -242,7 +242,7 @@ def classify_failure_domain(
         roles = tuple(ev.observations.get("output_roles") or ())
         compat_groups.setdefault((subj, eng_key, comp_digest, roles), []).append(ev)
 
-    for (grp_subj, _grp_eng, grp_comp, grp_roles), ev_list in compat_groups.items():
+    for (_grp_subj, _grp_eng, grp_comp, grp_roles), ev_list in compat_groups.items():
         # Missing effective comparison or missing output-role contract cannot prove comparability
         if not grp_comp or not grp_roles:
             continue

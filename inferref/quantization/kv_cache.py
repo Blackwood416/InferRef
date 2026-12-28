@@ -590,18 +590,18 @@ def _provided_value_ids(
                     f"output_value_ids[{role!r}] must be a non-negative integer"
                 )
             provided[role] = value_id
-    for role, value_id in explicit.items():
-        if value_id is None:
+    for role, explicit_id in explicit.items():
+        if explicit_id is None:
             continue
-        if type(value_id) is not int or value_id < 0:
+        if type(explicit_id) is not int or explicit_id < 0:
             raise QuantizationError(
                 f"{role}_value_id must be a non-negative integer"
             )
-        if role in provided and provided[role] != value_id:
+        if role in provided and provided[role] != explicit_id:
             raise QuantizationError(
                 f"conflicting value IDs supplied for {role}"
             )
-        provided[role] = value_id
+        provided[role] = explicit_id
     if len(set(provided.values())) != len(provided):
         raise QuantizationError("output parameter value IDs must be distinct")
     return provided
@@ -779,21 +779,22 @@ def quantized_append_reference(
         dynamic_parameters,
     )
 
+    cache_dims = (batch, heads, capacity, head_dim)
     scale_k_new = _expand_new_parameters(
-        scale_k_eff, spec_k, index, new_tokens, cache_shape
+        scale_k_eff, spec_k, index, new_tokens, cache_dims
     )
     zero_k_new = (
         np.zeros((batch, heads, new_tokens, head_dim), dtype=np.float32)
         if zero_k_eff is None
-        else _expand_new_parameters(zero_k_eff, spec_k, index, new_tokens, cache_shape)
+        else _expand_new_parameters(zero_k_eff, spec_k, index, new_tokens, cache_dims)
     )
     scale_v_new = _expand_new_parameters(
-        scale_v_eff, spec_v, index, new_tokens, cache_shape
+        scale_v_eff, spec_v, index, new_tokens, cache_dims
     )
     zero_v_new = (
         np.zeros((batch, heads, new_tokens, head_dim), dtype=np.float32)
         if zero_v_eff is None
-        else _expand_new_parameters(zero_v_eff, spec_v, index, new_tokens, cache_shape)
+        else _expand_new_parameters(zero_v_eff, spec_v, index, new_tokens, cache_dims)
     )
     new_k_codes = _quantize_values(new_k_array, spec_k, scale_k_new, zero_k_new)
     new_v_codes = _quantize_values(new_v_array, spec_v, scale_v_new, zero_v_new)

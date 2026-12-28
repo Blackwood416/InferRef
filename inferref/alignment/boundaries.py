@@ -634,9 +634,9 @@ def _provenance_fields(first_failure: Any) -> tuple[int | None, int | None, bool
         for nested_key in ("first_failure", "observations", "provenance"):
             nested = mapping.get(nested_key)
             if nested is not None:
-                value_id, producer_id, available = _provenance_fields(nested)
+                nested_value_id, nested_producer_id, available = _provenance_fields(nested)
                 if available:
-                    return value_id, producer_id, True
+                    return nested_value_id, nested_producer_id, True
         raw_value = mapping.get("value_id", mapping.get("trace_value_id"))
         raw_producer = mapping.get(
             "producer_op_id",
@@ -840,10 +840,10 @@ def compute_in_scope_frontier(
                     if fnmatch.fnmatchcase(b.id, pattern) or fnmatch.fnmatchcase(b.name, pattern):
                         in_scope.add(b.id)
             else:
-                b = inventory.resolve(pattern)
-                if b is not None:
-                    in_scope.add(b.id)
-                    in_scope.update(inventory.descendants(b.id))
+                resolved = inventory.resolve(pattern)
+                if resolved is not None:
+                    in_scope.add(resolved.id)
+                    in_scope.update(inventory.descendants(resolved.id))
                 else:
                     for cand in inventory.canonical_boundaries:
                         if cand.name == pattern:

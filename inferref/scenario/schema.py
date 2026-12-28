@@ -389,9 +389,11 @@ def _value_map(
                     )
                 )
                 init = None
-            records.append(ScenarioState(name=name, kind=kind, init=init))
+            kind_str = kind if isinstance(kind, str) else ""
+            records.append(ScenarioState(name=name, kind=kind_str, init=init))
         else:
-            records.append(cls(name=name, kind=kind))
+            kind_str = kind if isinstance(kind, str) else ""
+            records.append(cls(name=name, kind=kind_str))
     return tuple(records)
 
 
@@ -563,7 +565,10 @@ def _steps(
         if tc_inputs is not None:
             for role, reference in input_bindings.items():
                 role_where = f"{where}.bindings.inputs.{role}"
-                prefix, _ = split_reference(reference)
+                parsed = split_reference(reference)
+                if parsed is None:
+                    continue
+                prefix, _ = parsed
                 if role not in tc_inputs:
                     issues.append(
                         _issue(
@@ -594,7 +599,10 @@ def _steps(
         if tc_outputs is not None:
             for role, reference in output_bindings.items():
                 role_where = f"{where}.bindings.outputs.{role}"
-                prefix, name = split_reference(reference)
+                parsed = split_reference(reference)
+                if parsed is None:
+                    continue
+                prefix, name = parsed
                 if role not in tc_outputs:
                     issues.append(
                         _issue(

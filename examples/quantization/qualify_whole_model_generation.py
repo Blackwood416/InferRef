@@ -480,6 +480,7 @@ def qualify_generation(
         result["suite_total"] = suite_res["counts"]["total"]
 
         plan = plan_alignment(package, adapter=adapter)
+        assert package.root is not None
         store = AlignmentStore.initialize(
             output_dir / "alignment",
             trace_path=package.root,

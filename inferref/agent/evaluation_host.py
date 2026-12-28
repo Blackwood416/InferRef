@@ -180,7 +180,7 @@ def _run_formal_worker(
         raise RuntimeError(
             f"formal evaluation worker failed with code {completed.returncode}: {detail}"
         )
-    report_path = Path(request["report_dir"]) / "report.json"
+    report_path = Path(str(request["report_dir"])) / "report.json"
     try:
         report = json.loads(_read_regular_file(report_path))
     except (OSError, json.JSONDecodeError) as exc:
@@ -372,6 +372,8 @@ def _evaluate_benchmark_core(
     settings_evidence = (
         _external_file_pair(settings_before, settings_after)
         if capture_claude_settings
+        and settings_before is not None
+        and settings_after is not None
         else None
     )
     settings_evidence_valid = (
@@ -1181,6 +1183,8 @@ def run_agent_cli(
     external_files = (
         {"claude_settings": _external_file_pair(settings_before, settings_after)}
         if agent == "claude"
+        and settings_before is not None
+        and settings_after is not None
         else None
     )
     argv_policy = _agent_argv_policy(
@@ -1521,7 +1525,7 @@ def _command_component_evidence(components: Sequence[str]) -> list[dict[str, Any
         if len(components) == 1
         else ["runtime", "cli_entry", *("component" for _ in components[2:])]
     )
-    evidence = []
+    evidence: list[dict[str, Any]] = []
     for role, raw_path in zip(roles, components, strict=True):
         path = Path(raw_path)
         try:
@@ -2329,7 +2333,7 @@ def _distribution_evidence(name: str) -> dict[str, Any]:
     record_sha256 = None
     for item in distribution.files or ():
         if item.as_posix().endswith(".dist-info/RECORD"):
-            record_sha256 = _sha256_or_none(Path(distribution.locate_file(item)))
+            record_sha256 = _sha256_or_none(Path(str(distribution.locate_file(item))))
             break
     return {
         "version": distribution.version,

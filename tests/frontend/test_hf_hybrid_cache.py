@@ -157,7 +157,7 @@ def test_qwen35_state_cache_versions_are_truthful(
     assert len(transitions) >= 2
     for versions in transitions.values():
         assert versions[0][0] == 0
-        for current, following in zip(versions, versions[1:]):
+        for current, following in zip(versions, versions[1:], strict=False):
             assert current[1] == following[0]
         assert versions[-1][1] > versions[0][0]
 

@@ -15,7 +15,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any, Union
+from typing import Any
 
 from inferref.ir.dtypes import is_known_dtype
 
@@ -43,7 +43,7 @@ class ScalarValue:
     """A scalar argument, e.g. ``dim=1`` or ``alpha=0.5`` (IR §10, §11)."""
 
     dtype: str
-    value: int | float | bool | complex | str
+    value: int | float | bool | complex | str | list[float]
     #: ``"special"`` when ``value`` is one of ``nan`` / ``+inf`` / ``-inf`` (IR §11).
     encoding: str | None = None
 
@@ -79,7 +79,9 @@ class ScalarValue:
                 return -math.inf
             raise ValueError(f"unknown special scalar encoding: {self.value!r}")
         if self.encoding == "complex":
-            real, imag = self.value  # type: ignore[misc]
+            if not isinstance(self.value, (list, tuple)) or len(self.value) != 2:
+                raise ValueError(f"invalid complex scalar encoding: {self.value!r}")
+            real, imag = self.value
             return complex(real, imag)
         return self.value
 
@@ -168,16 +170,16 @@ class OpaqueValue:
         }
 
 
-Value = Union[
-    TensorRef,
-    ScalarValue,
-    NoneValue,
-    StringValue,
-    ListValue,
-    TupleValue,
-    DictValue,
-    OpaqueValue,
-]
+Value = (
+    TensorRef
+    | ScalarValue
+    | NoneValue
+    | StringValue
+    | ListValue
+    | TupleValue
+    | DictValue
+    | OpaqueValue
+)
 
 
 def value_from_dict(data: dict[str, Any]) -> Value:
@@ -186,9 +188,10 @@ def value_from_dict(data: dict[str, Any]) -> Value:
     if kind == "tensor":
         return TensorRef(value_id=int(data["value_id"]))
     if kind == "scalar":
+        raw_value: Any = data.get("value")
         return ScalarValue(
             dtype=data.get("dtype", "float64"),
-            value=data.get("value"),
+            value=raw_value,
             encoding=data.get("encoding"),
         )
     if kind == "none":

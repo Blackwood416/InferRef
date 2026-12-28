@@ -1378,7 +1378,7 @@ def nf4_block_scale_offset_arrays(
     weight = (
         codebook[codes.reshape(-1)] * scales.reshape(-1)[groups]
     ).reshape(rows, columns).astype(np.float32)
-    inputs = {
+    inputs: dict[str, np.ndarray] = {
         "codes": codes,
         "scales": scales,
         "codebook": codebook,
@@ -2014,12 +2014,12 @@ def _validate_audit_record(
             ):
                 return f"audit record {index} has invalid executed run semantics"
         elif run_delta == 0:
-            expected_codes = (
+            allowed_codes = (
                 {"path_not_allowed", "budget_exhausted"}
                 if prerequisites_met
                 else {"required_tool_sequence"}
             )
-            if status != "error" or len(codes) != 1 or codes[0] not in expected_codes:
+            if status != "error" or len(codes) != 1 or codes[0] not in allowed_codes:
                 return f"audit record {index} has invalid rejected run semantics"
         else:  # guarded by the monotonicity check, kept explicit for the FSM.
             return f"audit record {index} has an invalid engine run transition"
@@ -2592,6 +2592,9 @@ def _alignment_path_replacements(
 
     alignment = session.benchmark.alignment
     if alignment is not None:
+        trace: Path | None = None
+        adapter: Path | None = None
+        scenario: Path | None = None
         try:
             trace = resolve_contained_path(
                 session.workspace, alignment.trace, kind="alignment trace"
@@ -2643,7 +2646,10 @@ def _scrub_alignment_string(
         if os.name == "nt":
             pattern = re.compile(re.escape(prefix), re.IGNORECASE)
             if pattern.search(rewritten):
-                rewritten = pattern.sub(lambda _match, value=uri: value, rewritten)
+                def _replace_uri(_match: re.Match[str], value: str = uri) -> str:
+                    return value
+
+                rewritten = pattern.sub(_replace_uri, rewritten)
     if "eval://" in rewritten:
         rewritten = rewritten.replace("\\", "/")
     if _is_absolute_path_text(rewritten):

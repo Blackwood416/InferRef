@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from inferref.contracts import (
     contract_boundary_issues,
@@ -139,10 +139,10 @@ def validate_testcase(root: str | Path) -> TestcaseValidationResult:
     nodes = _records(result, manifest, "nodes")
     value_ids = _unique_ids(result, values, "values")
     node_ids = _unique_ids(result, nodes, "nodes")
-    storage_ids = {
-        entry.get("storage_id")
+    storage_ids: set[int] = {
+        sid
         for entry in values
-        if _is_integer(entry.get("storage_id"))
+        if _is_integer(sid := entry.get("storage_id"))
     }
 
     inputs = _boundary(result, manifest, "inputs", value_ids)
@@ -595,7 +595,7 @@ def _effect_array(
     return []
 
 
-def _is_integer(value: Any) -> bool:
+def _is_integer(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
@@ -695,11 +695,11 @@ def _validate_executable_contracts(
     contracts = manifest.get("contracts")
     if not isinstance(contracts, list):
         return
-    by_name = {
-        item.get("name"): item for item in inputs if isinstance(item.get("name"), str)
+    by_name: dict[str, dict[str, Any]] = {
+        name: item for item in inputs if isinstance(name := item.get("name"), str)
     }
-    output_by_name = {
-        item.get("name"): item for item in outputs if isinstance(item.get("name"), str)
+    output_by_name: dict[str, dict[str, Any]] = {
+        name: item for item in outputs if isinstance(name := item.get("name"), str)
     }
 
     for contract in contracts:
@@ -811,7 +811,7 @@ def _validate_comparison(
         _error(result, "comparison_invalid", str(exc), "comparison")
         return
 
-    plugin = get_comparator(spec.comparator)
+    plugin = get_comparator(spec.comparator) if spec.comparator is not None else None
     if plugin is None:
         _error(
             result,

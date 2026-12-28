@@ -400,7 +400,7 @@ class InferRefDispatchMode(TorchDispatchMode):
     ) -> list[AliasEffect]:
         """Detect output/input aliasing by comparing observed identities."""
         inputs: list[tuple[TensorRef, torch.Tensor]] = []
-        for value, obj in zip(positional, args):
+        for value, obj in zip(positional, args, strict=True):
             _collect_tensor_pairs(value, obj, inputs)
         for key, value in keyword.items():
             obj = kwargs.get(key)
@@ -458,12 +458,12 @@ def _collect_tensor_pairs(
         into.append((value, obj))
         return
     if isinstance(value, (ListValue, TupleValue)) and isinstance(obj, (list, tuple)):
-        for sub_value, sub_obj in zip(value.items, obj):
+        for sub_value, sub_obj in zip(value.items, obj, strict=True):
             _collect_tensor_pairs(sub_value, sub_obj, into)
         return
     if isinstance(value, DictValue) and isinstance(obj, dict):
         for (key_value, item_value), (key_obj, item_obj) in zip(
-            value.items, obj.items()
+            value.items, obj.items(), strict=True
         ):
             _collect_tensor_pairs(key_value, key_obj, into)
             _collect_tensor_pairs(item_value, item_obj, into)

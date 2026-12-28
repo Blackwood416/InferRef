@@ -228,11 +228,11 @@ def test_scaled_fp8_golden_coverage() -> None:
             assert (scheme, block_shape) in block_shapes, (scheme, block_shape)
             shape, scale_shape = block_shapes[(scheme, block_shape)]
             assert any(
-                dim % block != 0 for dim, block in zip(shape, block_shape)
+                dim % block != 0 for dim, block in zip(shape, block_shape, strict=True)
             ), (scheme, block_shape, shape)
             assert scale_shape == tuple(
                 (dim + block - 1) // block
-                for dim, block in zip(shape, block_shape)
+                for dim, block in zip(shape, block_shape, strict=True)
             )
     assert rounding_pairs == {("nearest_even", "clamp"), ("none", "none")}
 

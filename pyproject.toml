@@ -92,36 +92,10 @@ addopts = ["-m", "not slow and not cpp and not benchmark"]
 
 [tool.ruff.lint]
 # Explicit baseline rule set so active checks do not drift with upstream Ruff
-# defaults: syntax/runtime errors (E9), bare except (E722), Pyflakes (F), and
-# executable-shebang hygiene (EXE).
-select = ["E9", "E722", "F", "EXE"]
+# defaults: syntax/runtime errors (E9), bare except (E722), Pyflakes (F),
+# executable-shebang hygiene (EXE), flake8-bugbear (B), and pyupgrade (UP).
+select = ["E9", "E722", "F", "EXE", "B", "UP"]
 
 [tool.mypy]
 python_version = "3.10"
 ignore_missing_imports = true
-
-# Baseline type-checking gate: all clean subpackages (including inferref.adapter,
-# inferref.inspect, inferref.tensor) and fixed modules are enforced today.
-# Remaining modules with pre-existing errors are tracked here until resolved
-# (guarded by `.circleci/check_ci.py mypy-ratchet`).
-[[tool.mypy.overrides]]
-module = [
-    "inferref.agent.evaluation",
-    "inferref.agent.evaluation_host",
-    "inferref.agent.process_policy",
-    "inferref.agent.service",
-    "inferref.alignment.boundaries",
-    "inferref.alignment.runner",
-    "inferref.cli.align",
-    "inferref.contracts.builtin",
-    "inferref.contracts.registry",
-    "inferref.frontend.mlx.hierarchical",
-    "inferref.ir.values",
-    "inferref.quantization.importers.gguf",
-    "inferref.quantization.kv_cache",
-    "inferref.scenario.run",
-    "inferref.scenario.schema",
-    "inferref.semantic.source_function",
-    "inferref.testcase.validate",
-]
-ignore_errors = true

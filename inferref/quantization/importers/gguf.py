@@ -421,12 +421,16 @@ def import_gguf(
     if info.ggml_type == 8:
         return _project_q8_0(info, raw, scale_value_id)
     if info.ggml_type == 2:
+        assert zero_point_value_id is not None
         return _project_q4_0(info, raw, scale_value_id, zero_point_value_id)
     if info.ggml_type == 3:
+        assert zero_point_value_id is not None
         return _project_q4_1(info, raw, scale_value_id, zero_point_value_id)
     if info.ggml_type == 12:
+        assert zero_point_value_id is not None
         return _project_q4_k(info, raw, scale_value_id, zero_point_value_id)
     if info.ggml_type == 10:
+        assert codebook_value_id is not None
         return _project_q2_k(info, raw, scale_value_id, codebook_value_id)
     raise QuantizationError(f"unsupported GGUF ggml type {info.ggml_type}")
 

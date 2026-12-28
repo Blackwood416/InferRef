@@ -108,7 +108,7 @@ def select(names: list[str] | tuple[str, ...] | None) -> list[SemanticDetector]:
         return list(available.values())
     entries: dict[str, Any] = {}
     invalid: dict[str, str] = {}
-    for descriptor, entry in zip(plugin_descriptors(), _plugin_entry_points()):
+    for descriptor, entry in zip(plugin_descriptors(), _plugin_entry_points(), strict=True):
         if descriptor.status == "error":
             invalid[descriptor.name] = descriptor.error or "invalid plugin"
         else:

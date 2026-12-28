@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -96,7 +97,7 @@ def wait_with_limits(process: subprocess.Popen[bytes], *, deadline: float, outpu
         terminate_process_tree(process)
     else:
         process.wait()
-        if os.name != "nt":
+        if sys.platform != "win32":
             try: os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError: pass
         if any(c.exceeded.is_set() for c in captures): status = "output_limit"
@@ -110,7 +111,7 @@ def wait_with_limits(process: subprocess.Popen[bytes], *, deadline: float, outpu
 
 def terminate_process_tree(process: subprocess.Popen[Any]) -> None:
     if process.poll() is not None: return
-    if os.name == "nt":
+    if sys.platform == "win32":
         try:
             subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False, shell=False, creationflags=subprocess.CREATE_NO_WINDOW)
         except (OSError, subprocess.TimeoutExpired): process.kill()
@@ -127,6 +128,8 @@ def terminate_process_tree(process: subprocess.Popen[Any]) -> None:
 
 
 def assign_windows_kill_job(process: subprocess.Popen[Any]) -> int:
+    if sys.platform != "win32":
+        raise OSError("assign_windows_kill_job is only supported on Windows")
     import ctypes
     from ctypes import wintypes
     class Basic(ctypes.Structure):
@@ -147,7 +150,8 @@ def assign_windows_kill_job(process: subprocess.Popen[Any]) -> int:
     handle = kernel32.CreateJobObjectW(None, None)
     if not handle: raise ctypes.WinError(ctypes.get_last_error())
     info = Extended(); info.BasicLimitInformation.LimitFlags = 0x00002000
-    if not kernel32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)) or not kernel32.AssignProcessToJobObject(handle, wintypes.HANDLE(process._handle)):
+    proc: Any = process
+    if not kernel32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)) or not kernel32.AssignProcessToJobObject(handle, wintypes.HANDLE(proc._handle)):
         error = ctypes.get_last_error(); kernel32.CloseHandle(handle); raise ctypes.WinError(error)
     return int(handle)
 
@@ -158,19 +162,24 @@ _CREATE_SUSPENDED = 0x00000004
 def windows_process_creationflags() -> int:
     """Return Windows creation flags that keep the child suspended for job assignment."""
 
+    if sys.platform != "win32":
+        raise OSError("windows_process_creationflags is only supported on Windows")
     return subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED
 
 
 def resume_windows_process(process: subprocess.Popen[Any]) -> None:
     """Resume a Windows process created with ``CREATE_SUSPENDED``."""
 
+    if sys.platform != "win32":
+        raise OSError("resume_windows_process is only supported on Windows")
     import ctypes
     from ctypes import wintypes
 
     ntdll = ctypes.WinDLL("ntdll")
     ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
     ntdll.NtResumeProcess.restype = ctypes.c_long
-    status = ntdll.NtResumeProcess(wintypes.HANDLE(process._handle))
+    proc: Any = process
+    status = ntdll.NtResumeProcess(wintypes.HANDLE(proc._handle))
     if status != 0:
         raise OSError(
             f"NtResumeProcess failed with NTSTATUS 0x{status & 0xffffffff:08x}"
@@ -178,6 +187,8 @@ def resume_windows_process(process: subprocess.Popen[Any]) -> None:
 
 
 def close_windows_job(handle: int) -> None:
+    if sys.platform != "win32":
+        raise OSError("close_windows_job is only supported on Windows")
     import ctypes
     from ctypes import wintypes
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)

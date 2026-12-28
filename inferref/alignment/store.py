@@ -733,6 +733,8 @@ class AlignmentStore:
         GetExitCodeProcess, STILL_ACTIVE, and CloseHandle.
         Never terminates, signals, or suspends the probed process.
         """
+        if sys.platform != "win32":
+            raise OSError("_windows_pid_is_stale is only supported on Windows")
         import ctypes
         from ctypes import wintypes
 
@@ -740,7 +742,7 @@ class AlignmentStore:
         STILL_ACTIVE = 259
         ERROR_ACCESS_DENIED = 5
 
-        kernel32 = getattr(ctypes, "windll").kernel32
+        kernel32 = ctypes.windll.kernel32
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
             err = kernel32.GetLastError()
@@ -805,20 +807,20 @@ class AlignmentStore:
                 self._lock_token = token
                 self._lock_depth = 1
                 return
-            except FileExistsError:
+            except FileExistsError as exc:
                 info = self._read_lock() or {}
                 stale = self._lock_is_stale(info)
                 if not stale:
                     raise AlignmentLockedError(
                         f"alignment_locked: session lock is held by "
                         f"{info.get('hostname', 'unknown')} pid {info.get('pid', 'unknown')}"
-                    )
+                    ) from exc
                 if not recover_stale_lock:
                     raise AlignmentStaleLockError(
                         "alignment_locked: stale session lock exists; "
                         "call recover_stale_lock() or pass recover_stale_lock=True",
                         stale=True,
-                    )
+                    ) from exc
                 try:
                     self.lock_path.unlink()
                 except FileNotFoundError:
