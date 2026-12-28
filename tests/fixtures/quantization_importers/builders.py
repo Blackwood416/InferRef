@@ -261,7 +261,7 @@ def q4_k_fixture(version: int = 3) -> dict[str, Any]:
     d, dmin = 0.5, 0.25
     scs = [1, 17, 2, 18, 3, 19, 4, 20]
     zs = [2, 1, 3, 1, 2, 1, 3, 1]
-    mins = [2 * z * sc for z, sc in zip(zs, scs)]
+    mins = [2 * z * sc for z, sc in zip(zs, scs, strict=True)]
     codes = np.array(
         [(i * 11 + 3) % 16 for i in range(256)], dtype=np.uint8
     ).reshape(1, 256)

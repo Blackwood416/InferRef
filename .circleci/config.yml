@@ -337,10 +337,12 @@ jobs:
           command: ruff check inferref tests scripts .circleci examples
       - run:
           name: Run type checks
-          command: mypy inferref scripts .circleci
+          command: |
+            mypy inferref scripts .circleci
+            mypy --explicit-package-bases --namespace-packages examples
       - run:
           name: Enforce mypy suppression ratchet
-          command: python .circleci/check_ci.py mypy-ratchet --max-suppressed 17
+          command: python .circleci/check_ci.py mypy-ratchet --max-suppressed 0
 
   core-linux:
     parameters:

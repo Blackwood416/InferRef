@@ -123,8 +123,8 @@ class SourceFunctionDetector:
         # disambiguate layer calls; repeated calls at one path need an ordinal.
         scope_counts: dict[tuple[str, str], int] = {}
         for semantic_name, _function, _run, scope in pending:
-            key = (semantic_name, scope)
-            scope_counts[key] = scope_counts.get(key, 0) + 1
+            scope_key = (semantic_name, scope)
+            scope_counts[scope_key] = scope_counts.get(scope_key, 0) + 1
         scope_ordinals: dict[tuple[str, str], int] = {}
 
         for semantic_name, function, run, base_scope in pending:

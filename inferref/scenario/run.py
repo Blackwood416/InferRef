@@ -368,7 +368,7 @@ def _compute_step_drift(
                 ),
             )
             continue
-        metrics = drift_metrics(engine, reference)
+        metrics: dict[str, Any] = dict(drift_metrics(engine, reference))
         if any(value is None for value in metrics.values()):
             metrics["diagnostic"] = {
                 "code": "scenario_drift_nonfinite",
@@ -443,7 +443,9 @@ def _initialize_state_slots(
         destination = _state_slot_path(run_root, slot.name)
         destination.parent.mkdir(parents=True, exist_ok=True)
         if slot.init is not None:
-            _, name = split_reference(slot.init)
+            parsed = split_reference(slot.init)
+            assert parsed is not None
+            _, name = parsed
             source = resolve_contained_path(
                 run_root,
                 f"inputs/{name}.irtensor",
@@ -583,7 +585,9 @@ def _patch_bound_inputs(
     inputs_dir = effective / "inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
     for role, reference in step.input_bindings.items():
-        prefix, name = split_reference(reference)
+        parsed = split_reference(reference)
+        assert parsed is not None
+        prefix, name = parsed
         if prefix == "state":
             source = state_slots[name]
         else:
@@ -661,7 +665,9 @@ def _apply_output_bindings(
         else None
     )
     for role, reference in step.output_bindings.items():
-        prefix, name = split_reference(reference)
+        parsed = split_reference(reference)
+        assert parsed is not None
+        prefix, name = parsed
         reference_file = resolve_contained_path(
             effective,
             f"reference/{role}.irtensor",

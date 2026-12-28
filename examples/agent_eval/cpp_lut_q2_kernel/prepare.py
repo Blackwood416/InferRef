@@ -164,7 +164,7 @@ def _msvc_candidate() -> Compiler | None:
     cl_candidates = sorted(msvc_root.glob("bin/Hostx64/x64/cl.exe"))
     if not cl_candidates:
         return None
-    cl = cl_candidates[0]
+    cl_path = cl_candidates[0]
     sdk_roots: list[Path] = [
         Path(os.environ.get("WindowsSdkDir", "")),
         Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
@@ -172,21 +172,22 @@ def _msvc_candidate() -> Compiler | None:
         Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
         / "Windows Kits" / "10",
     ]
-    try:
-        import winreg
-    except ImportError:
-        pass
-    else:
+    if sys.platform == "win32":
         try:
-            with winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\Microsoft\Windows Kits\Installed Roots",
-            ) as key:
-                kits_root, _ = winreg.QueryValueEx(key, "KitsRoot10")
-        except OSError:
+            import winreg
+        except ImportError:
             pass
         else:
-            sdk_roots.insert(0, Path(kits_root))
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"SOFTWARE\Microsoft\Windows Kits\Installed Roots",
+                ) as key:
+                    kits_root, _ = winreg.QueryValueEx(key, "KitsRoot10")
+            except OSError:
+                pass
+            else:
+                sdk_roots.insert(0, Path(kits_root))
     sdk_version: Path | None = None
     for sdk_root in sdk_roots:
         if not sdk_root or not sdk_root.is_dir():
@@ -218,8 +219,8 @@ def _msvc_candidate() -> Compiler | None:
         )
     )
     environment["LIB"] = os.pathsep.join(str(path) for path in libs)
-    environment["PATH"] = str(cl.parent) + os.pathsep + environment.get("PATH", "")
-    return Compiler(name="msvc", command=(str(cl),), kind="msvc", env=environment)
+    environment["PATH"] = str(cl_path.parent) + os.pathsep + environment.get("PATH", "")
+    return Compiler(name="msvc", command=(str(cl_path),), kind="msvc", env=environment)
 
 
 def compiler_candidates() -> list[Compiler]:

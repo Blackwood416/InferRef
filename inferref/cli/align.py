@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -73,7 +74,7 @@ def cmd_align_init(args: argparse.Namespace) -> int:
     try:
         pkg = TracePackage.load(trace_path)
         adapter = EngineAdapter.load(adapter_path)
-        trace_digest = trace_metadata_sha256(pkg.root, package=pkg)
+        trace_digest = trace_metadata_sha256(pkg.root or trace_path, package=pkg)
         adapter_digest = normalized_adapter_sha256(adapter.to_dict())
 
         import shutil
@@ -155,8 +156,14 @@ def cmd_align_plan(args: argparse.Namespace) -> int:
         "Top Candidates:",
     ]
     for idx, cand in enumerate(plan.candidates[:10], start=1):
+        if isinstance(cand.runnability, Mapping):
+            eligible = cand.runnability.get("eligible")
+            reason = cand.runnability.get("reason")
+        else:
+            eligible = cand.runnability.eligible
+            reason = cand.runnability.reason
         lines.append(
-            f"  - [{idx:02d}] {cand.boundary:<20} score={cand.score} eligible={cand.runnability.eligible} ({cand.runnability.reason})"
+            f"  - [{idx:02d}] {cand.boundary:<20} score={cand.score} eligible={eligible} ({reason})"
         )
     text = "\n".join(lines)
     _emit(payload, text, args.json)
@@ -274,7 +281,7 @@ def cmd_align_status(args: argparse.Namespace) -> int:
     inventory = inventory_boundaries(pkg)
 
     narrowing = compute_narrowing(inventory, evidence_by_b)
-    candidates: list[Any] = []
+    candidates: Sequence[Any] = ()
     if narrowing.smallest_confirmed_failure:
         notes = [ev for ev in store.evidence.values() if ev.type == "manual_note"]
         candidates, _ = classify_failure_domain(
@@ -400,7 +407,7 @@ def cmd_align_narrow(args: argparse.Namespace) -> int:
         session=store.snapshot if is_two_d else None,
         session_root=session_dir if is_two_d else None,
     )
-    candidates: list[Any] = []
+    candidates: Sequence[Any] = ()
     if narrowing.smallest_confirmed_failure:
         notes = [ev for ev in store.evidence.values() if ev.type == "manual_note"]
         candidates, _ = classify_failure_domain(

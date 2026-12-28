@@ -1098,16 +1098,18 @@ def _w8a8_operand(
 def _w8a8_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
     """W8A8 freeze §2: int8 codes, rank-2 shapes, allowed axes, group sizes."""
 
-    records = {label: inputs.get(label) for label in ("x", "weight")}
+    x_record = inputs.get("x")
+    weight_record = inputs.get("weight")
     missing = [
         f"{label} must be a tensor"
-        for label, record in records.items()
+        for label, record in (("x", x_record), ("weight", weight_record))
         if not isinstance(record, dict)
     ]
     if missing:
         return missing
-    x_spec, x_issues = _w8a8_operand(records["x"], "x")
-    weight_spec, weight_issues = _w8a8_operand(records["weight"], "weight")
+    assert isinstance(x_record, dict) and isinstance(weight_record, dict)
+    x_spec, x_issues = _w8a8_operand(x_record, "x")
+    weight_spec, weight_issues = _w8a8_operand(weight_record, "weight")
     issues = [*x_issues, *weight_issues]
     if x_spec is None or weight_spec is None:
         return issues
@@ -1269,13 +1271,13 @@ def _swiglu_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
     gate_shape = shapes["gate_weight"]
     up_shape = shapes["up_weight"]
     down_shape = shapes["down_weight"]
-    gate_rank2 = gate_shape is not None and len(gate_shape) == 2
-    if gate_rank2 and up_shape is not None and up_shape != gate_shape:
-        issues.append("gate_weight and up_weight shapes must match")
-    if gate_rank2 and x_shape and x_shape[-1] != gate_shape[1]:
-        issues.append("x last dimension must equal gate_weight in_features")
-    if gate_rank2 and down_shape is not None and down_shape != [gate_shape[1], gate_shape[0]]:
-        issues.append("down_weight shape must be [hidden_size, intermediate_size]")
+    if gate_shape is not None and len(gate_shape) == 2:
+        if up_shape is not None and up_shape != gate_shape:
+            issues.append("gate_weight and up_weight shapes must match")
+        if x_shape and x_shape[-1] != gate_shape[1]:
+            issues.append("x last dimension must equal gate_weight in_features")
+        if down_shape is not None and down_shape != [gate_shape[1], gate_shape[0]]:
+            issues.append("down_weight shape must be [hidden_size, intermediate_size]")
     dtypes = {
         record.get("dtype")
         for name, record in (
@@ -1305,6 +1307,7 @@ def _sdpa_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
     ]
     if issues:
         return issues
+    assert k_shape is not None and v_shape is not None
     if k_shape[0] != q_shape[0] or v_shape[0] != q_shape[0]:
         issues.append("query, key, and value batch dimensions must match")
     if k_shape != v_shape:
@@ -1865,7 +1868,13 @@ def _moe_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
     logits_ok = _m4_positive_rank(
         logits_shape, "router_logits", 2, "[T, E]", issues
     )
-    if hidden_ok and logits_ok and hidden_shape[0] != logits_shape[0]:
+    if (
+        hidden_ok
+        and logits_ok
+        and hidden_shape is not None
+        and logits_shape is not None
+        and hidden_shape[0] != logits_shape[0]
+    ):
         issues.append(
             "router_logits token dimension must equal hidden_states token dimension"
         )
@@ -1894,7 +1903,7 @@ def _moe_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
             issues.append("top_k value must be an integer")
         else:
             top_k_value = raw_value
-    experts_count = logits_shape[1] if logits_ok else None
+    experts_count = logits_shape[1] if logits_ok and logits_shape is not None else None
     if (
         top_k_value is not None
         and experts_count is not None
@@ -1929,8 +1938,8 @@ def _moe_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
     expert_ok = _m4_positive_rank(
         expert_shape, "expert_outputs", 3, "[T, K, H]", issues
     )
-    if expert_ok:
-        if hidden_ok:
+    if expert_ok and expert_shape is not None:
+        if hidden_ok and hidden_shape is not None:
             if expert_shape[0] != hidden_shape[0]:
                 issues.append(
                     "expert_outputs token dimension must equal hidden_states token dimension"
@@ -2113,21 +2122,21 @@ def _gdn_inputs(inputs: Mapping[str, dict[str, Any]]) -> Sequence[str]:
         state_shape, "state_in", 4, "[B, H, Dk, Dv]", issues
     )
 
-    if q_ok:
+    if q_ok and q_shape is not None:
         if k_ok and k_shape != q_shape:
             issues.append("k must share q's [B, H, Dk] shape")
-        if v_ok and v_shape[:2] != q_shape[:2]:
+        if v_ok and v_shape is not None and v_shape[:2] != q_shape[:2]:
             issues.append("v batch and head dimensions must match q")
         if decay_ok and decay_shape != q_shape[:2]:
             issues.append("decay must have shape [B, H] matching q")
         if beta_ok and beta_shape != q_shape[:2]:
             issues.append("beta must have shape [B, H] matching q")
-        if state_ok:
+        if state_ok and state_shape is not None:
             if state_shape[:3] != q_shape:
                 issues.append(
                     "state_in must share q's [B, H, Dk] dimensions"
                 )
-            if v_ok and state_shape[3] != v_shape[2]:
+            if v_ok and v_shape is not None and state_shape[3] != v_shape[2]:
                 issues.append("state_in Dv dimension must equal v Dv")
     return issues
 

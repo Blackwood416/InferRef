@@ -26,7 +26,7 @@ def build_trace(root: Path, *, packed: bool = False, unsigned: bool = False) -> 
     root.mkdir(parents=True, exist_ok=False)
     packed = packed or unsigned
     storage_dtype = "uint4" if unsigned else "int4" if packed else "int8"
-    arrays = {
+    arrays: dict[int, np.ndarray] = {
         0: np.array([[1, 2, 3]], dtype=np.float16 if packed else np.float32),
         1: np.array([[2, 4, 6], [-2, 0, 2]], dtype=np.int8),
         10: np.array([[.5, .25], [1, 2]], dtype=np.float32),

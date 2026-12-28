@@ -290,9 +290,9 @@ def trace_metadata_manifest(
         candidate = root / name
         try:
             stat = candidate.lstat()
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
             if name in {"manifest.json", "graph.json"}:
-                raise HashingError(f"missing required trace metadata file: {name}")
+                raise HashingError(f"missing required trace metadata file: {name}") from exc
             continue
         except OSError as exc:
             raise HashingError(f"cannot stat trace metadata {candidate}: {exc}") from exc

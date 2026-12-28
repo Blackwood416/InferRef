@@ -319,18 +319,18 @@ def _discover(
             )
 
     resolved_statuses: list[ContractPluginStatus] = []
-    for status in statuses:
-        if status.status != "loaded":
-            resolved_statuses.append(status)
+    for plugin_status in statuses:
+        if plugin_status.status != "loaded":
+            resolved_statuses.append(plugin_status)
             continue
-        entry_rejections = rejections.get(status.entry_point, [])
-        entry_accepted = tuple(accepted.get(status.entry_point, ()))
+        entry_rejections = rejections.get(plugin_status.entry_point, [])
+        entry_accepted = tuple(accepted.get(plugin_status.entry_point, ()))
         if entry_rejections and not entry_accepted:
             resolved_statuses.append(
                 ContractPluginStatus(
-                    status.entry_point,
-                    status.distribution,
-                    status.version,
+                    plugin_status.entry_point,
+                    plugin_status.distribution,
+                    plugin_status.version,
                     "error",
                     (),
                     entry_rejections[0],
@@ -339,9 +339,9 @@ def _discover(
         else:
             resolved_statuses.append(
                 ContractPluginStatus(
-                    status.entry_point,
-                    status.distribution,
-                    status.version,
+                    plugin_status.entry_point,
+                    plugin_status.distribution,
+                    plugin_status.version,
                     "loaded",
                     entry_accepted,
                     entry_rejections[0] if entry_rejections else None,
@@ -460,16 +460,17 @@ def validate_contract_file(path: str | Path) -> dict[str, Any]:
             issues.append(issue)
             continue
         contracts.append(contract)
-        if isinstance(raw_id, str) and raw_id in seen_ids:
-            issues.append(
-                {
-                    "code": "contract_duplicate_id",
-                    "message": f"duplicate contract id {raw_id!r}",
-                    "id": raw_id,
-                    "entry": index,
-                }
-            )
-        seen_ids[raw_id] = index
+        if isinstance(raw_id, str):
+            if raw_id in seen_ids:
+                issues.append(
+                    {
+                        "code": "contract_duplicate_id",
+                        "message": f"duplicate contract id {raw_id!r}",
+                        "id": raw_id,
+                        "entry": index,
+                    }
+                )
+            seen_ids[raw_id] = index
     if issues:
         return {"status": "fail", "issues": issues}
 

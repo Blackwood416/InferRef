@@ -509,9 +509,12 @@ def _select_modules(
             container_kind = _container_kind(path, layer_re)
             if granularity == "module" and leaf_kind is None:
                 continue
-            if leaf_kind is None and container_kind is None:
+            if leaf_kind is not None:
+                kind = leaf_kind
+            elif container_kind is not None:
+                kind = container_kind
+            else:
                 continue
-            kind = leaf_kind if leaf_kind is not None else container_kind
         if path != "" and leaf_kind is None and kind is None:
             continue
         seen_modules.add(module_key)
@@ -545,8 +548,8 @@ class _ModuleDispatcher:
         self._capture = capture
         self._by_id = {id(selection.module): selection for selection in selections}
         self._as_linear_selections: dict[int, _Selection] = {}
-        self._patched: list[tuple[type, bool, Any]] = []
-        self._patched_as_linear: list[tuple[type, bool, Any]] = []
+        self._patched: list[tuple[Any, bool, Any]] = []
+        self._patched_as_linear: list[tuple[Any, bool, Any]] = []
 
     def attach(self) -> None:
         classes: dict[type, tuple[bool, Any]] = {}
@@ -1038,8 +1041,8 @@ def _prepare_affine_quantized_leaf(
             f"{scheme} range [{low}, {high}]"
         )
     table.set_quantization(weight_id, spec)
-    bias_id = _prepare_unquantized_bias(path, module, adapter, table, label)
-    return _QuantizedLeaf(weight_id=weight_id, bias_id=bias_id, spec=spec)
+    unquantized_bias_id = _prepare_unquantized_bias(path, module, adapter, table, label)
+    return _QuantizedLeaf(weight_id=weight_id, bias_id=unquantized_bias_id, spec=spec)
 
 
 def _weight_rank_error(

@@ -38,6 +38,7 @@ def run(case: Path, output: Path, *, inject_bug: bool = False) -> None:
             flat_index = np.ravel_multi_index(index, raw.shape)
             decoded[index] = parameters[spec["codebook_value_id"]][raw[index]] * scales[flat_index // spec["group_size"]]
             continue
+        parameter_index: tuple[int, ...]
         if spec["granularity"] == "per_tensor":
             parameter_index = ()
         elif spec["granularity"] == "per_axis":

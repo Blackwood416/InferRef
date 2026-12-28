@@ -142,7 +142,7 @@ class PreparedCandidate:
     testcase_rel_path: str
     run_id: str
     output_dir: Path
-    unsupported: tuple[str, ...] = ()
+    unsupported: tuple[str | dict[str, Any], ...] = ()
     extensions: Mapping[str, Any] = field(default_factory=dict)
     boundary_metadata: Mapping[str, Any] = field(default_factory=dict)
     validation: TestcaseValidationResult | None = None
@@ -262,7 +262,9 @@ class AlignmentRunner:
                 f"adapter digest mismatch: session expects {session_adapter_sha}, got {adapter_sha}"
             )
 
-        trace_path = getattr(package, "root", None) or package
+        trace_path = getattr(package, "root", None)
+        if not isinstance(trace_path, (str, Path)):
+            raise ValueError("trace package has no root path on disk")
         trace_sha = trace_metadata_sha256(
             trace_path,
             package=package if isinstance(package, TracePackage) else None,
@@ -367,6 +369,8 @@ class AlignmentRunner:
         # A long-lived API runner must not reuse testcases after source code or
         # scale bytes changed since construction. CLI calls normally recreate
         # the runner, but both entry points share this freshness check.
+        if self.package.root is None:
+            raise ValueError("trace package has no root path on disk")
         current_trace_sha = trace_metadata_sha256(
             self.package.root, package=self.package
         )
@@ -462,9 +466,9 @@ class AlignmentRunner:
         boundary: Boundary,
         testcase_path: Path | None = None,
         validation: TestcaseValidationResult | None = None,
-    ) -> tuple[str, ...]:
+    ) -> tuple[str | dict[str, Any], ...]:
         """Reasons the declared adapter capabilities cannot run this boundary."""
-        manifest: Mapping[str, Any] | None = None
+        manifest: dict[str, Any] | None = None
         if validation is not None:
             validation.raise_for_errors()
             manifest = validation.manifest
@@ -647,6 +651,8 @@ class AlignmentRunner:
             boundary_id = step_boundary_id(step_id)
         if not session_is_v0_2(self.store.snapshot):
             raise ValueError("step boundaries require an alignment session v0.2")
+        if self.package.root is None:
+            raise ValueError("trace package has no root path on disk")
         current_trace_sha = trace_metadata_sha256(
             self.package.root, package=self.package
         )
@@ -904,7 +910,15 @@ class AlignmentRunner:
                 adapter=self.adapter,
                 session_root=self.store.root,
             )
-            selected_ids = [c.boundary for c in plan.candidates if c.runnability.eligible][:limit]
+            selected_ids = [
+                c.boundary
+                for c in plan.candidates
+                if (
+                    bool(c.runnability.get("eligible"))
+                    if isinstance(c.runnability, Mapping)
+                    else c.runnability.eligible
+                )
+            ][:limit]
 
         if limit > 1 and self.adapter.supports_batch_execution and external_testcase is None:
             batched = self._run_selected_batch(
@@ -1033,16 +1047,16 @@ class AlignmentRunner:
             # one call may legitimately select the same boundary twice.
             batch_items = iter(batch["results"])
             results: list[RunResult] = []
-            for _, item in prepared:
-                if isinstance(item, RunResult):
-                    result = item
+            for _, entry in prepared:
+                if isinstance(entry, RunResult):
+                    result = entry
                 else:
                     batch_item = next(batch_items)
                     execution_result = self._batch_item_result(
-                        item, batch_item, batch, overrides
+                        entry, batch_item, batch, overrides
                     )
                     result = self.run_candidate_from_output(
-                        item, execution_result, batch_item["output_dir"]
+                        entry, execution_result, batch_item["output_dir"]
                     )
                 results.append(result)
                 if not continue_on_fail and result.status in ("fail", "error"):

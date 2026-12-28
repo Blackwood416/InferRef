@@ -418,7 +418,7 @@ def test_read_rejects_mid_read_truncation(tmp_path, monkeypatch) -> None:
     real_fromfile = np.fromfile
 
     def short_fromfile(file, dtype=float, count=-1, *args, **kwargs):
-        return real_fromfile(file, dtype=dtype, count=max(0, count - 1), *args, **kwargs)
+        return real_fromfile(file, dtype, max(0, count - 1), *args, **kwargs)
 
     monkeypatch.setattr(np, "fromfile", short_fromfile)
     with pytest.raises(codec.IRTensorError, match="truncated"):

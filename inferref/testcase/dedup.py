@@ -103,7 +103,7 @@ class SignatureGroup:
             "op_ids": self.op_ids,
             "inputs": [
                 {"dtype": d, "shape": s, "stride": st}
-                for d, s, st in zip(self.input_dtypes, self.input_shapes, self.input_strides)
+                for d, s, st in zip(self.input_dtypes, self.input_shapes, self.input_strides, strict=True)
             ],
             "output_shapes": self.output_shapes,
             "modules": sorted(set(self.module_paths)),

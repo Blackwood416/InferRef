@@ -328,7 +328,7 @@ def _check_execution_order(pkg: TracePackage, issues: list[ValidationIssue]) -> 
                 3, "warning", f"execution indices start at {indices[0]}, not 0", "graph"
             )
         )
-    for prev, curr in zip(indices, indices[1:]):
+    for prev, curr in zip(indices, indices[1:], strict=False):
         if curr != prev + 1:
             issues.append(
                 ValidationIssue(

@@ -410,7 +410,7 @@ def test_mutation_only_operator_exports_post_state_outputs(
     assert len(manifest["outputs"]) == 2
     assert manifest["nodes"][0]["result"]["kind"] == "none"
     assert len(manifest["nodes"][0]["effects"]["mutated_storages"]) == 2
-    for input_entry, output_entry in zip(manifest["inputs"], manifest["outputs"]):
+    for input_entry, output_entry in zip(manifest["inputs"], manifest["outputs"], strict=True):
         before = codec.read(result.path / input_entry["payload"]).as_comparable()
         after = codec.read(result.path / output_entry["payload"]).as_comparable()
         assert np.array_equal(after, before + 2.0)
@@ -624,7 +624,7 @@ def test_source_function_region_can_be_non_contiguous(traced: TracePackage) -> N
         traced, "RoPE_fn", "apply_rotary_pos_emb", semantic="RoPE"
     )
     indices = sorted(traced.graph.op(n).execution_index for n in region.node_ids)
-    has_gap = any(b - a > 1 for a, b in zip(indices, indices[1:]))
+    has_gap = any(b - a > 1 for a, b in zip(indices, indices[1:], strict=False))
     assert has_gap
 
     # The boundary is still derived correctly and self-consistently (IR §34).

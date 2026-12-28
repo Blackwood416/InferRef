@@ -141,7 +141,7 @@ def build_fixture_matrix(
     else:
         # Find the latest numerical evidence's engine identity
         latest_key: tuple[int, float, int, str] | None = None
-        for ev, k in zip(filtered_evidence, order_keys):
+        for ev, k in zip(filtered_evidence, order_keys, strict=True):
             if ev.type == "numerical_comparison":
                 if latest_key is None or k > latest_key:
                     latest_key = k
@@ -156,7 +156,7 @@ def build_fixture_matrix(
     historical_evidence: dict[tuple[Any, ...], list[Evidence]] = {}
 
     # Separate current vs historical evidence
-    for ev, ev_key in zip(filtered_evidence, order_keys):
+    for ev, ev_key in zip(filtered_evidence, order_keys, strict=True):
         if ev.type != "numerical_comparison":
             continue
         boundary = ev.subject["boundary"]

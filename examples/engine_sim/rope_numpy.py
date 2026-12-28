@@ -109,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
     output_names = [entry["name"] for entry in manifest["outputs"]]
     results = [q_embed, k_embed]
     written: list[dict[str, str]] = []
-    for name, array in zip(output_names, results):
+    for name, array in zip(output_names, results, strict=True):
         relative = f"{name}.irtensor"
         codec.write_array(output_dir / relative, array)
         written.append({"name": name, "payload": relative})
