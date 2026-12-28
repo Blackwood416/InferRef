@@ -2117,7 +2117,7 @@ def _run_process(
     finally:
         if windows_job is not None:
             _close_windows_job(windows_job)
-        elif process is not None and os.name != "nt":
+        elif process is not None and sys.platform != "win32":
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
