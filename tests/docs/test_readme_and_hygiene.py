@@ -20,6 +20,8 @@ CIRCLECI_CONFIG_PATH = REPO_ROOT / ".circleci" / "config.yml"
 PACKAGE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "package.yml"
 XPU_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "xpu.yml"
 GITIGNORE_PATH = REPO_ROOT / ".gitignore"
+DISTRIBUTION_DOC_PATH = REPO_ROOT / "docs" / "DISTRIBUTION.md"
+EXTENDING_DOC_PATH = REPO_ROOT / "docs" / "EXTENDING.md"
 BUILD_RELEASE_ASSETS_PATH = REPO_ROOT / "scripts" / "build_release_assets.py"
 
 _AUTHOR_PATH_RE = re.compile(
@@ -307,11 +309,62 @@ def test_readme_install_covers_all_user_facing_optional_extras() -> None:
     )
 
 
+def _extract_build_release_asset_invocations(text: str) -> list[str]:
+    """Collect full scripts/build_release_assets.py commands across line continuations."""
+    invocations: list[str] = []
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        if "scripts/build_release_assets.py" in lines[idx]:
+            parts = [lines[idx].strip()]
+            while parts[-1].endswith(("\\", "`")) and idx + 1 < len(lines):
+                parts[-1] = parts[-1][:-1].rstrip()
+                idx += 1
+                parts.append(lines[idx].strip())
+            invocations.append(" ".join(parts))
+        idx += 1
+    return invocations
+
+
+def _parse_comparator_entry_points(toml_text: str) -> dict[str, str]:
+    """Parse [project.entry-points."inferref.comparators"] with Python 3.10 fallback."""
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
+        section_match = re.search(
+            r'^\[project\.entry-points\."inferref\.comparators"\]\s*$(.*?)(?:^\[|\Z)',
+            toml_text,
+            re.MULTILINE | re.DOTALL,
+        )
+        assert section_match is not None, (
+            'TOML snippet is missing [project.entry-points."inferref.comparators"]'
+        )
+        entries: dict[str, str] = {}
+        for raw_line in section_match.group(1).splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            match = re.match(
+                r'^(?:"([^"]+)"|\'([^\']+)\'|([A-Za-z0-9_-]+))\s*=\s*"([^"]+)"$',
+                line,
+            )
+            assert match is not None, f"Could not parse TOML entry-point line: {line!r}"
+            key = match.group(1) or match.group(2) or match.group(3)
+            entries[key] = match.group(4)
+        return entries
+    data = tomllib.loads(toml_text)
+    raw_entries = data.get("project", {}).get("entry-points", {}).get("inferref.comparators", {})
+    return {str(k): str(v) for k, v in raw_entries.items()}
+
+
 def test_docs_match_circleci_lint_and_test_commands() -> None:
     circleci_text = CIRCLECI_CONFIG_PATH.read_text(encoding="utf-8")
     contributing_text = CONTRIBUTING_PATH.read_text(encoding="utf-8")
-    readme_tests_section = _extract_markdown_section(
-        README_PATH.read_text(encoding="utf-8"), "Tests"
+    pyproject_text = PYPROJECT_PATH.read_text(encoding="utf-8")
+    readme_text = README_PATH.read_text(encoding="utf-8")
+    readme_tests_section = _extract_markdown_section(readme_text, "Tests")
+    readme_engine_section = _extract_markdown_section(
+        readme_text, "Engine side (no PyTorch, no Python)"
     )
 
     ruff_match = re.search(
@@ -320,12 +373,22 @@ def test_docs_match_circleci_lint_and_test_commands() -> None:
     mypy_match = re.search(
         r"^\s*(?:command:\s*)?(mypy [^\n]+)$", circleci_text, re.MULTILINE
     )
+    mypy_ratchet_match = re.search(
+        r"^\s*(?:command:\s*)?(python \.circleci/check_ci\.py mypy-ratchet [^\n]+)$",
+        circleci_text,
+        re.MULTILINE,
+    )
     assert ruff_match is not None, ".circleci/config.yml is missing ruff check command"
     assert mypy_match is not None, ".circleci/config.yml is missing mypy command"
+    assert mypy_ratchet_match is not None, (
+        ".circleci/config.yml is missing mypy-ratchet command"
+    )
 
     required_commands = [
         ruff_match.group(1).strip(),
         mypy_match.group(1).strip(),
+        mypy_ratchet_match.group(1).strip(),
+        "-DINFERREF_CPP_WERROR=ON",
         "pytest tests/docs",
         'pytest tests/core -m "slow and not cpp"',
         "pytest tests/core tests/agent/test_cpp_lut_benchmark.py -m cpp",
@@ -339,9 +402,75 @@ def test_docs_match_circleci_lint_and_test_commands() -> None:
             f"README.md ## Tests section is missing CI command: {cmd}"
         )
 
+    assert "-DINFERREF_CPP_WERROR=ON" in readme_engine_section, (
+        "README.md ## Engine side section is missing -DINFERREF_CPP_WERROR=ON"
+    )
+    assert "benchmark:" in pyproject_text, "pyproject.toml is missing benchmark marker"
+    assert "@pytest.mark.benchmark" in contributing_text and "-m benchmark" in contributing_text, (
+        "CONTRIBUTING.md must document the @pytest.mark.benchmark marker and -m benchmark invocation"
+    )
+
     assert "uvx ruff" not in contributing_text, (
         "CONTRIBUTING.md must use pinned `uv run --no-sync ruff ...` instead of unpinned `uvx ruff`"
     )
+
+
+def test_release_asset_commands_use_verify() -> None:
+    for path, min_invocations in (
+        (PACKAGE_WORKFLOW_PATH, 2),
+        (DISTRIBUTION_DOC_PATH, 2),
+    ):
+        invocations = _extract_build_release_asset_invocations(
+            path.read_text(encoding="utf-8")
+        )
+        assert len(invocations) >= min_invocations, (
+            f"Expected at least {min_invocations} scripts/build_release_assets.py "
+            f"invocations in {path.relative_to(REPO_ROOT)}, found {len(invocations)}"
+        )
+        for cmd in invocations:
+            assert "--verify" in cmd, (
+                f"{path.relative_to(REPO_ROOT)} runs scripts/build_release_assets.py "
+                f"without --verify: {cmd}"
+            )
+
+
+def test_extending_comparator_plugin_entry_point_matches_id() -> None:
+    extending_text = EXTENDING_DOC_PATH.read_text(encoding="utf-8")
+    section = _extract_markdown_section(extending_text, "5. Add a comparator plugin")
+
+    toml_match = re.search(r"```toml\s*\n(.*?)```", section, re.DOTALL)
+    py_match = re.search(r"```python\s*\n(.*?)```", section, re.DOTALL)
+    assert toml_match is not None, "docs/EXTENDING.md section 5 is missing a TOML example"
+    assert py_match is not None, "docs/EXTENDING.md section 5 is missing a Python example"
+
+    entry_points = _parse_comparator_entry_points(toml_match.group(1))
+    assert entry_points, "No comparator entry points found in docs/EXTENDING.md"
+
+    tree = ast.parse(py_match.group(1))
+    class_ids: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            for stmt in node.body:
+                if isinstance(stmt, ast.Assign):
+                    for target in stmt.targets:
+                        if (
+                            isinstance(target, ast.Name)
+                            and target.id == "id"
+                            and isinstance(stmt.value, ast.Constant)
+                            and isinstance(stmt.value.value, str)
+                        ):
+                            class_ids[node.name] = stmt.value.value
+
+    for entry_name, target in entry_points.items():
+        class_name = target.rsplit(":", 1)[-1]
+        assert class_name in class_ids, (
+            f"docs/EXTENDING.md entry point {entry_name!r} references {class_name!r}, "
+            "which does not define a string `id` attribute in the Python snippet"
+        )
+        assert entry_name == class_ids[class_name], (
+            f"docs/EXTENDING.md comparator entry point {entry_name!r} does not match "
+            f"{class_name}.id ({class_ids[class_name]!r})"
+        )
 
 
 def test_package_workflow_requires_all_circleci_ci_jobs() -> None:

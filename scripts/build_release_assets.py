@@ -214,7 +214,7 @@ def verify_cpp_archive(
                 )
         if run_cmake:
             commands = (
-                ["cmake", "-S", f"{tar_root}/cpp", "-B", "build"],
+                ["cmake", "-S", f"{tar_root}/cpp", "-B", "build", "-DCMAKE_BUILD_TYPE=Release"],
                 ["cmake", "--build", "build", "--config", "Release"],
                 ["ctest", "--test-dir", "build", "-C", "Release", "--output-on-failure"],
             )

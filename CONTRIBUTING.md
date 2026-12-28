@@ -18,16 +18,24 @@ uv run --no-sync python -m pytest tests/core
 Install `.[torch,dev]` to run `tests/frontend`, or `.[agent,dev]` for MCP tests.
 HF model integrations need the `hf` or `qwen35` extra; accelerator tests need
 their documented hardware. Do not turn a missing environment into a pass claim.
-Slow tests are excluded by default; run them explicitly with
-`uv run --no-sync python -m pytest tests/core -m "slow and not cpp"`, and run
+Slow, C++, and `@pytest.mark.benchmark` timing tests are excluded by default;
+run slow core tests explicitly with
+`uv run --no-sync python -m pytest tests/core -m "slow and not cpp"`, run
 C++ pytest integration tests with
-`uv run --no-sync python -m pytest tests/core tests/agent/test_cpp_lut_benchmark.py -m cpp`.
+`uv run --no-sync python -m pytest tests/core tests/agent/test_cpp_lut_benchmark.py -m cpp`,
+and run timing microbenchmarks on demand with
+`uv run --no-sync python -m pytest tests -m benchmark`.
 
 Before submitting, run the relevant tests, the full core suite,
 `uv run --no-sync python -m pytest tests/docs`,
 `uv run --no-sync ruff check inferref tests scripts .circleci examples`,
-`uv run --no-sync mypy inferref scripts .circleci`, and
-`uv run --no-sync python scripts/check_agent_workflow_skill.py`.
+`uv run --no-sync mypy inferref scripts .circleci`,
+`uv run --no-sync python .circleci/check_ci.py mypy-ratchet --max-suppressed 17`,
+and `uv run --no-sync python scripts/check_agent_workflow_skill.py`.
+For C++ changes, configure with warnings as errors and run CTest:
+`cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release -DINFERREF_CPP_WERROR=ON`,
+`cmake --build cpp/build --config Release`, and
+`ctest --test-dir cpp/build --output-on-failure -C Release`.
 For packaging changes, follow [distribution checks](docs/DISTRIBUTION.md).
 
 ## Pull requests and contracts

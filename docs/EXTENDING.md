@@ -229,7 +229,7 @@ entry-point name must equal `comparator.id` and must not shadow
 
 ```toml
 [project.entry-points."inferref.comparators"]
-my_vision = "my_pack.comparators:MyVisionComparator"
+"my_vision/v1" = "my_pack.comparators:MyVisionComparator"
 ```
 
 ```python
