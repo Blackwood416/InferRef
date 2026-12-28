@@ -179,7 +179,7 @@ commands:
           command: |
             set -euo pipefail
             python -m pytest tests/core -q --junitxml=test-results/core/results.xml
-            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 2 --label frontend-linux-core
+            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 1 --label frontend-linux-core
             python -m pytest tests/frontend -q --junitxml=test-results/frontend/results.xml
             python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips << parameters.frontend-max-skips >> --label frontend-linux-frontend
       - run:
@@ -266,7 +266,7 @@ commands:
           command: |
             set -euo pipefail
             ./.venv/Scripts/python.exe -m pytest tests/core -q --junitxml=test-results/core/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2550 --max-skips 12 --label frontend-windows-core
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2550 --max-skips 0 --label frontend-windows-core
             ./.venv/Scripts/python.exe -m pytest tests/frontend -q --junitxml=test-results/frontend/results.xml
             ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips << parameters.frontend-max-skips >> --label frontend-windows-frontend
       - run:
@@ -370,7 +370,7 @@ jobs:
           command: |
             set -euo pipefail
             python -m pytest tests/core -q --junitxml=test-results/core/results.xml
-            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 2 --label core-linux
+            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 1 --label core-linux
       - run:
           name: Run slow contract acceptance gate
           command: |
@@ -402,12 +402,20 @@ jobs:
           shell: bash.exe
           command: ./.venv/Scripts/python.exe .circleci/check_ci.py no-torch --message "torch is installed; this job must run without it"
       - run:
+          name: Run docs and hygiene gate
+          shell: bash.exe
+          command: |
+            set -euo pipefail
+            ./.venv/Scripts/python.exe scripts/check_agent_workflow_skill.py
+            ./.venv/Scripts/python.exe -m pytest tests/docs -q --junitxml=test-results/docs/results.xml
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/docs/results.xml --min-tests 11 --max-skips 0 --label docs-windows
+      - run:
           name: Run core suite
           shell: bash.exe
           command: |
             set -euo pipefail
             ./.venv/Scripts/python.exe -m pytest tests/core -q --junitxml=test-results/core/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2550 --max-skips 12 --label core-windows
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2550 --max-skips 0 --label core-windows
       - run:
           name: Run slow contract acceptance gate
           shell: bash.exe
@@ -415,6 +423,28 @@ jobs:
             set -euo pipefail
             ./.venv/Scripts/python.exe -m pytest tests/core -m "slow and not cpp" -q --junitxml=test-results/core-slow/results.xml
             ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core-slow/results.xml --min-tests 1 --max-skips 0 --label core-windows-slow
+      - store_test_results:
+          path: test-results
+
+  mlx-linux:
+    docker:
+      - image: cimg/python:3.12
+    steps:
+      - checkout
+      - run:
+          name: Install core, dev and MLX CPU backend
+          command: |
+            python -m pip install --upgrade pip
+            pip install -e ".[dev,mlx]"
+      - run:
+          name: Assert PyTorch really is absent
+          command: python .circleci/check_ci.py no-torch --message "torch is installed; MLX job must run without it"
+      - run:
+          name: Run MLX integration suite
+          command: |
+            set -euo pipefail
+            python -m pytest -m mlx tests/mlx -q --junitxml=test-results/mlx/results.xml
+            python .circleci/check_ci.py junit-results test-results/mlx/results.xml --min-tests 40 --max-skips 1 --label mlx-linux
       - store_test_results:
           path: test-results
 
@@ -467,9 +497,39 @@ jobs:
           command: |
             set -euo pipefail
             python -m pytest tests/core -q --junitxml=test-results/core/results.xml
-            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 2 --label agent-linux-core
+            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 1 --label agent-linux-core
             python -m pytest tests/agent -q --junitxml=test-results/agent/results.xml
             python .circleci/check_ci.py junit-results test-results/agent/results.xml --min-tests 150 --max-skips 1 --label agent-linux-agent
+      - store_test_results:
+          path: test-results
+
+  agent-windows:
+    executor:
+      name: win/default
+      size: medium
+    steps:
+      - checkout
+      - install-windows-python:
+          version: "3.12"
+      - run:
+          name: Install core and Agent transport
+          shell: bash.exe
+          command: |
+            ./.venv/Scripts/python.exe -m pip install --upgrade pip
+            ./.venv/Scripts/python.exe -m pip install -e ".[dev,agent]"
+      - run:
+          name: Assert PyTorch really is absent
+          shell: bash.exe
+          command: ./.venv/Scripts/python.exe .circleci/check_ci.py no-torch --message "torch is installed; Agent integration must remain framework-neutral"
+      - run:
+          name: Run core and Agent suites
+          shell: bash.exe
+          command: |
+            set -euo pipefail
+            ./.venv/Scripts/python.exe -m pytest tests/core -q --junitxml=test-results/core/results.xml
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2550 --max-skips 0 --label agent-windows-core
+            ./.venv/Scripts/python.exe -m pytest tests/agent -q --junitxml=test-results/agent/results.xml
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/agent/results.xml --min-tests 150 --max-skips 0 --label agent-windows-agent
       - store_test_results:
           path: test-results
 
@@ -728,6 +788,12 @@ workflows:
               only: /.+/
             tags:
               ignore: /.*/
+      - mlx-linux:
+          filters:
+            branches:
+              only: /.+/
+            tags:
+              ignore: /.*/
       - frontend-linux:
           name: frontend-linux-py3.10-torch-min
           filters:
@@ -832,6 +898,11 @@ workflows:
             branches:
               only: /.+/
           python: "3.12"
+      - agent-windows:
+          name: agent-windows-daily
+          filters:
+            branches:
+              only: /.+/
 
       # Full Windows qualification on version tags only.
       - core-windows:
@@ -905,4 +976,11 @@ workflows:
             tags:
               only: /^v.*/
           python: "3.12"
+      - agent-windows:
+          name: agent-windows-tag
+          filters:
+            branches:
+              ignore: /.*/
+            tags:
+              only: /^v.*/
 
