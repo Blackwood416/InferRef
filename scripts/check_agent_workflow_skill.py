@@ -568,7 +568,11 @@ def _span_commands(
 
 
 def _line_flags(line: str) -> set[str]:
-    return set(_FLAG_RE.findall(line))
+    # Stop at the `--` end-of-options separator so pass-through script args
+    # (e.g. `inferref trace script.py ... -- --no-trace`) are not checked as
+    # flags of the inferref subcommand itself.
+    before_passthrough = re.split(r"(?:^|\s)--(?:\s|$)", line, maxsplit=1)[0]
+    return set(_FLAG_RE.findall(before_passthrough))
 
 
 def _parse_frontmatter(text: str) -> dict[str, str]:

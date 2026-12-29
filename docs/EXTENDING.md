@@ -83,7 +83,6 @@ def build():
             "y.dtype == x.dtype",
             "gate.shape == x.shape",
         ],
-        "features": ["multiple_outputs"],
         "effects": ["pure"],
     }]
 ```
@@ -106,14 +105,15 @@ The full schema, relation grammar, and CLI contract are in
 **Goal:** run your engine against a standalone testcase or a whole suite,
 with capability preflight before any process is started.
 
-**Files to create:** one `inferref-engine-adapter` v0.2 JSON file.
+**Files to create:** one `inferref-engine-adapter` v0.3 JSON file (v0.1 and
+v0.2 adapters remain readable).
 
 **Minimal example:**
 
 ```json
 {
   "format": "inferref-engine-adapter",
-  "format_version": "0.2",
+  "format_version": "0.3",
   "name": "my-engine",
   "target_device": "cuda",
   "capabilities": {
@@ -125,12 +125,17 @@ with capability preflight before any process is started.
     "contract_capabilities": {
       "swiglu/fused/v1": {
         "dtypes": ["float32"],
-        "max_rank": 4,
-        "features": ["multiple_outputs"]
+        "max_rank": 4
       }
     }
   },
-  "command": ["my_engine", "--testcase", "{testcase}", "--output", "{output}"]
+  "command": ["my_engine", "--testcase", "{testcase}", "--output", "{output}"],
+  "binary_paths": ["build/my_engine"],
+  "build": {
+    "argv": ["cmake", "--build", "{adapter_dir}/build", "--config", "Release"],
+    "cwd": ".",
+    "timeout_s": 300
+  }
 }
 ```
 
@@ -139,6 +144,22 @@ InferRef expands exactly four placeholders in `command` — `{testcase}`,
 shell, so the adapter JSON is trusted executable configuration. Per-contract
 capabilities must be subsets of the global declaration; a contradictory file is
 rejected at load time, and mismatches become `unsupported` before launch.
+
+Engine Adapter v0.3 adds two optional fields for compiled-engine alignment
+loops:
+
+- `binary_paths`: a non-empty unique array of regular-file paths (resolved
+  relative to the adapter working directory). InferRef computes a deterministic
+  composite SHA-256 fingerprint over the sorted files and binds it into
+  `engine_identity` automatically. Missing files, directories, symlinks, and
+  escaping paths fail closed before engine launch.
+- `build`: an opt-in object with `argv` (non-empty string array executed with
+  `shell=False`, expanding only `{python}` and `{adapter_dir}`), optional `cwd`
+  (relative to the adapter directory), and optional `timeout_s` (positive
+  finite number, default `300`). `build` is never executed automatically by
+  `run_engine`, `run_scenario`, or `alignment_run`; it runs only on explicit
+  rebuild requests such as `inferref align verify-patch <session> --rebuild`
+  (or `inferref_verify_patch(rebuild=True)`).
 
 For a C++ engine, generate the whole project instead of writing the JSON by
 hand:
@@ -169,8 +190,11 @@ inferref agent run repro/swiglu --adapter my_engine.adapter.json \
 inferref suite run suite.json --adapter my_engine.adapter.json --runs-dir runs
 ```
 
-See [InferRef Engine Adapter v0.2](spec/InferRef_Engine_Adapter_v0.2.md) for
-the full wire contract.
+See
+[InferRef 0.13 2D alignment, adapter v0.3, verify_patch and diagnostics freeze](spec/InferRef_0.13_Alignment_2D_Adapter_v0.3.md)
+for Engine Adapter v0.3 (`binary_paths` and `build`) and
+[InferRef Engine Adapter v0.2](spec/InferRef_Engine_Adapter_v0.2.md) for the
+baseline wire contract.
 
 ## 4. Add a corpus case
 

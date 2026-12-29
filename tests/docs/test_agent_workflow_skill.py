@@ -524,3 +524,29 @@ def test_check_accepts_shorthand_mcp_parameters_in_cli_ref(
     )
     result = _run(repo, cli_metadata)
     assert result.returncode == 0, result.stderr
+
+
+def test_check_ignores_script_flags_after_double_dash(
+    tmp_path: Path, cli_metadata: object
+) -> None:
+    repo = _valid_repo(
+        tmp_path / "pass",
+        "```powershell\n"
+        "inferref trace examples/mini_llama/run_trace.py -o trace/ "
+        "--capture-tensors all --json -- --no-trace\n"
+        "```\n",
+    )
+    result = _run(repo, cli_metadata)
+    assert result.returncode == 0, result.stderr
+
+    bad_repo = _valid_repo(
+        tmp_path / "fail",
+        "```powershell\n"
+        "inferref trace examples/mini_llama/run_trace.py -o trace/ "
+        "--bogus-flag -- --no-trace\n"
+        "```\n",
+    )
+    bad_result = _run(bad_repo, cli_metadata)
+    assert bad_result.returncode == 1
+    assert "unknown flag '--bogus-flag' for inferref trace" in bad_result.stderr
+

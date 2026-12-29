@@ -881,6 +881,16 @@ cpp/build/inferref_compare ref.irtensor actual.irtensor
 `inferref_compare` produces the same metrics as the Python comparator and returns 0 on PASS,
 1 on FAIL, so it drops straight into a CI step.
 
+`cpp/CMakeLists.txt` exposes five CMake options:
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `INFERREF_CPP_WERROR` | `OFF` | Treat C++ compiler warnings as errors (`/WX` / `-Werror`). |
+| `INFERREF_BUILD_EXAMPLES` | `ON` when top-level (`OFF` via `add_subdirectory`) | Build C++ example executables (`inferref_compare`, `inferref_bridge`). |
+| `INFERREF_BUILD_TESTS` | `ON` when top-level (`OFF` via `add_subdirectory`) | Build and register C++ self-tests with CTest. |
+| `INFERREF_INSTALL` | `ON` when top-level (`OFF` via `add_subdirectory`) | Install C++ headers and CMake package config files. |
+| `INFERREF_BUILD_SYCL` | `OFF` | Build the native Intel XPU testcase engine (`inferref_sycl_engine`, requires IntelLLVM). |
+
 ## Layout
 
 | Path | Depends on | Purpose |
