@@ -7,6 +7,7 @@ storage (mutation and aliasing).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -34,11 +35,18 @@ class StorageMutation:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> StorageMutation:
-        return cls(
-            storage_id=int(data["storage_id"]),
-            version_before=int(data["version_before"]),
-            version_after=int(data["version_after"]),
-        )
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"StorageMutation must be a JSON object, got {type(data).__name__}"
+            )
+        try:
+            return cls(
+                storage_id=int(data["storage_id"]),
+                version_before=int(data["version_before"]),
+                version_after=int(data["version_after"]),
+            )
+        except (KeyError, TypeError) as exc:
+            raise ValueError(f"invalid StorageMutation record: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -58,11 +66,18 @@ class AliasEffect:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AliasEffect:
-        return cls(
-            output_value_id=int(data["output_value_id"]),
-            input_value_id=int(data["input_value_id"]),
-            relationship=data.get("relationship", "unknown_alias"),
-        )
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"AliasEffect must be a JSON object, got {type(data).__name__}"
+            )
+        try:
+            return cls(
+                output_value_id=int(data["output_value_id"]),
+                input_value_id=int(data["input_value_id"]),
+                relationship=data.get("relationship", "unknown_alias"),
+            )
+        except (KeyError, TypeError) as exc:
+            raise ValueError(f"invalid AliasEffect record: {exc}") from exc
 
 
 @dataclass
@@ -87,11 +102,19 @@ class Effects:
     def from_dict(cls, data: dict[str, Any] | None) -> Effects:
         if not data:
             return cls()
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"Effects must be a JSON object, got {type(data).__name__}"
+            )
+        mutated_raw = data.get("mutated_storages", ())
+        aliases_raw = data.get("aliases", ())
+        if not isinstance(mutated_raw, (list, tuple)):
+            raise ValueError("Effects.mutated_storages must be a list")
+        if not isinstance(aliases_raw, (list, tuple)):
+            raise ValueError("Effects.aliases must be a list")
         return cls(
-            mutated_storages=tuple(
-                StorageMutation.from_dict(m) for m in data.get("mutated_storages", ())
-            ),
-            aliases=tuple(AliasEffect.from_dict(a) for a in data.get("aliases", ())),
+            mutated_storages=tuple(StorageMutation.from_dict(m) for m in mutated_raw),
+            aliases=tuple(AliasEffect.from_dict(a) for a in aliases_raw),
         )
 
 
@@ -119,12 +142,19 @@ class Annotation:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Annotation:
-        return cls(
-            type=data.get("type", "semantic"),
-            name=data.get("name", ""),
-            confidence=float(data.get("confidence", 1.0)),
-            detector=data.get("detector"),
-        )
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"Annotation must be a JSON object, got {type(data).__name__}"
+            )
+        try:
+            return cls(
+                type=data.get("type", "semantic"),
+                name=data.get("name", ""),
+                confidence=float(data.get("confidence", 1.0)),
+                detector=data.get("detector"),
+            )
+        except TypeError as exc:
+            raise ValueError(f"invalid Annotation record: {exc}") from exc
 
 
 @dataclass
@@ -199,33 +229,58 @@ class OperatorRecord(Record):
 
     @classmethod
     def _decode(cls, data: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"OperatorRecord must be a JSON object, got {type(data).__name__}"
+            )
         namespace = data.get("namespace")
         op = data.get("op")
         overload = data.get("overload")
         if namespace is None or op is None or overload is None:
             # Fall back to splitting canonical_name for traces that only wrote it.
             canonical = data.get("canonical_name", "")
+            if not isinstance(canonical, str):
+                raise ValueError(
+                    f"OperatorRecord.canonical_name must be a string, got {type(canonical).__name__}"
+                )
             parts = canonical.split(".")
             if len(parts) >= 3:
                 namespace = namespace or parts[0]
                 op = op or ".".join(parts[1:-1])
                 overload = overload or parts[-1]
+        if "id" not in data:
+            raise ValueError("OperatorRecord is missing required field 'id'")
+        positional_raw = data.get("positional_args", ())
+        if not isinstance(positional_raw, (list, tuple)):
+            raise ValueError("OperatorRecord.positional_args must be a list")
+        keyword_raw = data.get("keyword_args")
+        if keyword_raw is not None and not isinstance(keyword_raw, Mapping):
+            raise ValueError("OperatorRecord.keyword_args must be a JSON object")
+        module_stack_raw = data.get("module_stack", ())
+        if not isinstance(module_stack_raw, (list, tuple)):
+            raise ValueError("OperatorRecord.module_stack must be a list")
+        annotations_raw = data.get("annotations", ())
+        if not isinstance(annotations_raw, (list, tuple)):
+            raise ValueError("OperatorRecord.annotations must be a list")
+        try:
+            op_id = int(data["id"])
+            exec_index = int(data.get("execution_index", -1))
+        except TypeError as exc:
+            raise ValueError(f"invalid OperatorRecord integer field: {exc}") from exc
         return {
-            "id": int(data["id"]),
-            "execution_index": int(data.get("execution_index", -1)),
+            "id": op_id,
+            "execution_index": exec_index,
             "namespace": namespace or "unknown",
             "op": op or "unknown",
             "overload": overload or "default",
-            "positional_args": tuple(
-                value_from_dict(a) for a in data.get("positional_args", ())
-            ),
+            "positional_args": tuple(value_from_dict(a) for a in positional_raw),
             "keyword_args": {
-                k: value_from_dict(v) for k, v in (data.get("keyword_args") or {}).items()
+                k: value_from_dict(v) for k, v in (keyword_raw or {}).items()
             },
             "result": value_from_dict(data["result"]) if data.get("result") else None,
             "source_id": data.get("source_id"),
-            "module_stack": tuple(data.get("module_stack", ())),
+            "module_stack": tuple(module_stack_raw),
             "effects": Effects.from_dict(data.get("effects")),
-            "annotations": tuple(Annotation.from_dict(a) for a in data.get("annotations", ())),
+            "annotations": tuple(Annotation.from_dict(a) for a in annotations_raw),
             "kind": "operator",
         }

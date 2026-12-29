@@ -11,6 +11,7 @@ Trace IR §46 (Forward Compatibility) requires that readers:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -52,10 +53,19 @@ class Record:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Any:
         """Deserialise, routing unrecognised fields into ``unknown``."""
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"{cls.__name__} record must be a JSON object, got {type(data).__name__}"
+            )
         kwargs = cls._decode(data)
         consumed = set(cls._KNOWN) | {"extensions"}
         kwargs["unknown"] = {k: v for k, v in data.items() if k not in consumed}
-        kwargs["extensions"] = data.get("extensions") or {}
+        extensions = data.get("extensions")
+        if extensions is not None and not isinstance(extensions, Mapping):
+            raise ValueError(
+                f"{cls.__name__}.extensions must be a JSON object, got {type(extensions).__name__}"
+            )
+        kwargs["extensions"] = dict(extensions) if extensions is not None else {}
         return cls(**kwargs)
 
 

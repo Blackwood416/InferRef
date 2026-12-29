@@ -7,7 +7,7 @@ trace inputs/outputs.
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,6 +28,12 @@ class GraphIO:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GraphIO:
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"GraphIO entry must be a JSON object, got {type(data).__name__}"
+            )
+        if "value" not in data:
+            raise ValueError("GraphIO entry is missing required field 'value'")
         return cls(name=data.get("name", ""), value=value_from_dict(data["value"]))
 
 
@@ -323,11 +329,29 @@ class Graph:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Graph:
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"graph.json must be a JSON object, got {type(data).__name__}"
+            )
+        operators_raw = data.get("operators", ())
+        values_raw = data.get("values", ())
+        inputs_raw = data.get("inputs", ())
+        outputs_raw = data.get("outputs", ())
+        for field_name, raw in (
+            ("operators", operators_raw),
+            ("values", values_raw),
+            ("inputs", inputs_raw),
+            ("outputs", outputs_raw),
+        ):
+            if not isinstance(raw, (list, tuple)):
+                raise ValueError(
+                    f"graph.json field {field_name!r} must be a list, got {type(raw).__name__}"
+                )
         return cls(
-            operators=[OperatorRecord.from_dict(o) for o in data.get("operators", ())],
-            values=[TensorValueRecord.from_dict(v) for v in data.get("values", ())],
-            inputs=[GraphIO.from_dict(i) for i in data.get("inputs", ())],
-            outputs=[GraphIO.from_dict(o) for o in data.get("outputs", ())],
+            operators=[OperatorRecord.from_dict(o) for o in operators_raw],
+            values=[TensorValueRecord.from_dict(v) for v in values_raw],
+            inputs=[GraphIO.from_dict(i) for i in inputs_raw],
+            outputs=[GraphIO.from_dict(o) for o in outputs_raw],
         )
 
     # -- derived ----------------------------------------------------------

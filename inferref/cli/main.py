@@ -34,14 +34,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from inferref.cli._errors import EXIT_FAIL, EXIT_OK, EXIT_USAGE, emit_cli_error
 from inferref.ir.package import TracePackage
 from inferref.ir.version import INFERREF_VERSION
 from inferref.semantic.base import CONFIDENCE_FLOOR
 from inferref.semantic.registry import detector_names
-
-EXIT_OK = 0
-EXIT_FAIL = 1
-EXIT_USAGE = 2
 
 
 def _emit(payload: Any, text: str, as_json: bool) -> None:
@@ -78,12 +75,13 @@ def cmd_trace(args: argparse.Namespace) -> int:
         from inferref.frontend.pytorch.runner import run_script
         from inferref.frontend.pytorch.session import TraceSession
     except ImportError as exc:
-        print(
-            f"error: tracing requires PyTorch ({exc}).\n"
-            "Install it with:  pip install \"inferref[torch]\"",
-            file=sys.stderr,
+        return emit_cli_error(
+            f"tracing requires PyTorch ({exc}).\n"
+            'Install it with:  pip install "inferref[torch]"',
+            args=args,
+            exc_type=type(exc).__name__,
+            exit_code=EXIT_USAGE,
         )
-        return EXIT_USAGE
 
     session = TraceSession(
         output=args.output,
@@ -105,8 +103,11 @@ def cmd_trace(args: argparse.Namespace) -> int:
 
     package = session.package
     if package is None:
-        print("error: trace produced no package", file=sys.stderr)
-        return EXIT_FAIL
+        return emit_cli_error(
+            "trace produced no package",
+            args=args,
+            exit_code=EXIT_FAIL,
+        )
 
     payload = {
         "output": str(args.output),
@@ -138,15 +139,17 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
     package = _load(args.trace)
     if args.tensor is not None:
+        graph = package.graph
+        if not graph.has_value(args.tensor):
+            return emit_cli_error(
+                f"no such value: {args.tensor}",
+                args=args,
+                exc_type="LookupError",
+                exit_code=EXIT_FAIL,
+            )
         text = render_tensor_detail(package, args.tensor)
         if args.json:
-            graph = package.graph
-            payload = (
-                graph.value(args.tensor).to_dict()
-                if graph.has_value(args.tensor)
-                else {"error": f"no such value: {args.tensor}"}
-            )
-            _emit(payload, text, True)
+            _emit(graph.value(args.tensor).to_dict(), text, True)
         else:
             print(text)
         return EXIT_OK
@@ -303,8 +306,11 @@ def cmd_testcase_extract(args: argparse.Namespace) -> int:
         if args.region is not None:
             region = package.region(args.region)
             if region is None:
-                print(f"error: no region named {args.region!r}", file=sys.stderr)
-                return EXIT_USAGE
+                return emit_cli_error(
+                    f"no region named {args.region!r}",
+                    args=args,
+                    exit_code=EXIT_USAGE,
+                )
             result = extract_region(
                 package,
                 region,
@@ -327,11 +333,18 @@ def cmd_testcase_extract(args: argparse.Namespace) -> int:
                 force=args.force,
             )
         else:
-            print("error: pass either --op or --region", file=sys.stderr)
-            return EXIT_USAGE
+            return emit_cli_error(
+                "pass either --op or --region",
+                args=args,
+                exit_code=EXIT_USAGE,
+            )
     except ExtractionError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            str(exc),
+            args=args,
+            exc_type=type(exc).__name__,
+            exit_code=EXIT_USAGE,
+        )
 
     text = f"Wrote testcase to {result.path}\n"
     text += f"  inputs:  {', '.join(result.inputs) or '(none)'}\n"
@@ -427,16 +440,13 @@ def cmd_contract_show(args: argparse.Namespace) -> int:
 
     contract = get_contract(args.id)
     if contract is None:
-        payload = {
-            "format": "inferref-contract-show",
-            "status": "error",
-            "error": {
-                "code": "contract_unknown",
-                "message": f"unknown contract {args.id!r}",
-            },
-        }
-        _emit(payload, f"error: unknown contract {args.id!r}", args.json)
-        return EXIT_FAIL
+        return emit_cli_error(
+            f"unknown contract {args.id!r}",
+            args=args,
+            code="contract_unknown",
+            fmt="inferref-contract-show",
+            exit_code=EXIT_FAIL,
+        )
     payload = {
         "format": "inferref-contract-show",
         "status": "ok",
@@ -515,28 +525,22 @@ def cmd_comparator_show(args: argparse.Namespace) -> int:
     try:
         comparator = get_comparator(args.id)
     except Exception as exc:
-        payload = {
-            "format": "inferref-comparator-show",
-            "status": "error",
-            "error": {
-                "code": "comparator_error",
-                "message": str(exc),
-            },
-        }
-        _emit(payload, f"error: {exc}", args.json)
-        return EXIT_FAIL
+        return emit_cli_error(
+            str(exc),
+            args=args,
+            code="comparator_error",
+            fmt="inferref-comparator-show",
+            exit_code=EXIT_FAIL,
+        )
 
     if comparator is None:
-        payload = {
-            "format": "inferref-comparator-show",
-            "status": "error",
-            "error": {
-                "code": "comparator_unknown",
-                "message": f"unknown comparator {args.id!r}",
-            },
-        }
-        _emit(payload, f"error: unknown comparator {args.id!r}", args.json)
-        return EXIT_FAIL
+        return emit_cli_error(
+            f"unknown comparator {args.id!r}",
+            args=args,
+            code="comparator_unknown",
+            fmt="inferref-comparator-show",
+            exit_code=EXIT_FAIL,
+        )
 
     comp_dict = {
         "id": comparator.id,
@@ -571,8 +575,12 @@ def cmd_adapter_scaffold(args: argparse.Namespace) -> int:
             runtime_bridge=args.runtime_bridge,
         )
     except ScaffoldError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            str(exc),
+            args=args,
+            exc_type=type(exc).__name__,
+            exit_code=EXIT_USAGE,
+        )
     payload = {
         "format": "inferref-adapter-scaffold",
         "status": "pass",
@@ -703,14 +711,18 @@ def cmd_region_create(args: argparse.Namespace) -> int:
                 engine_op=args.engine_op,
             )
         else:
-            print(
-                "error: pass --from-op/--to-op, --module, or --source-function",
-                file=sys.stderr,
+            return emit_cli_error(
+                "pass --from-op/--to-op, --module, or --source-function",
+                args=args,
+                exit_code=EXIT_USAGE,
             )
-            return EXIT_USAGE
     except (RegionError, KeyError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            str(exc),
+            args=args,
+            exc_type=type(exc).__name__,
+            exit_code=EXIT_USAGE,
+        )
 
     package.save_regions()
     text = (
@@ -730,8 +742,12 @@ def cmd_region_delete(args: argparse.Namespace) -> int:
     try:
         region = delete_region(package, args.name)
     except RegionError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            str(exc),
+            args=args,
+            exc_type=type(exc).__name__,
+            exit_code=EXIT_USAGE,
+        )
     package.save_regions()
     _emit(region.to_dict(), f"Deleted region {region.id}: {region.name}", args.json)
     return EXIT_OK
@@ -748,8 +764,12 @@ def cmd_region_detect(args: argparse.Namespace) -> int:
             min_confidence=args.min_confidence,
         )
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            str(exc),
+            args=args,
+            exc_type=type(exc).__name__,
+            exit_code=EXIT_USAGE,
+        )
 
     if not detections:
         _emit(
@@ -981,8 +1001,12 @@ def cmd_agent_evaluate(args: argparse.Namespace) -> int:
     try:
         resolve_arms(arms, diagnostic_mode)
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            str(exc),
+            args=args,
+            exc_type=type(exc).__name__,
+            exit_code=EXIT_USAGE,
+        )
     codex_config = None
     if args.codex_config:
         try:
@@ -990,11 +1014,18 @@ def cmd_agent_evaluate(args: argparse.Namespace) -> int:
                 Path(args.codex_config).read_text(encoding="utf-8-sig")
             )
         except (OSError, json.JSONDecodeError) as exc:
-            print(f"error: cannot read --codex-config: {exc}", file=sys.stderr)
-            return EXIT_USAGE
+            return emit_cli_error(
+                f"cannot read --codex-config: {exc}",
+                args=args,
+                exc_type=type(exc).__name__,
+                exit_code=EXIT_USAGE,
+            )
         if not isinstance(payload, dict):
-            print("error: --codex-config must contain a JSON object", file=sys.stderr)
-            return EXIT_USAGE
+            return emit_cli_error(
+                "--codex-config must contain a JSON object",
+                args=args,
+                exit_code=EXIT_USAGE,
+            )
         codex_config = payload
     report = evaluate_benchmark(
         args.benchmark,
@@ -1047,15 +1078,21 @@ def cmd_agent_alignment_run(args: argparse.Namespace) -> int:
 
     adapter = getattr(args, "adapter", None)
     if not adapter:
-        print("error: --adapter is required for agent alignment run", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            "--adapter is required for agent alignment run",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
     session = getattr(args, "session", None) or "alignment"
 
     testcase = getattr(args, "testcase", None)
     fixture_kind = getattr(args, "fixture_kind", None)
     if testcase and not fixture_kind:
-        print("error: --testcase requires an explicit --fixture-kind", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            "--testcase requires an explicit --fixture-kind",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
 
     res = alignment_run(
         session,
@@ -1132,18 +1169,45 @@ def cmd_agent_alignment_report(args: argparse.Namespace) -> int:
 # -- suite -----------------------------------------------------------------
 
 
+def _format_validation_details(report: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    if report.get("error"):
+        lines.append(f"  error: {report['error']}")
+    for issue in report.get("issues") or ():
+        if isinstance(issue, dict):
+            severity = issue.get("severity", "error")
+            code = issue.get("code")
+            where = issue.get("where")
+            message = issue.get("message", "")
+            prefix = str(severity)
+            if code:
+                prefix += f" [{code}]"
+            if where:
+                prefix += f" ({where})"
+            lines.append(f"  - {prefix}: {message}")
+        else:
+            lines.append(f"  - {issue}")
+    return lines
+
+
 def cmd_suite_validate(args: argparse.Namespace) -> int:
     from inferref.suite import validate_suite
 
     report = validate_suite(
         args.suite, allow_nonreproducible=args.allow_nonreproducible
     )
+    header = f"Suite {report['name']}:" if report.get("name") else "Suite:"
     summary = (
-        f"Suite {report.get('name')}: schema_valid={report.get('schema_valid')} "
-        f"runnable={report.get('runnable')} ({report.get('cases')} case(s))"
+        f"{header} schema_valid={report.get('schema_valid')} "
+        f"runnable={report.get('runnable')}"
     )
+    if report.get("cases") is not None:
+        summary += f" ({report['cases']} case(s))"
     if report.get("non_runnable_cases"):
         summary += "; non-runnable: " + ", ".join(report["non_runnable_cases"])
+    details = _format_validation_details(report)
+    if details:
+        summary = "\n".join([summary, *details])
     _emit(report, summary, args.json)
     if not report.get("schema_valid"):
         return EXIT_FAIL
@@ -1206,13 +1270,21 @@ def cmd_scenario_validate(args: argparse.Namespace) -> int:
     report = validate_scenario(
         args.scenario, allow_nonreproducible=args.allow_nonreproducible
     )
-    summary = (
-        f"Scenario {report.get('scenario_id')}: "
-        f"schema_valid={report.get('schema_valid')} "
-        f"runnable={report.get('runnable')} ({report.get('steps')} step(s))"
+    header = (
+        f"Scenario {report['scenario_id']}:" if report.get("scenario_id") else "Scenario:"
     )
+    summary = (
+        f"{header} "
+        f"schema_valid={report.get('schema_valid')} "
+        f"runnable={report.get('runnable')}"
+    )
+    if report.get("steps") is not None:
+        summary += f" ({report['steps']} step(s))"
     if report.get("non_runnable_steps"):
         summary += "; non-runnable: " + ", ".join(report["non_runnable_steps"])
+    details = _format_validation_details(report)
+    if details:
+        summary = "\n".join([summary, *details])
     _emit(report, summary, args.json)
     if not report.get("schema_valid"):
         return EXIT_FAIL
@@ -1275,7 +1347,11 @@ def cmd_export(args: argparse.Namespace) -> int:
     text = json.dumps(payload, indent=2, ensure_ascii=False)
     if args.output:
         Path(args.output).write_text(text + "\n", encoding="utf-8")
-        print(f"Wrote {args.output}")
+        _emit(
+            {"status": "ok", "output": str(args.output)},
+            f"Wrote {args.output}",
+            getattr(args, "json", False),
+        )
     else:
         print(text)
     return EXIT_OK
@@ -2059,6 +2135,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("export", help="export a trace as a single JSON document")
     p.add_argument("trace", help="trace package directory")
     p.add_argument("-o", "--output", help="write to this file instead of stdout")
+    _add_json(p)
     p.set_defaults(func=cmd_export)
     # align
     from inferref.cli.align import register_align_subparsers
@@ -2123,18 +2200,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         return args.func(args)
-    except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
-        if args.func == cmd_compare and (
-            getattr(args, "json", False) or getattr(args, "json_summary", False)
-        ):
-            print(json.dumps({"status": "error", "error": {
-                "type": type(exc).__name__, "message": str(exc),
-            }}))
-            return EXIT_USAGE
-        print(f"error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
     except BrokenPipeError:  # pragma: no cover - piping into head
         return EXIT_OK
+    except (OSError, ValueError) as exc:
+        return emit_cli_error(
+            str(exc),
+            args=args,
+            exc_type=type(exc).__name__,
+            exit_code=EXIT_USAGE,
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover

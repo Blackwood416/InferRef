@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -392,7 +393,17 @@ class TracePackage:
             path = _metadata_path(root, name)
             if not path.is_file():
                 return []
-            return [record_cls.from_dict(d) for d in _read_json(path).get(key, ())]
+            raw = _read_json(path)
+            if not isinstance(raw, Mapping):
+                raise ValueError(
+                    f"{name} must be a JSON object, got {type(raw).__name__}"
+                )
+            items = raw.get(key, ())
+            if not isinstance(items, (list, tuple)):
+                raise ValueError(
+                    f"{name} field {key!r} must be a list, got {type(items).__name__}"
+                )
+            return [record_cls.from_dict(d) for d in items]
 
         package = cls(
             manifest=manifest,
