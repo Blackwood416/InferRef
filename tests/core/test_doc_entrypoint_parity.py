@@ -130,6 +130,14 @@ def test_version_constant_parity() -> None:
     match = re.search(r'^version = "([^"]+)"', pyproject, flags=re.MULTILINE)
     assert match is not None, "pyproject.toml version is missing"
     assert match.group(1) == INFERREF_VERSION
+    cmake = _read("cpp/CMakeLists.txt")
+    cmake_match = re.search(
+        r"project\s*\(\s*inferref_cpp\b[^)]*\bVERSION\s+([^\s)]+)",
+        cmake,
+        flags=re.DOTALL,
+    )
+    assert cmake_match is not None, "cpp/CMakeLists.txt version is missing"
+    assert cmake_match.group(1) == INFERREF_VERSION
     assert (REPO_ROOT / "docs" / "releases" / f"{INFERREF_VERSION}.md").is_file()
     assert f"docs/releases/{INFERREF_VERSION}.md" in readme
     assert f"inferref-skill-{INFERREF_VERSION}.tar.gz" in readme
