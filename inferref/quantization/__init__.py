@@ -1,6 +1,6 @@
 """Explicit affine INT8/INT4/MLX affine/microscaling, NF4, LUT, and scaled FP8 semantics with lazy imports."""
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from inferref.quantization.spec import QuantizationError, QuantizationSpec
 
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
         import_mlx_microscaling_weight,
         import_torchao,
         parse_gguf,
+        read_safetensors,
         unpack_mlx_uint32_weight,
     )
     from inferref.quantization.kv_cache import (
@@ -92,10 +93,11 @@ if TYPE_CHECKING:
         mlx_nvfp4_linear_w4a16_bf16,
         quantization_fingerprint,
         quantize_affine,
+        switch_linear_mlx_reference,
     )
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> Any:
     # Parsing a descriptor remains stdlib-only; load numpy for arithmetic only.
     if name in {
         "GGUFModel",
@@ -110,6 +112,7 @@ def __getattr__(name: str):
         "import_mlx_microscaling_weight",
         "import_torchao",
         "parse_gguf",
+        "read_safetensors",
         "unpack_mlx_uint32_weight",
     }:
         from inferref.quantization import importers
@@ -179,7 +182,8 @@ def __getattr__(name: str):
                 "mlx_mxfp4_linear_w4a16", "mlx_mxfp4_linear_w4a16_bf16",
                 "mlx_mxfp8_linear_w8a16", "mlx_mxfp8_linear_w8a16_bf16",
                 "mlx_nvfp4_linear_w4a16", "mlx_nvfp4_linear_w4a16_bf16",
-                "quantization_fingerprint", "quantize_affine"}:
+                "quantization_fingerprint", "quantize_affine",
+                "switch_linear_mlx_reference"}:
         from inferref.quantization import reference
 
         value = getattr(reference, name)
@@ -269,6 +273,8 @@ __all__ = [
     "quantization_fingerprint",
     "quantize_affine",
     "quantized_append_reference",
+    "read_safetensors",
     "sdpa_gqa_quant_kv_reference",
+    "switch_linear_mlx_reference",
     "unpack_mlx_uint32_weight",
 ]

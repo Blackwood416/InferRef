@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from inferref.agent.service import verify_patch
 from inferref.alignment.boundaries import (
     Boundary,
     BoundaryGraph,
@@ -55,6 +56,7 @@ from inferref.alignment.planner import (
     plan_alignment,
     recommend_boundaries,
 )
+from inferref.alignment.report import generate_alignment_report
 from inferref.alignment.runner import (
     AlignmentRunner,
     RunResult,
@@ -79,12 +81,16 @@ from inferref.alignment.schema import (
 )
 from inferref.alignment.store import (
     AlignmentConflictError,
+    AlignmentExistsError,
     AlignmentIntegrityError,
     AlignmentLockedError,
+    AlignmentLockError,
+    AlignmentPathError,
     AlignmentSequenceError,
     AlignmentStaleLockError,
     AlignmentStore,
     AlignmentStoreError,
+    AlignmentVersionError,
     create_session,
     initialize_session,
     load_session,
@@ -119,8 +125,11 @@ __all__ = [
     "EVIDENCE_RESULTS",
     "AlignmentConflictError",
     "AlignmentEvent",
+    "AlignmentExistsError",
     "AlignmentIntegrityError",
+    "AlignmentLockError",
     "AlignmentLockedError",
+    "AlignmentPathError",
     "AlignmentPlan",
     "AlignmentPlanner",
     "AlignmentRunner",
@@ -130,6 +139,7 @@ __all__ = [
     "AlignmentStaleLockError",
     "AlignmentStore",
     "AlignmentStoreError",
+    "AlignmentVersionError",
     "Boundary",
     "BoundaryGraph",
     "BoundaryInventory",
@@ -164,6 +174,7 @@ __all__ = [
     "compute_narrowing",
     "compute_two_d_plan",
     "create_session",
+    "generate_alignment_report",
     "initialize_session",
     "inventory_boundaries",
     "is_comparable",
@@ -196,4 +207,5 @@ __all__ = [
     "tree_sha256",
     "utc_now",
     "validate_internal_path",
+    "verify_patch",
 ]

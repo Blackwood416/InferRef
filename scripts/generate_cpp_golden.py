@@ -710,7 +710,7 @@ def _write_parameter(
     value,
     dtype: str,
     parameter_records: list[tuple[int, Path, str, tuple[int, ...]]],
-    parameter_values: dict[int, object],
+    parameter_values: dict[int, codec.TensorView],
 ) -> None:
     path = directory / "quantization_parameters" / f"v{value_id}.irtensor"
     if dtype == "bfloat16":
@@ -757,7 +757,7 @@ def _write_quantization_case(root: Path, case: QuantizationCase) -> dict:
     weight_path = directory / "inputs" / f"{case.input_name}.irtensor"
     codec.write_array(weight_path, case.codes, dtype=storage)
 
-    parameter_values: dict[int, object] = {}
+    parameter_values: dict[int, codec.TensorView] = {}
     parameter_records: list[tuple[int, Path, str, tuple[int, ...]]] = []
     _write_parameter(
         directory, _SCALE_ID, case.scale, case.scale_dtype,

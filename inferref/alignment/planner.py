@@ -659,7 +659,9 @@ def _runnability(
                 # Intermediate q-values need not carry full code payloads for
                 # an extracted region. Only parameters are additional boundary
                 # dependencies; avoid materializing entire weights to plan.
-                validate_parameters(graph.value(value_id).quantization, parameters)
+                spec = graph.value(value_id).quantization
+                if spec is not None:
+                    validate_parameters(spec, parameters)
         except (ValueError, OSError) as exc:
             return Runnability(status="blocked", basis="source", reasons=(str(exc),), requirements=requirements)
     if not details.reproducible:

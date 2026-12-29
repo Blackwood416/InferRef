@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from inferref.comparison.schema import ComparisonSpec
+from inferref.errors import InferRefError
 from inferref.ir.paths import PathBoundaryError, resolve_contained_path
 from inferref.scenario import ScenarioError, load_scenario, validate_scenario
 from inferref.suite.paths import portable_id_key, validate_case_id
@@ -17,7 +18,7 @@ SUITE_READ_VERSIONS = ("0.1", "0.2", "0.3")
 SUITE_KINDS = ("testcase", "scenario")
 
 
-class SuiteError(ValueError):
+class SuiteError(InferRefError, ValueError):
     pass
 
 

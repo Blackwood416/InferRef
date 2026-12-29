@@ -38,6 +38,7 @@ from inferref.alignment.schema import (
     make_session_id,
     utc_now,
 )
+from inferref.errors import InferRefError
 from inferref.ir.paths import PathBoundaryError, resolve_contained_path
 
 ALIGNMENT_MANIFEST = "alignment.json"
@@ -50,7 +51,7 @@ REPORTS_DIR = "reports"
 LOCK_FILE = ".alignment.lock"
 
 
-class AlignmentStoreError(ValueError):
+class AlignmentStoreError(InferRefError, ValueError):
     """Base class for structural and persistence failures."""
 
 
@@ -82,7 +83,7 @@ class AlignmentStaleLockError(AlignmentLockError):
     code = "alignment_stale_lock"
 
 
-class AlignmentExistsError(FileExistsError):
+class AlignmentExistsError(AlignmentStoreError, FileExistsError):
     """Raised when atomic session initialization targets an existing path."""
 
 

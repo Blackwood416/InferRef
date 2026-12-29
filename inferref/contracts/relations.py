@@ -25,8 +25,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from inferref.errors import InferRefError
 
-class RelationError(ValueError):
+
+class RelationError(InferRefError, ValueError):
     """Base class for relation parse and role errors."""
 
 

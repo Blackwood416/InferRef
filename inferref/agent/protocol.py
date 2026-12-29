@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from inferref.errors import InferRefError
 from inferref.quantization.artifacts import QUANTIZATION_FEATURES
 from inferref.testcase.requirements import is_contract_id
 
@@ -30,7 +31,7 @@ _CAPABILITY_ADAPTER_VERSIONS = frozenset({"0.2", "0.3"})
 _BUILD_KEYS = frozenset({"argv", "cwd", "timeout_s"})
 
 
-class AgentProtocolError(ValueError):
+class AgentProtocolError(InferRefError, ValueError):
     """Raised when an Agent or adapter request violates its wire contract."""
 
 

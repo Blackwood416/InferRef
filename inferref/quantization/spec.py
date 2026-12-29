@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from inferref.errors import InferRefError
+
 FORMAT = "inferref-quantization"
 FORMAT_VERSION = "1.0"
 SCHEME = "affine-int8/v1"
@@ -63,7 +65,7 @@ def _is_codebook_scheme(scheme: Any) -> bool:
     return isinstance(scheme, str) and (scheme == "nf4/v1" or scheme in LUT_SCHEMES)
 
 
-class QuantizationError(ValueError):
+class QuantizationError(InferRefError, ValueError):
     """Invalid or unsupported quantization metadata or numerical input."""
 
 

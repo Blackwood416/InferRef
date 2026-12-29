@@ -39,6 +39,7 @@ from typing import Any
 import numpy as np
 
 from inferref import doctor as _doctor
+from inferref.frontend import HierarchicalTraceError
 from inferref.frontend.mlx import convert
 from inferref.ir.graph import Graph, GraphIO
 from inferref.ir.manifest import (
@@ -121,10 +122,6 @@ _MLX_MICROSCALING_MODE_SCHEMES = {
 }
 _MLX_MICROSCALING_MODE_BITS = {"mxfp4": 4, "mxfp8": 8, "nvfp4": 4}
 _PARAMETER_DTYPES = ("float32", "float16", "bfloat16")
-
-
-class HierarchicalTraceError(ValueError):
-    """Raised when an MLX step trace cannot be compiled as requested."""
 
 
 @dataclass(frozen=True)

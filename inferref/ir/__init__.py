@@ -29,6 +29,7 @@ from inferref.ir.manifest import (
 from inferref.ir.module import ModuleRecord
 from inferref.ir.operator import AliasEffect, Effects, OperatorRecord, StorageMutation
 from inferref.ir.package import TracePackage
+from inferref.ir.paths import PathBoundaryError
 from inferref.ir.region import RegionRecord
 from inferref.ir.source import SourceFrame, SourceRecord
 from inferref.ir.storage import StorageRecord
@@ -80,6 +81,7 @@ __all__ = [
     "NoneValue",
     "OpaqueValue",
     "OperatorRecord",
+    "PathBoundaryError",
     "RegionRecord",
     "ScalarValue",
     "SourceFrame",

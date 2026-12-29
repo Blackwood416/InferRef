@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from inferref.errors import InferRefError
 
-class PathBoundaryError(ValueError):
+
+class PathBoundaryError(InferRefError, ValueError):
     """Raised when an artifact path escapes its configured root."""
 
 
