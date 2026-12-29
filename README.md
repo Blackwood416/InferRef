@@ -943,8 +943,8 @@ python -m pytest tests/docs -q                          # docs, skill, and repo 
 python -m pytest tests/core -m "slow and not cpp" -q    # slow core acceptance tests
 python -m pytest tests/core -m cpp -q                   # C++ pytest integration suites
 python -m pytest tests/core tests/agent/test_cpp_lut_benchmark.py -m cpp -q  # full CI C++ selection
-ruff check inferref tests scripts .circleci examples    # pinned in .[dev]
-mypy inferref scripts .circleci                           # pinned in .[dev]
+ruff check inferref tests scripts .circleci examples corpus  # pinned in .[dev]
+mypy inferref scripts .circleci corpus                       # pinned in .[dev]
 python .circleci/check_ci.py mypy-ratchet --max-suppressed 0
 cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release -DINFERREF_CPP_WERROR=ON
 cmake --build cpp/build --config Release

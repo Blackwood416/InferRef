@@ -37,7 +37,7 @@ def _write(path: Path, value: np.ndarray, dtype: str) -> tuple[Path, np.ndarray]
         rounded = bits + np.uint32(0x7FFF) + ((bits >> 16) & 1)
         payload = (rounded >> 16).astype("<u2").tobytes()
         shape = value.shape
-        stride = tuple(np.cumprod((1,) + shape[:0:-1], dtype=np.int64)[::-1])
+        stride = tuple(int(s) for s in np.cumprod((1,) + shape[:0:-1], dtype=np.int64)[::-1])
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(codec.encode(dtype="bfloat16", shape=shape, stride=stride, payload=payload))
         written = path

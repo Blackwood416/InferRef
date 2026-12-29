@@ -314,7 +314,7 @@ def _correlation_centered_signed_split(
     total = r_pos.size + r_neg.size
     if x_norm <= 1e-15 or total < 2:
         return None
-    y_mean = float(r_pos.sum() - r_neg.sum()) / total
+    y_mean = (float(r_pos.sum()) - float(r_neg.sum())) / total
     pos_c = r_pos - y_mean
     pos_norm = float(np.linalg.norm(pos_c.reshape(-1)))
     pos_c *= x_pos
@@ -968,7 +968,7 @@ def _detect_single_slice(
         dominant = int(np.argmax(counts))
         dominant_fraction = float(counts[dominant]) / max(1, total)
         clean_fraction = 1.0 - float(affected.size) / float(dim)
-        contiguous = bool(affected[-1] - affected[0] + 1 == affected.size)
+        contiguous = int(affected[-1]) - int(affected[0]) + 1 == affected.size
         score = (float(affected.size) / float(dim), -dominant_fraction, axis)
         evidence = {
             "axis": int(axis),
