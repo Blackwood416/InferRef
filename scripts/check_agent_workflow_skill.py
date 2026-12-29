@@ -274,16 +274,16 @@ def main(
 
     files = _scanned_files(repo)
     if files:
-        _check_cleanliness(files, errors)
+        _check_cleanliness(files, errors, repo=repo)
         mentions = _extract_mentions(files)
         resolved_metadata = metadata
         if resolved_metadata is None:
             try:
-                resolved_metadata = load_cli_metadata(REPO_ROOT)
+                resolved_metadata = load_cli_metadata(repo)
             except MetadataProbeError as exc:
                 errors.append(str(exc))
         if resolved_metadata is not None:
-            _check_commands(mentions, errors, metadata=resolved_metadata)
+            _check_commands(mentions, errors, metadata=resolved_metadata, repo=repo)
             _check_mcp_signatures(repo, errors, metadata=resolved_metadata)
 
     if errors:
@@ -379,21 +379,25 @@ def _scanned_files(repo: Path) -> list[Path]:
     return files
 
 
-def _check_cleanliness(files: list[Path], errors: list[str]) -> None:
+def _check_cleanliness(
+    files: list[Path],
+    errors: list[str],
+    repo: Path = REPO_ROOT,
+) -> None:
     for path in files:
         text = path.read_text(encoding="utf-8")
         for pattern, label in _PATH_PATTERNS:
             match = pattern.search(text)
             if match is not None:
                 errors.append(
-                    f"{_display(path)}: contains {label}: "
+                    f"{_display(path, repo)}: contains {label}: "
                     f"{match.group(0)!r}"
                 )
         for pattern in _CREDENTIAL_PATTERNS:
             match = pattern.search(text)
             if match is not None:
                 errors.append(
-                    f"{_display(path)}: contains credential-like value: "
+                    f"{_display(path, repo)}: contains credential-like value: "
                     f"{match.group(0)!r}"
                 )
 
@@ -435,11 +439,12 @@ def _check_commands(
     errors: list[str],
     *,
     metadata: CliMetadata | None = None,
+    repo: Path = REPO_ROOT,
 ) -> None:
     commands, tools, flags = mentions
     if metadata is None:
         try:
-            metadata = load_cli_metadata(REPO_ROOT)
+            metadata = load_cli_metadata(repo)
         except MetadataProbeError as exc:
             errors.append(str(exc))
             return

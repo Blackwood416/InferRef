@@ -524,3 +524,42 @@ def test_check_accepts_shorthand_mcp_parameters_in_cli_ref(
     )
     result = _run(repo, cli_metadata)
     assert result.returncode == 0, result.stderr
+
+
+def test_main_passes_resolved_repo_to_load_cli_metadata(
+    tmp_path: Path,
+    cli_metadata: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _valid_repo(tmp_path, MINIMAL_GUIDE)
+    probed: list[Path] = []
+
+    def _fake_load_cli_metadata(repo_root: Path = REPO_ROOT) -> object:
+        probed.append(repo_root)
+        return cli_metadata
+
+    monkeypatch.setattr(_CHECKER, "load_cli_metadata", _fake_load_cli_metadata)
+    result = _run(repo, metadata=None)
+    assert result.returncode == 0, result.stderr
+    assert probed == [repo.resolve()]
+
+
+def test_cleanliness_errors_format_paths_relative_to_repo(
+    tmp_path: Path, cli_metadata: object
+) -> None:
+    repo = _valid_repo(
+        tmp_path,
+        MINIMAL_GUIDE
+        + "\n```text\nE:\\RiderProjects\\private\napi_key = sk-abcdefghijklmnopqrstuvwx\n```\n",
+    )
+    result = _run(repo, cli_metadata)
+    assert result.returncode == 1
+    assert (
+        "ERROR: docs/AGENT_WORKFLOW.md: contains author machine path:"
+        in result.stderr
+    )
+    assert (
+        "ERROR: docs/AGENT_WORKFLOW.md: contains credential-like value:"
+        in result.stderr
+    )
+    assert str(repo) not in result.stderr
