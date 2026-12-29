@@ -1290,17 +1290,36 @@ def _add_json(
     if allow_summary:
         group = parser.add_mutually_exclusive_group()
         group.add_argument(
-            "--json", action="store_true", help="emit machine-readable JSON (SPEC §42)"
+            "--json", action="store_true", help="emit machine-readable JSON output"
         )
         group.add_argument(
             "--json-summary",
             action="store_true",
-            help="emit compact agent summary JSON (SPEC §9)",
+            help="emit compact agent summary JSON",
         )
     else:
         parser.add_argument(
-            "--json", action="store_true", help="emit machine-readable JSON (SPEC §42)"
+            "--json", action="store_true", help="emit machine-readable JSON output"
         )
+
+
+def _add_layout_options(
+    parser: argparse.ArgumentParser,
+    *,
+    ignore_help: str = "do not report stride/storage-offset differences",
+    strict_help: str = "treat stride/storage-offset differences as failures",
+) -> None:
+    layout_group = parser.add_mutually_exclusive_group()
+    layout_group.add_argument(
+        "--ignore-stride",
+        action="store_true",
+        help=ignore_help,
+    )
+    layout_group.add_argument(
+        "--strict-layout",
+        action="store_true",
+        help=strict_help,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1312,7 +1331,10 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--version", action="version", version=f"inferref {INFERREF_VERSION}"
+        "--version",
+        action="version",
+        version=f"inferref {INFERREF_VERSION}",
+        help="show program version and exit",
     )
     sub = parser.add_subparsers(dest="command", metavar="<command>")
 
@@ -1379,7 +1401,7 @@ def build_parser() -> argparse.ArgumentParser:
             "all",
             "full",
         ],
-        help="tensor capture policy (SPEC §14)",
+        help="tensor payload capture policy (default: metadata)",
     )
     p.add_argument(
         "--device",
@@ -1402,17 +1424,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--semantic-analysis",
         action="store_true",
         help=(
-            "detect semantic regions after tracing (SPEC §17); off by default so "
+            "detect semantic regions after tracing; off by default so "
             "physical tracing stays usable without it"
         ),
     )
     p.add_argument(
         "--embed-source-text",
         action="store_true",
-        help="embed source lines in the trace (off by default; SPEC §58)",
+        help="embed source code lines in the trace package (off by default)",
     )
     p.add_argument(
-        "--path-mode", default="relative", choices=["absolute", "relative", "redacted"]
+        "--path-mode",
+        default="relative",
+        choices=["absolute", "relative", "redacted"],
+        help="how to record source file paths in the trace (default: relative)",
     )
     p.add_argument(
         "--model-name", default="unknown", help="model name for the manifest"
@@ -1443,7 +1468,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_analyze)
 
     # validate
-    p = sub.add_parser("validate", help="check Trace IR invariants (IR §48)")
+    p = sub.add_parser(
+        "validate", help="validate Trace IR package structure and invariants"
+    )
     p.add_argument("trace", help="trace package directory")
     _add_json(p)
     p.set_defaults(func=cmd_validate)
@@ -1457,27 +1484,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--first-failure",
         action="store_true",
-        help="stop at the earliest divergence (SPEC §30)",
+        help="stop at the earliest divergence (default: off, compares all outputs)",
     )
     p.add_argument("--comparator", help="comparator ID (default: tensor/numeric/v1)")
     p.add_argument(
         "--comparison-config",
-        help="JSON string or file path for comparator configuration (SPEC §8.3)",
+        help="JSON string or file path for comparator configuration",
     )
     p.add_argument("--atol", type=float, help="absolute tolerance override")
     p.add_argument("--rtol", type=float, help="relative tolerance override")
-    p.add_argument("--tolerance", help="JSON file with per-dtype tolerances (SPEC §27)")
     p.add_argument(
-        "--ignore-stride",
-        action="store_true",
-        help="do not report stride/storage-offset differences at all",
+        "--tolerance", help="JSON file specifying per-dtype numerical tolerances"
     )
-    p.add_argument(
-        "--strict-layout",
-        action="store_true",
-        help=(
+    _add_layout_options(
+        p,
+        ignore_help="do not report stride/storage-offset differences at all",
+        strict_help=(
             "treat stride/storage-offset differences as failures; off by default "
-            "because a fused engine need not reproduce the reference layout (SPEC §20)"
+            "because a fused engine need not reproduce the reference layout"
         ),
     )
     p.add_argument(
@@ -1488,12 +1512,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # testcase
     p = sub.add_parser("testcase", help="extract and deduplicate testcases")
+    p.set_defaults(_group_parser=p)
     tsub = p.add_subparsers(dest="testcase_command", metavar="<subcommand>")
 
     q = tsub.add_parser("extract", help="extract a standalone testcase")
     q.add_argument("trace", help="trace package directory")
-    q.add_argument("--op", type=int, help="operator id to extract")
-    q.add_argument("--region", help="region name or id to extract")
+    selection = q.add_mutually_exclusive_group()
+    selection.add_argument("--op", type=int, help="operator id to extract")
+    selection.add_argument("--region", help="region name or id to extract")
     q.add_argument("-o", "--output", required=True, help="output testcase directory")
     q.add_argument(
         "--name", help="testcase name (defaults to the operator/region name)"
@@ -1520,7 +1546,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.set_defaults(func=cmd_testcase_extract)
 
     q = tsub.add_parser(
-        "dedup", help="group operators into unique signatures (SPEC §24)"
+        "dedup", help="group operators by unique input/output signatures"
     )
     q.add_argument("trace", help="trace package directory")
     q.add_argument("--operator", help="restrict to one canonical operator name")
@@ -1533,6 +1559,7 @@ def build_parser() -> argparse.ArgumentParser:
         "contract",
         help="inspect executable contracts and validate contract files",
     )
+    p.set_defaults(_group_parser=p)
     csub = p.add_subparsers(dest="contract_command", metavar="<subcommand>")
 
     q = csub.add_parser(
@@ -1558,6 +1585,7 @@ def build_parser() -> argparse.ArgumentParser:
         "comparator",
         help="inspect comparison plugins and registry",
     )
+    p.set_defaults(_group_parser=p)
     csub = p.add_subparsers(dest="comparator_command", metavar="<subcommand>")
 
     q = csub.add_parser(
@@ -1575,6 +1603,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "adapter", help="scaffold engine adapter projects from testcases"
     )
+    p.set_defaults(_group_parser=p)
     asub = p.add_subparsers(dest="adapter_command", metavar="<subcommand>")
 
     q = asub.add_parser(
@@ -1607,6 +1636,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # region
     p = sub.add_parser("region", help="create and list reference regions")
+    p.set_defaults(_group_parser=p)
     rsub = p.add_subparsers(dest="region_command", metavar="<subcommand>")
 
     q = rsub.add_parser("list", help="list regions")
@@ -1614,14 +1644,14 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument(
         "--details",
         action="store_true",
-        help="show detailed boundary and reproducibility metrics (SPEC §10.1)",
+        help="show detailed boundary and reproducibility metrics",
     )
     _add_json(q)
     q.set_defaults(func=cmd_region_list)
 
     q = rsub.add_parser(
         "recommend",
-        help="score and rank regions deterministically for engine extraction (SPEC §10.3)",
+        help="score and rank regions deterministically for engine extraction",
     )
     q.add_argument("trace", help="trace package directory")
     q.add_argument("--top", type=int, help="show at most this many recommendations")
@@ -1639,7 +1669,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--module", help="create from a module boundary")
     q.add_argument("--source-function", help="create from a source function boundary")
     q.add_argument("--semantic", help="semantic label, e.g. RoPE")
-    q.add_argument("--engine-op", help="engine kernel this region maps to (SPEC §20)")
+    q.add_argument("--engine-op", help="engine kernel name this region maps to")
     _add_json(q)
     q.set_defaults(func=cmd_region_create)
 
@@ -1651,7 +1681,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     q = rsub.add_parser(
         "detect",
-        help="detect semantic regions automatically (SPEC §17)",
+        help="detect semantic regions automatically",
         description=(
             "Recognise Linear / RMSNorm / RoPE / Attention and friends from the "
             "module hierarchy and source functions already recorded in the trace, "
@@ -1669,7 +1699,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=CONFIDENCE_FLOOR,
         help=(
-            "drop detections below this confidence (IR §32: 1.0 deterministic, "
+            "drop detections below this confidence (1.0 deterministic, "
             "0.90-0.99 very strong, 0.70-0.89 likely)"
         ),
     )
@@ -1694,6 +1724,7 @@ def build_parser() -> argparse.ArgumentParser:
         "agent",
         help="stable JSON workflow for coding agents and MCP hosts",
     )
+    p.set_defaults(_group_parser=p)
     asub = p.add_subparsers(dest="agent_command", metavar="<subcommand>")
 
     q = asub.add_parser(
@@ -1851,68 +1882,90 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # Agent alignment subcommands
-    from inferref.cli.align import register_align_subparsers
+    from inferref.cli.align import (
+        add_align_init_arguments,
+        add_align_narrow_arguments,
+        add_align_note_arguments,
+        add_align_plan_arguments,
+        add_align_report_arguments,
+        add_align_run_arguments,
+        add_align_status_arguments,
+        add_align_summary_arguments,
+        register_align_subparsers,
+    )
 
-    register_align_subparsers(asub, name="alignment")
-    register_align_subparsers(asub, name="align")
+    register_align_subparsers(asub, name="align", aliases=("alignment",))
 
-    for op_name, fn in [
-        ("alignment_init", cmd_agent_alignment_init),
-        ("alignment_plan", cmd_agent_alignment_plan),
-        ("alignment_run", cmd_agent_alignment_run),
-        ("alignment_status", cmd_agent_alignment_status),
-        ("alignment_summary", cmd_agent_alignment_summary),
-        ("alignment_narrow", cmd_agent_alignment_narrow),
-        ("alignment_note", cmd_agent_alignment_note),
-        ("alignment_report", cmd_agent_alignment_report),
-    ]:
-        q = asub.add_parser(op_name, help=f"agent {op_name} operation")
-        if "init" in op_name:
-            q.add_argument("trace", help="trace path")
-            q.add_argument("adapter", help="adapter path")
-            q.add_argument("--dir", help="session directory")
-            q.add_argument("--name", help="session name")
-            q.add_argument("--force", action="store_true")
-        elif "plan" in op_name:
-            q.add_argument("session", nargs="?", help="session directory")
-            q.add_argument("--trace", help="trace path")
-            q.add_argument("--adapter", help="adapter path")
-        elif "run" in op_name:
-            q.add_argument("session", nargs="?", help="session directory")
-            q.add_argument("--adapter", required=True, help="adapter path")
-            q.add_argument("--limit", type=int, default=1)
-            q.add_argument("--boundary", action="append")
-            q.add_argument("--continue-on-fail", action="store_true")
-            q.add_argument("--engine-revision")
-            q.add_argument("--testcase", help="external testcase path")
-            q.add_argument("--fixture-kind", default=None)
-            q.add_argument("--fixture-tag", action="append")
-            q.add_argument("--comparator")
-            q.add_argument("--atol", type=float)
-            q.add_argument("--rtol", type=float)
-            q.add_argument("--ignore-stride", action="store_true")
-            q.add_argument("--strict-layout", action="store_true")
-        elif "note" in op_name:
-            q.add_argument("session", nargs="?", help="session directory")
-            q.add_argument("boundary", help="boundary ID")
-            q.add_argument("category", help="category")
-            q.add_argument("text", help="text")
-            q.add_argument("--duration-minutes", type=float)
-            q.add_argument("--milestone")
-            q.add_argument("--target")
-            q.add_argument("--author", default="agent")
-        else:
-            q.add_argument("session", nargs="?", help="session directory")
-            if "narrow" in op_name:
-                q.add_argument("--boundary", help="boundary ID")
-            elif "report" in op_name:
-                q.add_argument("--output", help="markdown output")
-                q.add_argument("--json-sidecar", help="sidecar output")
-        _add_json(q)
-        q.set_defaults(func=fn)
+    # Legacy flat agent alignment_* aliases (hidden from primary agent --help)
+    q = asub.add_parser(
+        "alignment_init",
+        description="Deprecated alias for 'inferref agent align init' (agent envelope).",
+    )
+    add_align_init_arguments(q, include_scenario=False, include_json=False)
+    _add_json(q)
+    q.set_defaults(func=cmd_agent_alignment_init)
+
+    q = asub.add_parser(
+        "alignment_plan",
+        description="Deprecated alias for 'inferref agent align plan' (agent envelope).",
+    )
+    add_align_plan_arguments(q, include_json=False)
+    _add_json(q)
+    q.set_defaults(func=cmd_agent_alignment_plan)
+
+    q = asub.add_parser(
+        "alignment_run",
+        description="Deprecated alias for 'inferref agent align run' (agent envelope).",
+    )
+    add_align_run_arguments(
+        q, require_adapter=True, include_subject=False, include_json=False
+    )
+    _add_json(q)
+    q.set_defaults(func=cmd_agent_alignment_run)
+
+    q = asub.add_parser(
+        "alignment_status",
+        description="Deprecated alias for 'inferref agent align status' (agent envelope).",
+    )
+    add_align_status_arguments(q, include_json=False)
+    _add_json(q)
+    q.set_defaults(func=cmd_agent_alignment_status)
+
+    q = asub.add_parser(
+        "alignment_summary",
+        description="Deprecated alias for 'inferref agent align summary' (agent envelope).",
+    )
+    add_align_summary_arguments(q, include_json=False)
+    _add_json(q)
+    q.set_defaults(func=cmd_agent_alignment_summary)
+
+    q = asub.add_parser(
+        "alignment_narrow",
+        description="Deprecated alias for 'inferref agent align narrow' (agent envelope).",
+    )
+    add_align_narrow_arguments(q, include_json=False)
+    _add_json(q)
+    q.set_defaults(func=cmd_agent_alignment_narrow)
+
+    q = asub.add_parser(
+        "alignment_note",
+        description="Deprecated alias for 'inferref agent align note' (agent envelope).",
+    )
+    add_align_note_arguments(q, default_author="agent", include_json=False)
+    _add_json(q)
+    q.set_defaults(func=cmd_agent_alignment_note)
+
+    q = asub.add_parser(
+        "alignment_report",
+        description="Deprecated alias for 'inferref agent align report' (agent envelope).",
+    )
+    add_align_report_arguments(q, include_json=False)
+    _add_json(q)
+    q.set_defaults(func=cmd_agent_alignment_report)
 
     # suite
     p = sub.add_parser("suite", help="validate and run testcase suites")
+    p.set_defaults(_group_parser=p)
     ssub = p.add_subparsers(dest="suite_command", metavar="<subcommand>")
     q = ssub.add_parser(
         "validate", help="validate a suite and all referenced testcases"
@@ -1950,21 +2003,12 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--comparator", help="comparator plugin ID override")
     q.add_argument(
         "--comparison-config",
-        help="JSON string or file path for comparator configuration (SPEC §8.3)",
+        help="JSON string or file path for comparator configuration",
     )
     q.add_argument("--tolerance", help="JSON file with per-dtype tolerances")
     q.add_argument("--atol", type=float, help="absolute tolerance override")
     q.add_argument("--rtol", type=float, help="relative tolerance override")
-    q.add_argument(
-        "--ignore-stride",
-        action="store_true",
-        help="do not report stride/storage-offset differences",
-    )
-    q.add_argument(
-        "--strict-layout",
-        action="store_true",
-        help="treat stride/storage-offset differences as failures",
-    )
+    _add_layout_options(q)
     _add_json(q, allow_summary=True)
     q.set_defaults(func=cmd_suite_run)
 
@@ -1979,6 +2023,7 @@ def build_parser() -> argparse.ArgumentParser:
         "scenario",
         help="validate and run ordered chains of testcases with state binding",
     )
+    p.set_defaults(_group_parser=p)
     ssub = p.add_subparsers(dest="scenario_command", metavar="<subcommand>")
     q = ssub.add_parser(
         "validate",
@@ -2024,32 +2069,23 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--comparator", help="comparator plugin ID override")
     q.add_argument(
         "--comparison-config",
-        help="JSON string or file path for comparator configuration (SPEC §8.3)",
+        help="JSON string or file path for comparator configuration",
     )
     q.add_argument("--tolerance", help="JSON file with per-dtype tolerances")
     q.add_argument("--atol", type=float, help="absolute tolerance override")
     q.add_argument("--rtol", type=float, help="relative tolerance override")
-    q.add_argument(
-        "--ignore-stride",
-        action="store_true",
-        help="do not report stride/storage-offset differences",
-    )
-    q.add_argument(
-        "--strict-layout",
-        action="store_true",
-        help="treat stride/storage-offset differences as failures",
-    )
+    _add_layout_options(q)
     q.add_argument(
         "--all-failures",
         dest="first_failure",
         action="store_false",
-        help="compare all outputs instead of stopping at the first failure",
+        help="compare all outputs instead of stopping at the first failure (default: off, early stop enabled)",
     )
     q.add_argument(
         "--first-failure",
         dest="first_failure",
         action="store_true",
-        help="stop at the earliest divergence (default)",
+        help="stop at the earliest divergence (default: on)",
     )
     q.set_defaults(first_failure=True)
     _add_json(q, allow_summary=True)
@@ -2060,11 +2096,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("trace", help="trace package directory")
     p.add_argument("-o", "--output", help="write to this file instead of stdout")
     p.set_defaults(func=cmd_export)
-    # align
-    from inferref.cli.align import register_align_subparsers
 
-    register_align_subparsers(sub, name="align")
-    register_align_subparsers(sub, name="alignment")
+    # align
+    register_align_subparsers(sub, name="align", aliases=("alignment",))
 
     return parser
 
@@ -2073,31 +2107,22 @@ def _add_agent_compare_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--comparator", help="comparator plugin ID override")
     parser.add_argument(
         "--comparison-config",
-        help="JSON string or file path for comparator configuration (SPEC §8.3)",
+        help="JSON string or file path for comparator configuration",
     )
     parser.add_argument("--atol", type=float, help="absolute tolerance override")
     parser.add_argument("--rtol", type=float, help="relative tolerance override")
-    parser.add_argument(
-        "--ignore-stride",
-        action="store_true",
-        help="do not report stride/storage-offset differences",
-    )
-    parser.add_argument(
-        "--strict-layout",
-        action="store_true",
-        help="treat stride/storage-offset differences as failures",
-    )
+    _add_layout_options(parser)
     parser.add_argument(
         "--all-failures",
         dest="first_failure",
         action="store_false",
-        help="compare all outputs instead of stopping at the first failure",
+        help="compare all outputs instead of stopping at the first failure (default: off, early stop enabled)",
     )
     parser.add_argument(
         "--first-failure",
         dest="first_failure",
         action="store_true",
-        help="stop at the earliest divergence (default)",
+        help="stop at the earliest divergence (default: on)",
     )
     parser.set_defaults(first_failure=True)
 
@@ -2117,8 +2142,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if not getattr(args, "func", None):
-        # A bare group like `inferref testcase` — show the top-level help.
-        parser.print_help()
+        # A bare group like `inferref testcase` — show that group's help.
+        target_parser = getattr(args, "_group_parser", parser)
+        target_parser.print_help()
         return EXIT_USAGE
 
     try:
