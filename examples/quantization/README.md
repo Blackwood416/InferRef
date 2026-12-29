@@ -1,4 +1,4 @@
-# Explicit affine INT8 Linear (unreleased)
+# Explicit affine INT8 Linear
 
 This torch-free example validates an engine against the **same quantized codes
 and parameters** as the reference. It does not measure quantization loss versus
@@ -58,8 +58,10 @@ testcase tree digest and evidence provenance.
   The standalone reference API separately supports optional float32 bias.
 - Trace writers must explicitly select `Manifest(format_version="1.0")`.
   Testcase extraction automatically chooses 0.4 when quantization is present.
-  Old Python/C++ readers reject these artifact versions. C++ quantized testcase
-  execution and automatic Torch qint8 capture are not implemented.
+  Old Python/C++ readers reject these artifact versions. The C++ testcase
+  loader (`cpp/include/inferref/testcase.hpp`) accepts format `0.4`, loads
+  quantization metadata/parameters via `LoadQuantization`, and exposes
+  `DequantizeInputToFloat32`; automatic Torch qint8 capture is not implemented.
 - The adapter declares versioned features
   `quantization/affine-int8/v1/per_tensor`, `/per_axis`, and `/per_group`.
   Plain int8 support or absent capability declarations are insufficient.
@@ -81,8 +83,9 @@ Both variants produce `[[9.5, 10.0]]` in float16. The six weight codes occupy
 three payload bytes (tensor format 2). W4A16 accumulates in float32, then rounds
 to float16; it does not imply hardware INT4 execution. Use the same injected-bug
 and Alignment commands with the INT4 paths/adapter. Existing INT8-only adapters
-remain unsupported. The C++ tensor reader can decode packed payloads, but the
-C++ testcase runner still rejects quantized testcase version 0.4.
+remain unsupported. The C++ tensor reader decodes packed payloads, and
+`Testcase::Load` supports quantized testcase format `0.4` with
+`DequantizeInputToFloat32`.
 
 ## NF4 with explicit codebook and block scales
 

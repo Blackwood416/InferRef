@@ -148,8 +148,8 @@ and publish the GitHub Release. Releasing a new version is a separate operation
 from merging these QA fixes. The workflow is not retroactively triggered for
 the already published v0.10.0 release.
 
-For the 0.15.1 release, tag `v0.15.1` is created only after branch CI and the
-release decision. Qualification for 0.15.1 includes the C++ sparse MoE
+For the published 0.15.1 release, tag `v0.15.1` was created after branch CI
+and the release decision. Qualification for 0.15.1 included the C++ sparse MoE
 expert-slice dequantization selftests (all MLX affine and microscaling
 schemes, bit-exact parity, negative cases), additive MLX capability probing
 and hierarchical `nvfp4` `global_scale` fail-closed tests, Python 3.11
