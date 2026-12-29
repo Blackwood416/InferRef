@@ -20,14 +20,28 @@
 
 namespace inferref
 {
+
+#ifndef INFERREF_ERROR_DEFINED
+#define INFERREF_ERROR_DEFINED
+// Base exception class for all InferRef C++ SDK errors.
+class Error : public std::runtime_error
+{
+public:
+    explicit Error(const std::string &what) : std::runtime_error(what) {}
+};
+#endif // INFERREF_ERROR_DEFINED
+
 namespace json
 {
 
 struct Value;
 
+// JSON object container mapping string keys to parsed values.
 using Object = std::map<std::string, Value>;
+// JSON array container storing ordered parsed values.
 using Array = std::vector<Value>;
 
+// Discriminator for the active JSON value kind held by json::Value.
 enum class Type
 {
     kNull,
@@ -38,6 +52,7 @@ enum class Type
     kObject,
 };
 
+// Tagged union-like representation of one parsed JSON value.
 struct Value
 {
     Type type = Type::kNull;
@@ -58,10 +73,11 @@ struct Value
     const Value &At(const std::string &key) const { return object.at(key); }
 };
 
-class ParseError : public std::runtime_error
+// Exception thrown when JSON parsing or typed JSON extraction fails.
+class ParseError : public inferref::Error
 {
 public:
-    explicit ParseError(const std::string &message) : std::runtime_error(message) {}
+    explicit ParseError(const std::string &message) : inferref::Error(message) {}
 };
 
 // Parse one JSON document.  Throws json::ParseError on malformed input.
@@ -391,12 +407,14 @@ private:
 
 } // namespace detail
 
+// Parse one JSON document.  Throws json::ParseError on malformed input.
 inline Value Parse(const std::string &text)
 {
     detail::Parser parser(text);
     return parser.ParseDocument();
 }
 
+// Reads a JSON string array, returning its elements in order.
 inline std::vector<std::string> StringArray(const Value &value, const std::string &context)
 {
     std::vector<std::string> result;
@@ -412,6 +430,7 @@ inline std::vector<std::string> StringArray(const Value &value, const std::strin
     return result;
 }
 
+// Locates the testcase executable-contract list from top-level or requirements.
 inline std::vector<std::string> DeclaredContracts(const Value &root)
 {
     if (root.IsObject() && root.Has("contracts"))

@@ -63,26 +63,33 @@ using DebugInvokeEx = std::function<std::map<std::string, inferref::IRTensor>(
     const std::string &region_name,
     const std::map<std::string, inferref::IRTensor> &inputs)>;
 
-// RunBridge exit codes.
+// RunBridge exit code indicating success.
 inline constexpr int kBridgeOk = 0;
+// RunBridge exit code indicating a runtime, I/O, or validation error.
 inline constexpr int kBridgeError = 1;
+// RunBridge exit code indicating invalid CLI arguments or usage.
 inline constexpr int kBridgeUsage = 2;
+// RunBridge exit code indicating the testcase declares no dispatchable region.
 inline constexpr int kBridgeMissingRegion = 3;
+// RunBridge exit code indicating a quantized testcase was passed to legacy DebugInvoke.
 inline constexpr int kBridgeUnsupportedQuantization = 4;
 
-// Batch manifest wire format (InferRef 0.12 section 7.3).
+// Batch manifest wire format identifier (InferRef 0.12 section 7.3).
 inline constexpr const char *kBatchFormat = "inferref-batch";
+// Supported batch manifest schema version.
 inline constexpr const char *kBatchFormatVersion = "1.0";
 
-// RunBridgeBatch writes this file next to the manifest it consumed.
+// Format identifier written by RunBridgeBatch into batch-results.json.
 inline constexpr const char *kBatchResultsFormat = "inferref-batch-results";
+// Output filename written by RunBridgeBatch alongside the input batch manifest.
 inline constexpr const char *kBatchResultsFileName = "batch-results.json";
 
-class BatchManifestError : public std::runtime_error
+// Exception thrown when a batch manifest cannot be read or fails validation.
+class BatchManifestError : public Error
 {
 public:
     explicit BatchManifestError(const std::string &what)
-        : std::runtime_error(what)
+        : Error(what)
     {
     }
 };

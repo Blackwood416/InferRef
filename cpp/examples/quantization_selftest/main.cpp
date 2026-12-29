@@ -4672,21 +4672,6 @@ void TestMlxExpertSliceFailClosed()
               "baseline expert slice succeeds");
     }
 
-    auto expect_out_of_range = [&](const std::string &what, auto &&fn) {
-        bool rejected = false;
-        try
-        {
-            (void)fn();
-        }
-        catch (const std::out_of_range &)
-        {
-            rejected = true;
-        }
-        catch (...)
-        {
-        }
-        Check(rejected, what);
-    };
     auto expect_quantization_error = [&](const std::string &what, auto &&fn) {
         bool rejected = false;
         try
@@ -4703,14 +4688,14 @@ void TestMlxExpertSliceFailClosed()
         Check(rejected, what);
     };
 
-    expect_out_of_range("negative expert_idx throws std::out_of_range", [&] {
+    expect_quantization_error("negative expert_idx throws QuantizationError", [&] {
         return inferref::DequantizeExpertSliceToFloat32(weight, spec, -1, params);
     });
-    expect_out_of_range("expert_idx == E throws std::out_of_range", [&] {
+    expect_quantization_error("expert_idx == E throws QuantizationError", [&] {
         return inferref::DequantizeExpertSliceToFloat32(
             weight, spec, experts, params);
     });
-    expect_out_of_range("expert_idx > E throws std::out_of_range", [&] {
+    expect_quantization_error("expert_idx > E throws QuantizationError", [&] {
         return inferref::DequantizeExpertSliceToFloat32(
             weight, spec, experts + 1, params);
     });

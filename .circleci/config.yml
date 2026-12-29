@@ -652,8 +652,8 @@ jobs:
                 count=$((count + 1))
               done
             done
-            if [ "${count}" -ne 14 ]; then
-              echo "Expected 14 standalone header checks (7 headers x 2 standards), ran ${count}" >&2
+            if [ "${count}" -ne 16 ]; then
+              echo "Expected 16 standalone header checks (8 headers x 2 standards), ran ${count}" >&2
               exit 1
             fi
       - run:
@@ -663,7 +663,7 @@ jobs:
             TMPDIR="$(mktemp -d)"
             trap 'rm -rf "${TMPDIR}"' EXIT
             cmake --install cpp/build --prefix "${TMPDIR}/install"
-            for header in bridge.hpp compare.hpp irtensor.hpp json.hpp kv_contract.hpp quantization.hpp testcase.hpp; do
+            for header in bridge.hpp compare.hpp inferref.hpp irtensor.hpp json.hpp kv_contract.hpp quantization.hpp testcase.hpp; do
               test -f "${TMPDIR}/install/include/inferref/${header}"
             done
             mkdir -p "${TMPDIR}/consumer"
@@ -803,7 +803,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) {
                 throw "cmake --install failed"
             }
-            $Headers = @("bridge.hpp", "compare.hpp", "irtensor.hpp", "json.hpp", "kv_contract.hpp", "quantization.hpp", "testcase.hpp")
+            $Headers = @("bridge.hpp", "compare.hpp", "inferref.hpp", "irtensor.hpp", "json.hpp", "kv_contract.hpp", "quantization.hpp", "testcase.hpp")
             foreach ($Header in $Headers) {
                 $Installed = Join-Path $Install "include\inferref\$Header"
                 if (-not (Test-Path -LiteralPath $Installed)) {

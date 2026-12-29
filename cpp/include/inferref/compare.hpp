@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,8 @@ struct Tolerance
         case DataType::kFloat32: return {1e-5, 1e-5};
         case DataType::kFloat16: return {2e-3, 2e-3};
         case DataType::kBFloat16: return {1.6e-2, 1.6e-2};
+        case DataType::kComplex64: return {1e-5, 1e-5};
+        case DataType::kComplex128: return {1e-9, 1e-9};
         // Native FP8 is exact by default; no implicit quantization-error budget.
         case DataType::kFloat8E4M3FN:
         case DataType::kFloat8E5M2:
@@ -78,6 +81,7 @@ struct Metrics
     double first_mismatch_actual = 0.0;
 };
 
+// Combined layout diff, numerical metrics, pass/fail verdict, and diagnostic text.
 struct ComparisonResult
 {
     LayoutDiff layout;
@@ -86,6 +90,7 @@ struct ComparisonResult
     std::string message;
 };
 
+// Compare metadata (dtype, shape, stride, storage_offset) of two tensors.
 inline LayoutDiff DiffLayout(const IRTensor &reference, const IRTensor &actual)
 {
     LayoutDiff diff;
@@ -447,8 +452,24 @@ inline Metrics ComputeMetricsStreaming(const IRTensor &reference,
     }
 }
 
+inline std::string IndexString(const std::vector<std::int64_t> &index)
+{
+    std::string out = "[";
+    for (std::size_t i = 0; i < index.size(); ++i)
+    {
+        if (i != 0)
+        {
+            out += ", ";
+        }
+        out += std::to_string(index[i]);
+    }
+    return out + "]";
+}
+
 } // namespace detail
 
+// Compute SPEC §27 numerical comparison metrics for two float32 value buffers.
+// Throws IRTensorError if `reference.size() != actual.size()`.
 inline Metrics ComputeMetrics(const std::vector<float> &reference,
                               const std::vector<float> &actual,
                               const std::vector<std::int64_t> &shape,
@@ -456,10 +477,10 @@ inline Metrics ComputeMetrics(const std::vector<float> &reference,
 {
     if (reference.size() != actual.size())
     {
-        Metrics metrics;
-        metrics.element_count = static_cast<std::int64_t>(reference.size());
-        metrics.mismatch_count = metrics.element_count;
-        return metrics;
+        throw IRTensorError("vector size mismatch: reference has " +
+                            std::to_string(reference.size()) +
+                            " elements, actual has " +
+                            std::to_string(actual.size()));
     }
 
     detail::MetricAccumulator acc(reference.size(), tolerance);
@@ -470,10 +491,11 @@ inline Metrics ComputeMetrics(const std::vector<float> &reference,
     return acc.Finalize(shape);
 }
 
-// Compare two tensors. Layout differences are reported but, matching the
-// Python comparator's default, do not by themselves fail: a fused engine is
-// not required to reproduce the reference layout (SPEC §20).
+// Compare two tensors using an explicit `tolerance`. Layout differences are
+// reported but, matching the Python comparator's default, do not by themselves
+// fail unless `strict_layout` is true (SPEC §20).
 inline ComparisonResult CompareTensors(const IRTensor &reference, const IRTensor &actual,
+                                       const Tolerance &tolerance,
                                        bool strict_layout = false)
 {
     ComparisonResult result;
@@ -482,11 +504,19 @@ inline ComparisonResult CompareTensors(const IRTensor &reference, const IRTensor
     if (!result.layout.Comparable())
     {
         result.passed = false;
-        result.message = "shape or dtype mismatch";
+        const char *kind =
+            (result.layout.dtype_mismatch && result.layout.shape_mismatch)
+                ? "dtype and shape mismatch"
+                : (result.layout.dtype_mismatch ? "dtype mismatch" : "shape mismatch");
+        std::ostringstream oss;
+        oss << kind << ": expected dtype=" << DataTypeName(reference.dtype)
+            << " shape=" << reference.ShapeString()
+            << ", actual dtype=" << DataTypeName(actual.dtype)
+            << " shape=" << actual.ShapeString();
+        result.message = oss.str();
         return result;
     }
 
-    const Tolerance tolerance = Tolerance::ForDataType(reference.dtype);
     result.metrics = detail::ComputeMetricsStreaming(reference, actual, tolerance);
 
     const bool values_ok = result.metrics.mismatch_count == 0;
@@ -500,9 +530,33 @@ inline ComparisonResult CompareTensors(const IRTensor &reference, const IRTensor
     }
     else if (!values_ok)
     {
-        result.message = "value mismatch";
+        std::ostringstream oss;
+        oss << "value mismatch (dtype=" << DataTypeName(reference.dtype)
+            << ", shape=" << reference.ShapeString()
+            << "): " << result.metrics.mismatch_count << "/"
+            << result.metrics.element_count << " elements exceed tolerance"
+            << " (max_abs_error=" << result.metrics.max_abs_error << ")";
+        if (result.metrics.has_first_mismatch)
+        {
+            oss << "; first mismatch at index "
+                << detail::IndexString(result.metrics.first_mismatch_index)
+                << ": expected=" << result.metrics.first_mismatch_reference
+                << ", actual=" << result.metrics.first_mismatch_actual;
+        }
+        result.message = oss.str();
     }
     return result;
+}
+
+// Compare two tensors using the default per-dtype tolerance for `reference.dtype`.
+// Layout differences are reported but, matching the Python comparator's default,
+// do not by themselves fail: a fused engine is not required to reproduce the
+// reference layout (SPEC §20).
+inline ComparisonResult CompareTensors(const IRTensor &reference, const IRTensor &actual,
+                                       bool strict_layout = false)
+{
+    return CompareTensors(reference, actual, Tolerance::ForDataType(reference.dtype),
+                          strict_layout);
 }
 
 } // namespace inferref

@@ -31,7 +31,7 @@
 // Usage:
 //
 //     auto t = inferref::ReadIRTensor("q_embed.irtensor");
-//     std::span<const float> values = t.AsFloat32();
+//     std::vector<float> values = t.AsFloat32();
 
 #ifndef INFERREF_IRTENSOR_HPP
 #define INFERREF_IRTENSOR_HPP
@@ -44,10 +44,28 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace inferref
 {
+
+#ifndef INFERREF_ERROR_DEFINED
+#define INFERREF_ERROR_DEFINED
+// Base exception class for all InferRef C++ SDK errors.
+class Error : public std::runtime_error
+{
+public:
+    explicit Error(const std::string &what) : std::runtime_error(what) {}
+};
+#endif // INFERREF_ERROR_DEFINED
+
+// Exception thrown for invalid .irtensor headers, payloads, dtypes, or I/O.
+class IRTensorError : public Error
+{
+public:
+    explicit IRTensorError(const std::string &what) : Error(what) {}
+};
 
 // Stable dtype codes, frozen at format version 0.1.
 // Mirrors inferref/ir/dtypes.py — never renumber, only append.
@@ -77,6 +95,7 @@ enum class DataType : std::uint16_t
     kUInt2 = 21,
 };
 
+// Return the canonical lowercase name string for `dtype` (or "invalid").
 inline const char *DataTypeName(DataType dtype)
 {
     switch (dtype)
@@ -106,6 +125,8 @@ inline const char *DataTypeName(DataType dtype)
     }
 }
 
+// Return the byte width of one element for byte-addressable dtypes, or 0 for
+// sub-byte packed and invalid dtypes.
 inline std::size_t DataTypeSize(DataType dtype)
 {
     switch (dtype)
@@ -134,9 +155,12 @@ inline std::size_t DataTypeSize(DataType dtype)
 // flags bit 0: payload is in canonical logical contiguous order (IR §20).
 inline constexpr std::uint32_t kFlagCanonicalContiguous = 1u << 0;
 
+// Format version for standard byte-aligned .irtensor payloads.
 inline constexpr std::uint16_t kTensorFormatVersion = 1;
+// Format version for sub-byte packed (int4/uint4/int2/uint2) .irtensor payloads.
 inline constexpr std::uint16_t kPackedTensorFormatVersion = 2;
 
+// Return true when `dtype` uses sub-byte packed storage (int4, uint4, int2, uint2).
 inline bool IsPacked(DataType dtype)
 {
     return dtype == DataType::kInt4 || dtype == DataType::kUInt4 ||
@@ -152,18 +176,20 @@ inline std::size_t DataTypeBits(DataType dtype)
     return 8 * DataTypeSize(dtype);
 }
 
+// Compute the required payload byte length for `numel` elements of `dtype`.
+// Throws IRTensorError on unknown dtype or arithmetic overflow.
 inline std::uint64_t PayloadSize(DataType dtype, std::uint64_t numel)
 {
     if (IsPacked(dtype))
     {
         const std::size_t bits = DataTypeBits(dtype);
         if (numel > (std::numeric_limits<std::uint64_t>::max() - 7) / bits)
-            throw std::runtime_error("unknown dtype or payload size overflow");
+            throw IRTensorError("unknown dtype or payload size overflow");
         return (numel * bits + 7) / 8;
     }
     const auto size = DataTypeSize(dtype);
     if (!size || numel > std::numeric_limits<std::uint64_t>::max() / size)
-        throw std::runtime_error("unknown dtype or payload size overflow");
+        throw IRTensorError("unknown dtype or payload size overflow");
     return numel * size;
 }
 
@@ -179,6 +205,7 @@ inline std::uint8_t PackedTailMask(DataType dtype, std::uint64_t numel)
     return static_cast<std::uint8_t>((0xFFu << (bits * remainder)) & 0xFFu);
 }
 
+// Return the diagnostic message for non-zero unused tail bits in a packed payload.
 inline const char *PackedTailError(DataType dtype)
 {
     return DataTypeBits(dtype) == 4 ? "unused high nibble must be zero"
@@ -230,6 +257,7 @@ inline std::uint16_t EncodeFloat16(float value)
         sign | (static_cast<std::uint32_t>(half_exponent) << 10) | rounded_mantissa);
 }
 
+// Encode a float32 value to bfloat16 using IEEE-754 round-to-nearest-even.
 inline std::uint16_t EncodeBFloat16(float value)
 {
     std::uint32_t bits = 0;
@@ -239,12 +267,6 @@ inline std::uint16_t EncodeBFloat16(float value)
     bits += 0x7fffu + ((bits >> 16) & 1u);
     return static_cast<std::uint16_t>(bits >> 16);
 }
-
-class IRTensorError : public std::runtime_error
-{
-public:
-    explicit IRTensorError(const std::string &what) : std::runtime_error(what) {}
-};
 
 namespace detail
 {
@@ -435,14 +457,21 @@ public:
         return (flags & kFlagCanonicalContiguous) != 0;
     }
 
-    // Typed view over the payload. Throws if the dtype does not match.
+    // Typed view over the payload. Validates both byte width and numeric
+    // category compatibility with `dtype`, throwing IRTensorError on mismatch.
     template <typename T>
     const T *TypedData() const
     {
-        if (sizeof(T) != DataTypeSize(dtype))
+        using U = typename std::remove_cv<T>::type;
+        if (sizeof(U) != DataTypeSize(dtype))
         {
             throw IRTensorError(
                 std::string("element size mismatch: tensor is ") + DataTypeName(dtype));
+        }
+        if (!IsCompatibleTypedData<U>(dtype))
+        {
+            throw IRTensorError(
+                std::string("element type mismatch: tensor is ") + DataTypeName(dtype));
         }
         return reinterpret_cast<const T *>(data.data());
     }
@@ -588,6 +617,59 @@ public:
     }
 
 private:
+    template <typename U>
+    static bool IsCompatibleTypedData(DataType dtype)
+    {
+        constexpr bool is_bool = std::is_same<U, bool>::value;
+        constexpr bool is_int = std::is_integral<U>::value && !is_bool;
+        constexpr bool is_signed_int = is_int && std::is_signed<U>::value;
+        constexpr bool is_unsigned_int = is_int && std::is_unsigned<U>::value;
+        constexpr bool is_fp = std::is_floating_point<U>::value;
+
+        switch (dtype)
+        {
+        case DataType::kBool:
+            return is_bool || (is_unsigned_int && sizeof(U) == 1);
+        case DataType::kInt8:
+            return is_signed_int && sizeof(U) == 1;
+        case DataType::kInt16:
+            return is_signed_int && sizeof(U) == 2;
+        case DataType::kInt32:
+            return is_signed_int && sizeof(U) == 4;
+        case DataType::kInt64:
+            return is_signed_int && sizeof(U) == 8;
+        case DataType::kUInt8:
+            return is_unsigned_int && sizeof(U) == 1;
+        case DataType::kUInt16:
+            return is_unsigned_int && sizeof(U) == 2;
+        case DataType::kUInt32:
+            return is_unsigned_int && sizeof(U) == 4;
+        case DataType::kUInt64:
+            return is_unsigned_int && sizeof(U) == 8;
+        case DataType::kFloat32:
+            return is_fp && sizeof(U) == 4;
+        case DataType::kFloat64:
+            return is_fp && sizeof(U) == 8;
+        case DataType::kFloat16:
+        case DataType::kBFloat16:
+            // C++17 has no standard 16-bit float; allow raw uint16 storage or a
+            // 2-byte custom float wrapper, rejecting signed integers.
+            return (is_unsigned_int && sizeof(U) == 2) ||
+                   (!std::is_integral<U>::value && !is_fp && sizeof(U) == 2);
+        case DataType::kFloat8E4M3FN:
+        case DataType::kFloat8E5M2:
+            // Allow raw uint8 storage or a 1-byte custom float wrapper.
+            return (is_unsigned_int && sizeof(U) == 1) ||
+                   (!std::is_integral<U>::value && !is_fp && sizeof(U) == 1);
+        case DataType::kComplex64:
+            return !std::is_integral<U>::value && !is_fp && sizeof(U) == 8;
+        case DataType::kComplex128:
+            return !std::is_integral<U>::value && !is_fp && sizeof(U) == 16;
+        default:
+            return false;
+        }
+    }
+
     template <typename T>
     void ConvertIntegral(std::vector<float> &out, std::int64_t count) const
     {
@@ -760,7 +842,7 @@ inline IRTensor ReadIRTensor(const std::string &path)
     const auto file_size = static_cast<std::uint64_t>(end_pos);
     if (file_size < detail::kFixedHeaderSize)
     {
-        throw IRTensorError("file too short to be an .irtensor");
+        throw IRTensorError(path + ": file too short to be an .irtensor");
     }
     stream.seekg(0, std::ios::beg);
 
@@ -771,7 +853,15 @@ inline IRTensor ReadIRTensor(const std::string &path)
         throw IRTensorError("cannot read " + path);
     }
 
-    const auto fixed = detail::ParseFixedHeader(fixed_header.data(), file_size);
+    detail::ParsedFixedHeader fixed;
+    try
+    {
+        fixed = detail::ParseFixedHeader(fixed_header.data(), file_size);
+    }
+    catch (const IRTensorError &error)
+    {
+        throw IRTensorError(path + ": " + error.what());
+    }
     const std::size_t var_header_size =
         static_cast<std::size_t>(fixed.header_size) - detail::kFixedHeaderSize;
 
@@ -789,7 +879,15 @@ inline IRTensor ReadIRTensor(const std::string &path)
         throw IRTensorError("cannot read " + path);
     }
 
-    IRTensor tensor = detail::ParseVariableHeader(fixed, var_header_ptr);
+    IRTensor tensor;
+    try
+    {
+        tensor = detail::ParseVariableHeader(fixed, var_header_ptr);
+    }
+    catch (const IRTensorError &error)
+    {
+        throw IRTensorError(path + ": " + error.what());
+    }
     tensor.data.resize(static_cast<std::size_t>(fixed.payload_nbytes));
     if (fixed.payload_nbytes != 0 &&
         !stream.read(reinterpret_cast<char *>(tensor.data.data()),
@@ -801,7 +899,7 @@ inline IRTensor ReadIRTensor(const std::string &path)
         tail_mask != 0 &&
         (static_cast<std::uint8_t>(tensor.data.back()) & tail_mask))
     {
-        throw IRTensorError(PackedTailError(tensor.dtype));
+        throw IRTensorError(path + ": " + PackedTailError(tensor.dtype));
     }
     return tensor;
 }

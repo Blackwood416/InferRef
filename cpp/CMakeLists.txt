@@ -105,6 +105,10 @@ if(INFERREF_BUILD_TESTS)
     target_link_libraries(inferref_bridge_selftest PRIVATE inferref::headers)
     inferref_apply_warning_flags(inferref_bridge_selftest)
 
+    add_executable(inferref_sdk_ergonomics_selftest examples/sdk_ergonomics_selftest/main.cpp)
+    target_link_libraries(inferref_sdk_ergonomics_selftest PRIVATE inferref::headers)
+    inferref_apply_warning_flags(inferref_sdk_ergonomics_selftest)
+
     enable_testing()
     add_test(NAME irtensor_selftest COMMAND inferref_selftest)
     add_test(NAME fp8_selftest COMMAND inferref_fp8_selftest)
@@ -120,6 +124,8 @@ if(INFERREF_BUILD_TESTS)
                 ${INFERREF_QUANTIZATION_GOLDENS_DIR})
     add_test(NAME bridge_selftest
         COMMAND inferref_bridge_selftest ${INFERREF_QUANTIZATION_GOLDENS_DIR})
+    add_test(NAME sdk_ergonomics_selftest
+        COMMAND inferref_sdk_ergonomics_selftest)
 endif()
 
 if(INFERREF_INSTALL)
