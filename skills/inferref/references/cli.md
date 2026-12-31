@@ -30,9 +30,9 @@ differences unless `--first-failure` is passed.
 - `inferref analyze <trace> [--top <n>] [--json]` - summarise operator and region
   coverage.
 - `inferref validate <trace> [--json]` - check Trace IR invariants.
-- `inferref export <trace> [-o|--output <file>]` - export a trace as a single
-  JSON document (always emits JSON; writes to stdout unless `-o`/`--output` is
-  passed).
+- `inferref export <trace> [-o|--output <file>] [--json]` - export a trace as a single
+  JSON document (writes to stdout unless `-o`/`--output` is passed; with `-o` and
+  `--json`, prints a JSON acknowledgement object).
 
 ## Regions
 

@@ -259,6 +259,7 @@ inferref alignment init trace/ adapter.json --dir alignment/ --json
 inferref agent align init trace/ adapter.json --dir alignment/ --json
 inferref agent alignment status alignment/ --json
 inferref export trace/ -o trace.json
+inferref export trace/ --json
 inferref align note session boundary category text --author tester --json
 ```
 """
@@ -279,8 +280,8 @@ inferref align note session boundary category text --author tester --json
             "unknown flag '--bogus-flag' for inferref agent align init",
         ),
         (
-            "inferref export trace/ --json",
-            "unknown flag '--json' for inferref export",
+            "inferref export trace/ --bogus-flag",
+            "unknown flag '--bogus-flag' for inferref export",
         ),
         (
             "inferref adapter --bogus-flag",
