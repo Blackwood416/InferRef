@@ -1398,8 +1398,29 @@ def _add_layout_options(
     )
 
 
+class _InferRefArgumentParser(argparse.ArgumentParser):
+    """Argument parser that preserves trace script args after ``--`` on Python 3.10."""
+
+    def parse_args(
+        self,
+        args: Sequence[str] | None = None,
+        namespace: argparse.Namespace | None = None,
+    ) -> argparse.Namespace:
+        raw = list(sys.argv[1:] if args is None else args)
+        trace_tail: list[str] | None = None
+        if raw and raw[0] == "trace" and "--" in raw:
+            split = raw.index("--")
+            trace_tail = raw[split + 1 :]
+            raw = raw[:split]
+        parsed = super().parse_args(raw, namespace)
+        if trace_tail is not None:
+            existing = list(getattr(parsed, "script_args", None) or ())
+            parsed.script_args = [*existing, *trace_tail]
+        return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _InferRefArgumentParser(
         prog="inferref",
         description=(
             "Reference execution tracing, testcase extraction and numerical "

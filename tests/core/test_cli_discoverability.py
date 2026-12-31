@@ -146,6 +146,25 @@ def test_bare_root_cli_prints_root_help_and_exits_2(
     assert "<command>" in out
 
 
+def test_trace_script_args_after_double_dash_with_options() -> None:
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "trace",
+            "script.py",
+            "-o",
+            "trace/",
+            "--",
+            "--no-trace",
+            "--flag=1",
+        ]
+    )
+    assert args.command == "trace"
+    assert args.script == "script.py"
+    assert args.output == "trace/"
+    assert args.script_args == ["--no-trace", "--flag=1"]
+
+
 def test_align_and_alignment_share_single_parser_registration() -> None:
     parser = build_parser()
     root_sub = _find_subparsers_action(parser)
