@@ -41,6 +41,35 @@ For C++ changes, configure with warnings as errors and run CTest:
 `ctest --test-dir cpp/build --output-on-failure -C Release`.
 For packaging changes, follow [distribution checks](docs/DISTRIBUTION.md).
 
+### Environment variables
+
+Runtime adapters receive `INFERREF_TESTCASE` / `INFERREF_OUTPUT` (and
+`INFERREF_BATCH_MANIFEST` / `INFERREF_BATCH_OUTPUT` for `batch_execution`,
+documented in `skills/inferref/references/adapter.md`). Development, CI,
+example, and optional hardware test suites also read these `INFERREF_*`
+variables:
+
+| Variable | Purpose |
+| --- | --- |
+| `INFERREF_REQUIRE_CPP_TESTS` | Set to `1`/`true`/`yes` so `-m cpp` pytest runs fail instead of skipping when CMake or a C++ compiler is unavailable. |
+| `INFERREF_CPP_BUILD_DIR` | Reuse an existing C++ CMake build directory during `-m cpp` pytest runs. |
+| `INFERREF_CPP_QUANTIZATION_SELFTEST` | Override the path to the `inferref_quantization_selftest` binary in C++ quantization tests. |
+| `INFERREF_CPP_SOURCE_DIR` | Path to `cpp/` used by `add_subdirectory` CMake consumer smoke checks in CI. |
+| `INFERREF_CPP_INCLUDE` | Path to `cpp/include` for scaffolded C++ adapters and the `cpp_lut_q2_kernel` eval benchmark. |
+| `INFERREF_CXX` | Override the C++ compiler command used by `examples/agent_eval/cpp_lut_q2_kernel/prepare.py`. |
+| `INFERREF_ACCELERATOR` | Require a specific accelerator backend (e.g. `cuda` or `xpu`) in `tests/frontend/test_accelerator_contract.py`. |
+| `INFERREF_REQUIRE_XPU_MODELS` | Set to `1` to fail instead of skipping XPU Hugging Face model tests in `tests/frontend/test_xpu_transformers.py`. |
+| `INFERREF_MODEL_DIR` | Default local checkpoint directory for `examples/quantization/qualify_whole_model_generation.py --model`. |
+| `INFERREF_MLX_MODEL_DIR` | Local MLX checkpoint directory for `tests/mlx/test_frontend_mlx_integration.py`. |
+| `INFERREF_QWEN35_MODEL` | Local Qwen3.5 0.8B checkpoint directory for `tests/frontend/test_qwen35_08b.py`. |
+| `INFERREF_RUNNER_ROOT` | Custom root directory for `scripts/provision-xpu-runner.ps1` (see `docs/dev/xpu-runner.md`). |
+| `INFERREF_XPU_PYTHON` | Python executable path for the self-hosted XPU workflow (see `docs/xpu-sycl.md`). |
+
+Test-only fixture harnesses in `tests/core/` and `tests/fixtures/adapters/`
+also use `INFERREF_ENGINE_MODE` (`error`/`mismatch`) and
+`INFERREF_ENGINE_STATE_CORRUPTION` (`shape`/`dtype`/`value`/`missing-state`) to
+inject controlled adapter failures without external engines.
+
 ## Pull requests and contracts
 
 - Add a regression that fails before the fix. User-facing CLI changes need a real

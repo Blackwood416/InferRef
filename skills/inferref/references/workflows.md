@@ -22,10 +22,12 @@ inferref agent compare cases/rope engine-out/ --json
 
 ## 2. Extract a failing region from a trace and isolate it
 
-Record a trace with semantic analysis:
+Record a trace with semantic analysis (pass `--capture-tensors all` so boundary
+payloads are saved and `-- --no-trace` so `examples/mini_llama/run_trace.py`
+does not open a nested `inferref.trace(...)` session):
 
 ```powershell
-inferref trace examples/mini_llama/run_trace.py -o trace/ --semantic-analysis --json
+inferref trace examples/mini_llama/run_trace.py -o trace/ --capture-tensors all --semantic-analysis --json -- --no-trace
 ```
 
 Find the region that contains the failing kernel:
@@ -38,20 +40,25 @@ inferref region detect trace/ --json
 ```
 
 Project the region into a standalone testcase (replace `<region>` with a
-detected name, and pass `--contract` when the operation has one):
+detected name, pass `--input-names` in first-use order `cos,sin,query,key`
+matching `examples/mini_llama/model.py`, and pass `--contract` when the
+operation has one):
 
 ```powershell
-inferref agent extract trace/ --region <region> -o cases/<region> --input-names query,key,cos,sin --output-names q_embed,k_embed --contract rope/rotate-half/v1 --json
+inferref agent extract trace/ --region <region> -o cases/<region> --input-names cos,sin,query,key --output-names q_embed,k_embed --contract rope/rotate-half/v1 --json
 ```
 
-Isolate the failure against the numpy reference engine:
+Isolate the failure against the numpy reference engine (use the alias-capable
+adapter because the extracted RoPE region uses view/slice ops that derive
+`alias_effects`):
 
 ```powershell
-inferref agent run cases/<region> --adapter examples/engine_sim/rope_numpy.adapter.json --runs-dir runs --json
+inferref agent run cases/<region> --adapter examples/engine_sim/rope_numpy.alias.adapter.json --runs-dir runs --json
 ```
 
-If the extracted testcase is not reproducible, re-trace with full capture
-(`--capture-tensors full`) and re-extract.
+If an earlier trace was recorded without tensor payloads and the extracted
+testcase is not reproducible, re-trace with `--capture-tensors all` (or
+`--capture-tensors full`) and re-extract.
 
 ## 3. Run a KV scenario: reference state, then engine state
 

@@ -64,8 +64,11 @@ reference operation, and writes `.irtensor` outputs.
 
 The command/environment must reference `{testcase}` and `{output}`. `build.argv`
 and `build.cwd` expand only `{python}` and `{adapter_dir}`. InferRef also sets
-`INFERREF_TESTCASE` and `INFERREF_OUTPUT` in the child environment. Escape
-literal braces as `{{` and `}}`.
+`INFERREF_TESTCASE` and `INFERREF_OUTPUT` in the child environment for
+single-testcase runs, and `INFERREF_BATCH_MANIFEST` and `INFERREF_BATCH_OUTPUT`
+for `batch_execution` runs (naming the batch manifest path and batch output
+root; per-item paths come from the manifest). Escape literal braces as `{{` and
+`}}`.
 
 ## `binary_paths` and `build` (v0.3)
 

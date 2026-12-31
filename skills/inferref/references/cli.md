@@ -8,6 +8,7 @@ differences unless `--first-failure` is passed.
 
 ## Environment and runtime
 
+- `inferref --version` - print the installed InferRef version and exit.
 - `inferref doctor [--device <cpu|cuda|xpu|metal>] [--frontend <auto|pytorch|mlx|all>] [--verify-plugins] [--json]` -
   prove the runtime and accelerator state before starting. `--frontend`
   defaults to `auto` (reports available frontends without failing when only one
@@ -23,9 +24,11 @@ differences unless `--first-failure` is passed.
 
 ## Trace lifecycle
 
-- `inferref trace <script> -o <trace-dir> [--capture-tensors <mode>] [--semantic-analysis] [--json]` -
-  record a reference trace. Script arguments go after `--`.
-- `inferref inspect <trace> [--tensor <value-id>] [-v] [--json]` - list operators,
+- `inferref trace <script> -o <trace-dir> [--scope <module>] [--exclude <module>] [--capture-tensors <mode>] [--device <device>] [--max-ops <n>] [--max-capture-elements <n>] [--no-source-map] [--semantic-analysis] [--embed-source-text] [--path-mode <absolute|relative|redacted>] [--model-name <name>] [--seed <n>] [--json]` -
+  record a reference trace. `--capture-tensors` defaults to `metadata` (pass
+  `all` or `full` to save payloads for testcase extraction). Script arguments
+  go after `--`.
+- `inferref inspect <trace> [--tensor <value-id>] [-v|--verbose] [--no-sources] [--json]` - list operators,
   tensors, modules, and sources.
 - `inferref analyze <trace> [--top <n>] [--json]` - summarise operator and region
   coverage.
@@ -36,7 +39,7 @@ differences unless `--first-failure` is passed.
 
 ## Regions
 
-- `inferref region detect <trace> [--dry-run] [--detector <name>] [--replace] [-v] [--json]` -
+- `inferref region detect <trace> [--dry-run] [--detector <name>] [--min-confidence <f>] [--replace] [-v|--verbose] [--json]` -
   recognise semantic regions such as Linear, RMSNorm, RoPE, and Attention.
 - `inferref region list <trace> [--details] [--json]` - list regions, with
   boundary/reproducibility details when requested.
@@ -59,6 +62,12 @@ differences unless `--first-failure` is passed.
 
 ## Comparators
 
+- `inferref compare <reference> <actual> [--quantization-mode <dequantized|raw_codes>] [--first-failure] [--comparator <id>] [--comparison-config <json|file>] [--atol <f>] [--rtol <f>] [--tolerance <file>] [--ignore-stride] [--strict-layout] [-v|--verbose] [--json | --json-summary]` -
+  compare a reference trace or testcase directory against an engine trace or
+  engine output directory. `--quantization-mode` selects the trace-only
+  quantized comparison domain (`dequantized` by default, or `raw_codes`);
+  `--tolerance` loads a per-dtype tolerance JSON file; `--json-summary` emits
+  compact agent summary JSON (SPEC §9).
 - `inferref comparator list [--json]` - list built-in and discovered comparison plugins.
 - `inferref comparator show <id> [--json]` - show one resolved comparator plugin.
 
@@ -169,9 +178,9 @@ resulting trace or testcase into the normal CLI/alignment flow.
 - `inferref agent capabilities [--json]` - formats, operations, and MCP tool names.
 - `inferref agent context <artifact> [--json]` - compact trace/testcase summary.
 - `inferref agent extract <trace> (--op <id> | --region <name>) -o <dir> [--name <name>] [--input-names <a,b,c>] [--output-names <x,y>] [--contract <contract-id>] [--json]`.
-- `inferref agent compare <testcase> <engine-output> [--atol <f>] [--rtol <f>] [--ignore-stride] [--strict-layout] [--all-failures] [--first-failure] [--json]`.
-- `inferref agent run <testcase> --adapter <adapter.json> [--runs-dir <dir>] [--atol <f>] [--rtol <f>] [--ignore-stride] [--strict-layout] [--all-failures] [--first-failure] [--json]`.
-- `inferref agent run_scenario <scenario-dir> --adapter <adapter.json> [--runs-dir <dir>] [--state-mode reference|engine] [--compare-state] [--atol <f>] [--rtol <f>] [--ignore-stride] [--strict-layout] [--all-failures] [--first-failure] [--json]`.
+- `inferref agent compare <testcase> <engine-output> [--atol <f>] [--rtol <f>] [--ignore-stride] [--strict-layout] [--all-failures] [--first-failure] [--json | --json-summary]`.
+- `inferref agent run <testcase> --adapter <adapter.json> [--runs-dir <dir>] [--atol <f>] [--rtol <f>] [--ignore-stride] [--strict-layout] [--all-failures] [--first-failure] [--json | --json-summary]`.
+- `inferref agent run_scenario <scenario-dir> --adapter <adapter.json> [--runs-dir <dir>] [--state-mode reference|engine] [--compare-state] [--atol <f>] [--rtol <f>] [--ignore-stride] [--strict-layout] [--all-failures] [--first-failure] [--json | --json-summary]`.
 - `inferref agent evaluate <benchmark> --agents <a,b> --report-dir <dir> [--arm <arms>] [--repeats <n>] [--randomize-order] [--claude-settings <path>] [--claude-model <model>] [--codex-config <json>] [--codex-model <model>] [--public-attestation <path>] [--diagnostic-mode <full | status_only>] [--json]` -
   run the blind repair benchmark with external coding Agents. `--arm` accepts
   `inferref_full`, `inferref_status_only`, and `no_inferref` (repeatable or
@@ -187,12 +196,12 @@ resulting trace or testcase into the normal CLI/alignment flow.
 ## Scenario
 
 - `inferref scenario validate <scenario-dir> [--allow-nonreproducible] [--json]`.
-- `inferref scenario run <scenario-dir> --adapter <adapter.json> --runs-dir <dir> [--state-mode reference|engine] [--compare-state] [--allow-unsupported] [--fail-fast] [--atol <f>] [--rtol <f>] [--ignore-stride] [--strict-layout] [--all-failures] [--first-failure] [--json]`.
+- `inferref scenario run <scenario-dir> --adapter <adapter.json> --runs-dir <dir> [--state-mode reference|engine] [--compare-state] [--allow-unsupported] [--fail-fast] [--atol <f>] [--rtol <f>] [--tolerance <file>] [--ignore-stride] [--strict-layout] [--all-failures] [--first-failure] [--json | --json-summary]`.
 
 ## Suite
 
 - `inferref suite validate <suite.json> [--allow-nonreproducible] [--json]`.
-- `inferref suite run <suite.json> --adapter <adapter.json> [--adapter <more.json> ...] --runs-dir <dir> [--allow-unsupported] [--fail-fast] [--json]`.
+- `inferref suite run <suite.json> --adapter <adapter.json> [--adapter <more.json> ...] --runs-dir <dir> [--allow-unsupported] [--fail-fast] [--tolerance <file>] [--json | --json-summary]`.
 - `inferref suite report <suite-run.json> --output <report.html> [--json]`.
 
 ## Alignment Orchestrator
@@ -207,16 +216,20 @@ subcommands and flags (for example, `inferref alignment init` and
   Step x Layer Alignment Session v0.2.
 - `inferref align plan <session> [--trace <trace>] [--adapter <adapter>] [--json]` -
   inspect alignment candidates and recommendation.
-- `inferref align run <session> [--limit <n>] [--boundary <id>] [--continue-on-fail] [--engine-revision <rev>] [--json]` -
-  execute alignment boundaries against an engine adapter.
+- `inferref align run <session> [--limit <n>] [--boundary <id>] [--subject <id>] [--continue-on-fail] [--engine-revision <rev>] [--testcase <dir>] [--fixture-kind <kind>] [--fixture-tag <tag>] [--json]` -
+  execute alignment boundaries against an engine adapter (`--subject` is a
+  single-boundary alias; `--testcase`, `--fixture-kind`, and repeatable
+  `--fixture-tag` run an explicit external testcase fixture).
 - `inferref align status <session> [--json]` -
   inspect session progress, boundary counts, and active failure.
 - `inferref align summary <session> [--json]` -
   summarise alignment metrics, TFCM, and adoption ratio.
 - `inferref align narrow <session> [--boundary <id>] [--json]` -
   compute smallest confirmed failing boundary and failure domain classification.
-- `inferref align note <session> <boundary> <category> <text> [--author <name>] [--json]` -
-  record human or agent manual note evidence.
+- `inferref align note <session> <boundary> <category> <text> [--duration-minutes <n>] [--milestone <tag>] [--target <id>] [--override-domain <domain>] [--candidate-id <id>] [--author <name>] [--json]` -
+  record human or agent manual note evidence (including optional debugging
+  duration, milestone tag, target/candidate hypothesis ID, or classification
+  override domain).
 - `inferref align report <session> [--output <report.md>] [--json-sidecar <report.json>] [--json]` -
   generate markdown and JSON sidecar alignment reports.
 - `inferref align verify-patch <session> [--rebuild] [--no-neighbors] [--adapter <adapter.json>] [--json]` -
