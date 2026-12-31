@@ -50,10 +50,11 @@
 namespace inferref
 {
 
-class TestcaseError : public std::runtime_error
+// Exception thrown when loading, validating, or writing an InferRef testcase fails.
+class TestcaseError : public Error
 {
 public:
-    explicit TestcaseError(const std::string &what) : std::runtime_error(what) {}
+    explicit TestcaseError(const std::string &what) : Error(what) {}
 };
 
 // One loaded standalone testcase: named input/output roles plus the resolved
@@ -108,10 +109,42 @@ public:
     // empty.  The runtime bridge treats an empty key as missing_region.
     std::string RegionName() const { return region_name_; }
 
+    // Testcase manifest format_version string (for example "0.2" or "0.4").
     std::string FormatVersion() const { return format_version_; }
 
+    // Declared input role names in manifest order.
     std::vector<std::string> InputNames() const { return input_names_; }
+    // Declared output role names in manifest order.
     std::vector<std::string> OutputNames() const { return output_names_; }
+
+    // Map of output role name to relative reference payload path declared in
+    // testcase.json (omitting output roles without a payload).
+    const std::map<std::string, std::string> &OutputPayloads() const
+    {
+        return output_payloads_;
+    }
+
+    // Load one reference output tensor by role name.  Throws TestcaseError for
+    // an unknown role or an output role without a declared payload.
+    IRTensor ReferenceOutput(const std::string &name) const
+    {
+        const std::string payload =
+            PayloadFor(output_payloads_, output_names_, name, "output");
+        return ReadIRTensor(dir_ + "/" + payload);
+    }
+
+    // Load every reference output tensor that has a declared payload, keyed by
+    // output role name.
+    std::map<std::string, IRTensor> ReferenceOutputs() const
+    {
+        std::map<std::string, IRTensor> result;
+        for (const std::string &name : output_names_)
+        {
+            if (output_payloads_.count(name) != 0)
+                result.emplace(name, ReferenceOutput(name));
+        }
+        return result;
+    }
 
     // Load one input by role name.  Throws TestcaseError for an unknown role
     // or a role without a runnable payload.  A quantized input was already

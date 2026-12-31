@@ -49,15 +49,19 @@
 namespace inferref
 {
 
-class QuantizationError : public std::runtime_error
+// Exception thrown when quantization descriptor validation or dequantization fails.
+class QuantizationError : public Error
 {
 public:
     explicit QuantizationError(const std::string &what)
-        : std::runtime_error(what) {}
+        : Error(what) {}
 };
 
+// Format tag required in quantization descriptor JSON objects.
 inline constexpr const char *kQuantizationFormat = "inferref-quantization";
+// Supported quantization descriptor schema version.
 inline constexpr const char *kQuantizationFormatVersion = "1.0";
+// Canonical codebook identity string required for NF4 descriptors.
 inline constexpr const char *kNf4CodebookIdentity = "bitsandbytes-nf4/v1";
 
 // The exact bitsandbytes-nf4/v1 table as float32 bit patterns.  The Python
@@ -342,18 +346,22 @@ inline bool QuantizationSpecsEqual(const QuantizationSpec &left,
            left.saturation == right.saturation;
 }
 
+// Equality operator delegating to QuantizationSpecsEqual.
 inline bool operator==(const QuantizationSpec &left,
                        const QuantizationSpec &right)
 {
     return QuantizationSpecsEqual(left, right);
 }
 
+// Inequality operator delegating to !QuantizationSpecsEqual.
 inline bool operator!=(const QuantizationSpec &left,
                        const QuantizationSpec &right)
 {
     return !QuantizationSpecsEqual(left, right);
 }
 
+// Return true if `codebook` is a 16-element float32 tensor bit-identical to
+// the canonical bitsandbytes-nf4/v1 lookup table.
 inline bool IsNf4Codebook(const IRTensor &codebook){
     if (codebook.dtype != DataType::kFloat32 ||
         codebook.shape != std::vector<std::int64_t>({16}) ||
@@ -1305,8 +1313,10 @@ inline std::vector<float> DequantizeQuantizationFloat32(
         codes.shape != spec.logical_shape)
     {
         throw QuantizationError("codes must have dtype " + spec.storage_dtype +
-                                " and shape " + codes.ShapeString() +
-                                " matching the descriptor");
+                                " and shape " + detail::ShapeText(spec.logical_shape) +
+                                " matching the descriptor (got dtype " +
+                                DataTypeName(codes.dtype) + " and shape " +
+                                codes.ShapeString() + ")");
     }
     const std::int64_t count = codes.Numel();
 
@@ -1978,7 +1988,7 @@ inline IRTensor DequantizeExpertSliceToFloat32Impl(
             "expert slice logical_shape dimensions must be nonnegative");
     if (expert_idx < 0 || expert_idx >= experts)
     {
-        throw std::out_of_range(
+        throw QuantizationError(
             "expert_idx " + std::to_string(expert_idx) + " is outside [0, " +
             std::to_string(experts) + ")");
     }
@@ -2182,6 +2192,7 @@ inline IRTensor DequantizeExpertSliceToFloat32(
         weight, spec, expert_idx, parameter_tensors);
 }
 
+// Dequantize one expert slice [expert_idx, :, :] using a std::map parameter table.
 inline IRTensor DequantizeExpertSliceToFloat32(
     const IRTensor &weight, const QuantizationSpec &spec,
     std::int64_t expert_idx,
