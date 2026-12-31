@@ -334,12 +334,14 @@ jobs:
           command: python .circleci/check_ci.py no-torch --message "torch is installed; lint job must run without it"
       - run:
           name: Run lint checks
-          command: ruff check inferref tests scripts .circleci examples
+          command: ruff check inferref tests scripts .circleci examples corpus
       - run:
           name: Run type checks
           command: |
-            mypy inferref scripts .circleci
+            mypy inferref scripts .circleci corpus
             mypy --explicit-package-bases --namespace-packages examples
+            mypy --platform win32 inferref scripts .circleci corpus
+            mypy --platform win32 --explicit-package-bases --namespace-packages examples
       - run:
           name: Enforce mypy suppression ratchet
           command: python .circleci/check_ci.py mypy-ratchet --max-suppressed 0

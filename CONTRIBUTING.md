@@ -28,8 +28,8 @@ and run timing microbenchmarks on demand with
 
 Before submitting, run the relevant tests, the full core suite,
 `uv run --no-sync python -m pytest tests/docs`,
-`uv run --no-sync ruff check inferref tests scripts .circleci examples`,
-`uv run --no-sync mypy inferref scripts .circleci`,
+`uv run --no-sync ruff check inferref tests scripts .circleci examples corpus`,
+`uv run --no-sync mypy inferref scripts .circleci corpus`,
 `uv run --no-sync python .circleci/check_ci.py mypy-ratchet --max-suppressed 0`,
 and `uv run --no-sync python scripts/check_agent_workflow_skill.py`.
 For C++ changes, configure with warnings as errors and run CTest:
