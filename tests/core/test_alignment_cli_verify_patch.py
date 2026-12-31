@@ -292,4 +292,8 @@ def test_verify_patch_cli_missing_session_is_usage_error(
 ) -> None:
     ret = main(["align", "verify-patch", str(tmp_path / "missing"), "--json"])
     assert ret == 2
-    assert "no alignment session found" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["status"] == "error"
+    assert "no alignment session found" in payload["error"]["message"]

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -23,11 +22,8 @@ from inferref.alignment.planner import plan_alignment
 from inferref.alignment.report import generate_alignment_report
 from inferref.alignment.runner import AlignmentRunner
 from inferref.alignment.store import AlignmentStore
+from inferref.cli._errors import EXIT_FAIL, EXIT_OK, EXIT_USAGE, emit_cli_error
 from inferref.ir.package import TracePackage
-
-EXIT_OK = 0
-EXIT_FAIL = 1
-EXIT_USAGE = 2
 
 
 def _resolve_session_dir(raw: str | None) -> Path:
@@ -62,14 +58,23 @@ def cmd_align_init(args: argparse.Namespace) -> int:
     scenario_path = Path(args.scenario).resolve() if getattr(args, "scenario", None) else None
 
     if not trace_path.exists():
-        print(f"error: trace path does not exist: {trace_path}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            f"trace path does not exist: {trace_path}",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
     if not adapter_path.is_file():
-        print(f"error: adapter path does not exist: {adapter_path}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            f"adapter path does not exist: {adapter_path}",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
     if scenario_path is not None and not scenario_path.is_dir():
-        print(f"error: scenario path is not a directory: {scenario_path}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            f"scenario path is not a directory: {scenario_path}",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
 
     try:
         pkg = TracePackage.load(trace_path)
@@ -96,8 +101,12 @@ def cmd_align_init(args: argparse.Namespace) -> int:
             scenario_path=scenario_path,
         )
     except Exception as exc:
-        print(f"error: failed to initialize alignment session: {exc}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            f"failed to initialize alignment session: {exc}",
+            args=args,
+            exc_type=type(exc).__name__,
+            exit_code=EXIT_USAGE,
+        )
 
     payload = store.snapshot.to_dict()
     text = (
@@ -126,8 +135,11 @@ def cmd_align_plan(args: argparse.Namespace) -> int:
         else (Path(store.snapshot.source["trace"]["path"]).resolve() if store else None)
     )
     if not trace_path or not trace_path.exists():
-        print("error: trace path required or session must contain valid trace", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            "trace path required or session must contain valid trace",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
 
     adapter_path = (
         Path(args.adapter).resolve()
@@ -176,8 +188,11 @@ def cmd_align_plan(args: argparse.Namespace) -> int:
 def cmd_align_run(args: argparse.Namespace) -> int:
     session_dir = _resolve_session_dir(args.session)
     if not (session_dir / "alignment.json").is_file():
-        print(f"error: no alignment session found at {session_dir}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            f"no alignment session found at {session_dir}",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
 
     store = AlignmentStore.load(session_dir)
     trace_path = Path(store.snapshot.source["trace"]["path"]).resolve()
@@ -194,14 +209,23 @@ def cmd_align_run(args: argparse.Namespace) -> int:
     external_tc = Path(args.testcase).resolve() if getattr(args, "testcase", None) else None
     if external_tc is not None:
         if not getattr(args, "subject", None) and len(boundaries) != 1:
-            print("error: --testcase requires exactly one explicit --subject boundary", file=sys.stderr)
-            return EXIT_USAGE
+            return emit_cli_error(
+                "--testcase requires exactly one explicit --subject boundary",
+                args=args,
+                exit_code=EXIT_USAGE,
+            )
         if len(boundaries) > 1:
-            print("error: --testcase cannot be associated with multiple boundaries", file=sys.stderr)
-            return EXIT_USAGE
+            return emit_cli_error(
+                "--testcase cannot be associated with multiple boundaries",
+                args=args,
+                exit_code=EXIT_USAGE,
+            )
         if not getattr(args, "fixture_kind", None):
-            print("error: --testcase requires an explicitly supplied --fixture-kind", file=sys.stderr)
-            return EXIT_USAGE
+            return emit_cli_error(
+                "--testcase requires an explicitly supplied --fixture-kind",
+                args=args,
+                exit_code=EXIT_USAGE,
+            )
 
     fixture_kind = getattr(args, "fixture_kind", None) or "reference_derived"
     limit = args.limit or (len(boundaries) if boundaries else 1)
@@ -258,8 +282,11 @@ def cmd_align_run(args: argparse.Namespace) -> int:
 def cmd_align_status(args: argparse.Namespace) -> int:
     session_dir = _resolve_session_dir(args.session)
     if not (session_dir / "alignment.json").is_file():
-        print(f"error: no alignment session found at {session_dir}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            f"no alignment session found at {session_dir}",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
 
     store = AlignmentStore.load(session_dir)
     snap = store.snapshot
@@ -336,8 +363,11 @@ def cmd_align_status(args: argparse.Namespace) -> int:
 def cmd_align_summary(args: argparse.Namespace) -> int:
     session_dir = _resolve_session_dir(args.session)
     if not (session_dir / "alignment.json").is_file():
-        print(f"error: no alignment session found at {session_dir}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            f"no alignment session found at {session_dir}",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
 
     store = AlignmentStore.load(session_dir)
     matrix = build_fixture_matrix(
@@ -378,8 +408,11 @@ def cmd_align_summary(args: argparse.Namespace) -> int:
 def cmd_align_narrow(args: argparse.Namespace) -> int:
     session_dir = _resolve_session_dir(args.session)
     if not (session_dir / "alignment.json").is_file():
-        print(f"error: no alignment session found at {session_dir}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            f"no alignment session found at {session_dir}",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
 
     store = AlignmentStore.load(session_dir)
     matrix = build_fixture_matrix(
@@ -444,8 +477,11 @@ def cmd_align_narrow(args: argparse.Namespace) -> int:
 def cmd_align_note(args: argparse.Namespace) -> int:
     session_dir = _resolve_session_dir(args.session)
     if not (session_dir / "alignment.json").is_file():
-        print(f"error: no alignment session found at {session_dir}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            f"no alignment session found at {session_dir}",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
 
     store = AlignmentStore.load(session_dir)
     t_path = Path(store.snapshot.source["trace"]["path"]).resolve()
@@ -454,8 +490,11 @@ def cmd_align_note(args: argparse.Namespace) -> int:
 
     boundary = inventory.resolve(args.boundary)
     if boundary is None:
-        print(f"error: boundary not in inventory: {args.boundary}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            f"boundary not in inventory: {args.boundary}",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
 
     target = getattr(args, "target", None) or getattr(args, "override_domain", None) or getattr(args, "candidate_id", None)
     duration_minutes = getattr(args, "duration_minutes", None)
@@ -501,8 +540,11 @@ def cmd_align_note(args: argparse.Namespace) -> int:
 def cmd_align_verify_patch(args: argparse.Namespace) -> int:
     session_dir = _resolve_session_dir(args.session)
     if not (session_dir / "alignment.json").is_file():
-        print(f"error: no alignment session found at {session_dir}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            f"no alignment session found at {session_dir}",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
 
     from inferref.agent.service import verify_patch
 
@@ -546,8 +588,11 @@ def cmd_align_verify_patch(args: argparse.Namespace) -> int:
 def cmd_align_report(args: argparse.Namespace) -> int:
     session_dir = _resolve_session_dir(args.session)
     if not (session_dir / "alignment.json").is_file():
-        print(f"error: no alignment session found at {session_dir}", file=sys.stderr)
-        return EXIT_USAGE
+        return emit_cli_error(
+            f"no alignment session found at {session_dir}",
+            args=args,
+            exit_code=EXIT_USAGE,
+        )
 
     store = AlignmentStore.load(session_dir)
     md_path = Path(args.output).resolve() if args.output else session_dir / "reports" / "alignment-report.md"

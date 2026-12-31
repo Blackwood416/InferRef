@@ -13,7 +13,7 @@ the trace a dataflow graph rather than a flat operator log (IR §2.2).
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -184,9 +184,16 @@ Value = (
 
 def value_from_dict(data: dict[str, Any]) -> Value:
     """Parse a :class:`Value` from its JSON form (IR §10)."""
+    if not isinstance(data, Mapping):
+        raise ValueError(f"IR value must be a JSON object, got {type(data).__name__}")
     kind = data.get("kind")
     if kind == "tensor":
-        return TensorRef(value_id=int(data["value_id"]))
+        if "value_id" not in data:
+            raise ValueError("tensor IR value is missing required field 'value_id'")
+        try:
+            return TensorRef(value_id=int(data["value_id"]))
+        except TypeError as exc:
+            raise ValueError(f"invalid tensor value_id: {exc}") from exc
     if kind == "scalar":
         raw_value: Any = data.get("value")
         return ScalarValue(
@@ -199,16 +206,25 @@ def value_from_dict(data: dict[str, Any]) -> Value:
     if kind == "string":
         return StringValue(value=data.get("value", ""))
     if kind == "list":
-        return ListValue(items=tuple(value_from_dict(i) for i in data.get("items", ())))
+        items = data.get("items", ())
+        if not isinstance(items, (list, tuple)):
+            raise ValueError("list IR value 'items' must be a list")
+        return ListValue(items=tuple(value_from_dict(i) for i in items))
     if kind == "tuple":
-        return TupleValue(items=tuple(value_from_dict(i) for i in data.get("items", ())))
+        items = data.get("items", ())
+        if not isinstance(items, (list, tuple)):
+            raise ValueError("tuple IR value 'items' must be a list")
+        return TupleValue(items=tuple(value_from_dict(i) for i in items))
     if kind == "dict":
-        return DictValue(
-            items=tuple(
-                (value_from_dict(entry["key"]), value_from_dict(entry["value"]))
-                for entry in data.get("items", ())
-            )
-        )
+        entries = data.get("items", ())
+        if not isinstance(entries, (list, tuple)):
+            raise ValueError("dict IR value 'items' must be a list")
+        pairs: list[tuple[Value, Value]] = []
+        for entry in entries:
+            if not isinstance(entry, Mapping) or "key" not in entry or "value" not in entry:
+                raise ValueError("dict IR value entries must be objects with 'key' and 'value'")
+            pairs.append((value_from_dict(entry["key"]), value_from_dict(entry["value"])))
+        return DictValue(items=tuple(pairs))
     if kind == "opaque":
         return OpaqueValue(
             type=data.get("type", "unknown"),
