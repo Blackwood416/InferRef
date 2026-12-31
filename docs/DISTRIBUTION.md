@@ -141,7 +141,8 @@ python scripts/build_release_assets.py --output .scratch/release-assets-0.15.1 `
   --verify
 ```
 
-Before releasing: update both source version declarations, move Unreleased
+Before releasing: update all three source version declarations
+(`pyproject.toml`, `inferref/ir/version.py`, and `cpp/CMakeLists.txt`), move Unreleased
 changes to the new changelog entry, run core/frontend/slow and C++ gates, push
 the commit, wait for branch CI, push its version tag, wait for tag qualification,
 and publish the GitHub Release. Releasing a new version is a separate operation

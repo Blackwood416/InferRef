@@ -20,6 +20,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 PACKAGE_VERSION_RE = re.compile(r'^version\s*=\s*"([^"]+)"', re.MULTILINE)
+CMAKE_VERSION_RE = re.compile(
+    r"project\s*\(\s*inferref_cpp\b[^)]*\bVERSION\s+([^\s)]+)",
+    re.DOTALL,
+)
 SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 SKIP_DIRECTORY_NAMES = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
 SKIP_SUFFIXES = {".pyc", ".pyo"}
@@ -37,6 +41,14 @@ def source_version(root: Path) -> str:
     match = PACKAGE_VERSION_RE.search(text)
     if not match:
         raise SystemExit("could not read project version from pyproject.toml")
+    return match.group(1)
+
+
+def cmake_version(cmake_lists: Path) -> str:
+    text = cmake_lists.read_text(encoding="utf-8")
+    match = CMAKE_VERSION_RE.search(text)
+    if not match:
+        raise ValueError(f"could not read project version from {cmake_lists}")
     return match.group(1)
 
 
@@ -101,10 +113,20 @@ def _build_cpp(root: Path, version: str, output: Path) -> Path:
         "cmake --build build --config Release\n"
         "ctest --test-dir build -C Release --output-on-failure\n"
         "```\n\n"
+        "Install the headers and CMake package into a prefix with:\n\n"
+        "```bash\n"
+        "cmake --install build --prefix /path/to/prefix\n"
+        "```\n\n"
+        "Then consume the installed package from another CMake project:\n\n"
+        "```cmake\n"
+        f"find_package(inferref_cpp {version} CONFIG REQUIRED)\n"
+        "target_link_libraries(my_target PRIVATE inferref::headers)\n"
+        "```\n\n"
         "The public headers are under `cpp/include/inferref/`; the CMake target\n"
-        "`inferref_headers` exposes them as an INTERFACE library. The committed\n"
-        "`tests/fixtures/cpp_quantization_goldens/` files are included so the\n"
-        "quantization and bridge self-tests remain runnable from this archive.\n"
+        "`inferref::headers` (exported from `inferref_headers`) exposes them as an\n"
+        "INTERFACE library. The committed `tests/fixtures/cpp_quantization_goldens/`\n"
+        "files are included so the quantization and bridge self-tests remain runnable\n"
+        "from this archive.\n"
     ).encode()
     with _open_archive(asset) as tar:
         tar_root = f"inferref-cpp-{version}"
@@ -212,11 +234,72 @@ def verify_cpp_archive(
                 raise ValueError(
                     f"required C++ archive file missing or empty: {tar_root}/{rel_path}"
                 )
+        actual_cmake_version = cmake_version(extracted / "cpp/CMakeLists.txt")
+        if actual_cmake_version != version:
+            raise ValueError(
+                f"cpp/CMakeLists.txt version {actual_cmake_version!r} "
+                f"does not match expected {version!r}"
+            )
         if run_cmake:
+            consumer_dir = tmp_dir / "consumer"
+            consumer_dir.mkdir()
+            (consumer_dir / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.16)\n"
+                "project(inferref_consumer LANGUAGES CXX)\n"
+                f"find_package(inferref_cpp {version} CONFIG REQUIRED)\n"
+                "add_executable(consumer main.cpp)\n"
+                "target_link_libraries(consumer PRIVATE inferref::headers)\n"
+                "enable_testing()\n"
+                "add_test(NAME consumer_smoke COMMAND consumer)\n",
+                encoding="utf-8",
+            )
+            (consumer_dir / "main.cpp").write_text(
+                '#include "inferref/bridge.hpp"\n'
+                '#include "inferref/compare.hpp"\n'
+                '#include "inferref/irtensor.hpp"\n'
+                '#include "inferref/json.hpp"\n'
+                '#include "inferref/kv_contract.hpp"\n'
+                '#include "inferref/quantization.hpp"\n'
+                '#include "inferref/testcase.hpp"\n'
+                "\n"
+                "int main() {\n"
+                "    inferref::IRTensor tensor{};\n"
+                "    return tensor.dtype == inferref::DataType::kInvalid ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            install_prefix = str((tmp_dir / "install").resolve())
             commands = (
-                ["cmake", "-S", f"{tar_root}/cpp", "-B", "build", "-DCMAKE_BUILD_TYPE=Release"],
+                [
+                    "cmake",
+                    "-S",
+                    f"{tar_root}/cpp",
+                    "-B",
+                    "build",
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    "-DINFERREF_CPP_WERROR=ON",
+                ],
                 ["cmake", "--build", "build", "--config", "Release"],
                 ["ctest", "--test-dir", "build", "-C", "Release", "--output-on-failure"],
+                ["cmake", "--install", "build", "--config", "Release", "--prefix", "install"],
+                [
+                    "cmake",
+                    "-S",
+                    "consumer",
+                    "-B",
+                    "consumer-build",
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    f"-DCMAKE_PREFIX_PATH={install_prefix}",
+                ],
+                ["cmake", "--build", "consumer-build", "--config", "Release"],
+                [
+                    "ctest",
+                    "--test-dir",
+                    "consumer-build",
+                    "-C",
+                    "Release",
+                    "--output-on-failure",
+                ],
             )
             for command in commands:
                 subprocess.run(command, cwd=tmp_dir, check=True)
@@ -287,6 +370,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     if version != expected:
         raise SystemExit(
             f"release asset version {version!r} does not match pyproject {expected!r}"
+        )
+    try:
+        cpp_version = cmake_version(root / "cpp/CMakeLists.txt")
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if cpp_version != expected:
+        raise SystemExit(
+            f"cpp/CMakeLists.txt version {cpp_version!r} does not match pyproject {expected!r}"
         )
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)

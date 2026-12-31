@@ -22,7 +22,9 @@ def _write_tar_gz(archive: Path, files: dict[str, bytes]) -> Path:
     return archive
 
 
-def _make_fake_source(root: Path, version: str = "0.15.0") -> Path:
+def _make_fake_source(
+    root: Path, version: str = "0.15.0", *, cmake_version: str | None = None
+) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     (root / "pyproject.toml").write_text(
         f'[project]\nname = "inferref"\nversion = "{version}"\n',
@@ -30,8 +32,10 @@ def _make_fake_source(root: Path, version: str = "0.15.0") -> Path:
     )
     (root / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
     (root / "cpp/include/inferref").mkdir(parents=True)
+    cmake_ver = version if cmake_version is None else cmake_version
     (root / "cpp/CMakeLists.txt").write_text(
-        "cmake_minimum_required(VERSION 3.16)\nproject(inferref)\n",
+        "cmake_minimum_required(VERSION 3.16)\n"
+        f"project(inferref_cpp VERSION {cmake_ver} LANGUAGES CXX)\n",
         encoding="utf-8",
     )
     (root / "cpp/include/inferref/header.hpp").write_text(
@@ -74,6 +78,40 @@ def test_version_mismatch_rejected(tmp_path: Path) -> None:
                 "0.14.9",
             ]
         )
+
+
+def test_cmake_version_mismatch_rejected(tmp_path: Path) -> None:
+    source = _make_fake_source(
+        tmp_path / "src", version="0.15.1", cmake_version="0.15.0"
+    )
+    output = tmp_path / "out"
+    with pytest.raises(
+        SystemExit, match=r"cpp/CMakeLists\.txt version '0\.15\.0' does not match pyproject '0\.15\.1'"
+    ):
+        builder.main(["--source", str(source), "--output", str(output)])
+
+    (source / "cpp/CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.16)\nproject(inferref_cpp LANGUAGES CXX)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match="could not read project version"):
+        builder.main(["--source", str(source), "--output", str(output)])
+
+    mismatched_archive = _write_tar_gz(
+        tmp_path / "inferref-cpp-0.15.1.tar.gz",
+        {
+            "inferref-cpp-0.15.1/README.md": b"# SDK\n",
+            "inferref-cpp-0.15.1/LICENSE": b"Apache-2.0\n",
+            "inferref-cpp-0.15.1/cpp/CMakeLists.txt": (
+                b"project(inferref_cpp VERSION 0.15.0 LANGUAGES CXX)\n"
+            ),
+        },
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"cpp/CMakeLists\.txt version '0\.15\.0' does not match expected '0\.15\.1'",
+    ):
+        builder.verify_cpp_archive(mismatched_archive, "0.15.1", run_cmake=False)
 
 
 def test_missing_extra_artifact_rejected(tmp_path: Path) -> None:
@@ -129,6 +167,9 @@ def test_build_and_archive_member_lists_with_extra_artifacts(
 
     with tarfile.open(cpp_archive, "r:gz") as tar:
         cpp_names = set(tar.getnames())
+        readme_member = tar.extractfile("inferref-cpp-0.15.0/README.md")
+        assert readme_member is not None
+        readme_text = readme_member.read().decode("utf-8")
     assert {
         "inferref-cpp-0.15.0/README.md",
         "inferref-cpp-0.15.0/LICENSE",
@@ -137,6 +178,9 @@ def test_build_and_archive_member_lists_with_extra_artifacts(
         "inferref-cpp-0.15.0/cpp/examples/example.cpp",
         "inferref-cpp-0.15.0/tests/fixtures/cpp_quantization_goldens/golden.json",
     } <= cpp_names
+    assert "cmake --install" in readme_text
+    assert "find_package(inferref_cpp 0.15.0 CONFIG REQUIRED)" in readme_text
+    assert "inferref::headers" in readme_text
 
     with tarfile.open(skill_archive, "r:gz") as tar:
         skill_names = set(tar.getnames())
@@ -233,25 +277,65 @@ def test_verify_cpp_archive_runs_documented_cmake_commands_outside_repo(
         {
             "inferref-cpp-0.15.0/README.md": b"# SDK\n",
             "inferref-cpp-0.15.0/LICENSE": b"Apache-2.0\n",
-            "inferref-cpp-0.15.0/cpp/CMakeLists.txt": b"project(inferref)\n",
+            "inferref-cpp-0.15.0/cpp/CMakeLists.txt": (
+                b"project(inferref_cpp VERSION 0.15.0 LANGUAGES CXX)\n"
+            ),
         },
     )
     recorded: list[tuple[list[str], Path]] = []
+    consumer_cmake_seen: list[str] = []
 
     def fake_run(command: list[str], *, cwd: Path, check: bool) -> None:
         assert check is True
         assert not cwd.resolve().is_relative_to(REPO_ROOT)
         assert (cwd / "inferref-cpp-0.15.0/cpp/CMakeLists.txt").is_file()
+        if not consumer_cmake_seen:
+            consumer_cmake_seen.append(
+                (cwd / "consumer/CMakeLists.txt").read_text(encoding="utf-8")
+            )
+            assert (cwd / "consumer/main.cpp").is_file()
         recorded.append((list(command), cwd))
 
     monkeypatch.setattr(builder.subprocess, "run", fake_run)
     builder.verify_cpp_archive(archive, "0.15.0", run_cmake=True)
 
+    assert len(recorded) == 7
+    verify_cwd = recorded[0][1]
+    install_prefix = str((verify_cwd / "install").resolve())
     assert [cmd for cmd, _ in recorded] == [
-        ["cmake", "-S", "inferref-cpp-0.15.0/cpp", "-B", "build", "-DCMAKE_BUILD_TYPE=Release"],
+        [
+            "cmake",
+            "-S",
+            "inferref-cpp-0.15.0/cpp",
+            "-B",
+            "build",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DINFERREF_CPP_WERROR=ON",
+        ],
         ["cmake", "--build", "build", "--config", "Release"],
         ["ctest", "--test-dir", "build", "-C", "Release", "--output-on-failure"],
+        ["cmake", "--install", "build", "--config", "Release", "--prefix", "install"],
+        [
+            "cmake",
+            "-S",
+            "consumer",
+            "-B",
+            "consumer-build",
+            "-DCMAKE_BUILD_TYPE=Release",
+            f"-DCMAKE_PREFIX_PATH={install_prefix}",
+        ],
+        ["cmake", "--build", "consumer-build", "--config", "Release"],
+        [
+            "ctest",
+            "--test-dir",
+            "consumer-build",
+            "-C",
+            "Release",
+            "--output-on-failure",
+        ],
     ]
+    assert "find_package(inferref_cpp 0.15.0 CONFIG REQUIRED)" in consumer_cmake_seen[0]
+    assert "inferref::headers" in consumer_cmake_seen[0]
 
 
 @pytest.mark.parametrize("omitted", ["README.md", "LICENSE", "cpp/CMakeLists.txt"])
@@ -261,7 +345,9 @@ def test_verify_cpp_archive_rejects_missing_required_file(
     files = {
         "inferref-cpp-0.15.0/README.md": b"# SDK\n",
         "inferref-cpp-0.15.0/LICENSE": b"Apache-2.0\n",
-        "inferref-cpp-0.15.0/cpp/CMakeLists.txt": b"project(inferref)\n",
+        "inferref-cpp-0.15.0/cpp/CMakeLists.txt": (
+            b"project(inferref_cpp VERSION 0.15.0 LANGUAGES CXX)\n"
+        ),
     }
     del files[f"inferref-cpp-0.15.0/{omitted}"]
     archive = _write_tar_gz(tmp_path / "inferref-cpp-0.15.0.tar.gz", files)

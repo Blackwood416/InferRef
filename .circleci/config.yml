@@ -662,6 +662,7 @@ jobs:
           name: Install and find_package smoke test
           command: |
             set -euo pipefail
+            EXPECTED_VERSION="$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
             TMPDIR="$(mktemp -d)"
             trap 'rm -rf "${TMPDIR}"' EXIT
             cmake --install cpp/build --prefix "${TMPDIR}/install"
@@ -672,7 +673,7 @@ jobs:
             printf '%s\n' \
               'cmake_minimum_required(VERSION 3.16)' \
               'project(inferref_consumer LANGUAGES CXX)' \
-              'find_package(inferref_cpp CONFIG REQUIRED)' \
+              "find_package(inferref_cpp ${EXPECTED_VERSION} CONFIG REQUIRED)" \
               'add_executable(consumer main.cpp)' \
               'target_link_libraries(consumer PRIVATE inferref::headers)' \
               > "${TMPDIR}/consumer/CMakeLists.txt"
@@ -828,12 +829,18 @@ jobs:
                 '}'
             )
 
+            $PyprojectText = Get-Content -LiteralPath (Join-Path $Root "pyproject.toml") -Raw
+            if ($PyprojectText -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+                throw "could not read project version from pyproject.toml"
+            }
+            $ExpectedVersion = $Matches[1]
+
             $FindPkg = Join-Path $Temp "find-package"
             New-Item -ItemType Directory -Force -Path $FindPkg | Out-Null
             $FindPkgCMake = @(
                 'cmake_minimum_required(VERSION 3.16)',
                 'project(inferref_find_package_consumer LANGUAGES CXX)',
-                'find_package(inferref_cpp CONFIG REQUIRED)',
+                "find_package(inferref_cpp $ExpectedVersion CONFIG REQUIRED)",
                 'add_executable(consumer main.cpp)',
                 'target_link_libraries(consumer PRIVATE inferref::headers)'
             )
@@ -843,7 +850,7 @@ jobs:
             $FindCmd = "`"$CMake`" -S `"$FindPkg`" -B `"$FindBuild`" -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release `"-DCMAKE_PREFIX_PATH=$Install`" && `"$CMake`" --build `"$FindBuild`" && `"$FindBuild\consumer.exe`""
             cmd /c "call `"$VsDevCmd`" -arch=x64 -host_arch=x64 >nul && $FindCmd"
             if ($LASTEXITCODE -ne 0) {
-                throw "find_package(inferref_cpp CONFIG REQUIRED) consumer failed"
+                throw "find_package(inferref_cpp $ExpectedVersion CONFIG REQUIRED) consumer failed"
             }
 
             $Subdir = Join-Path $Temp "add-subdirectory"

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(inferref_cpp VERSION 0.15.0 LANGUAGES CXX)
+project(inferref_cpp VERSION 0.15.1 LANGUAGES CXX)
 
 set(INFERREF_IS_TOP_LEVEL OFF)
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
