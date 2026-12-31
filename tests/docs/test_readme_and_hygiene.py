@@ -561,7 +561,7 @@ def test_cpp_windows_job_runs_install_and_consumer_smoke_tests() -> None:
     linux_markers = [
         "c++17 c++20",
         "--install cpp/build --prefix",
-        "find_package(inferref_cpp CONFIG REQUIRED)",
+        "find_package(inferref_cpp ${EXPECTED_VERSION} CONFIG REQUIRED)",
         'add_subdirectory("${INFERREF_CPP_SOURCE_DIR}" inferref_cpp)',
         "target_link_libraries(consumer PRIVATE inferref::headers)",
     ]
@@ -581,9 +581,9 @@ def test_cpp_windows_job_runs_install_and_consumer_smoke_tests() -> None:
         "/std:c++17",
         "/std:c++20",
         "/W4 /WX",
-        "-ne 14",
+        "-ne 16",
         "--install cpp/build --prefix",
-        "find_package(inferref_cpp CONFIG REQUIRED)",
+        "find_package(inferref_cpp $ExpectedVersion CONFIG REQUIRED)",
         'add_subdirectory("${INFERREF_CPP_SOURCE_DIR}" inferref_cpp)',
         "target_link_libraries(consumer PRIVATE inferref::headers)",
     ]

@@ -830,8 +830,8 @@ jobs:
                     $Count++
                 }
             }
-            if ($Count -ne 14) {
-                throw "Expected 14 standalone header checks (7 headers x 2 standards), prepared $Count"
+            if ($Count -ne 16) {
+                throw "Expected 16 standalone header checks (8 headers x 2 standards), prepared $Count"
             }
             $BatchFile = Join-Path $Temp "check_headers.cmd"
             Set-Content -LiteralPath $BatchFile -Value $BatchLines -Encoding Ascii
