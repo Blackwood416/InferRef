@@ -9,10 +9,21 @@ tests that inject a duck-typed adapter.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from inferref.frontend import HierarchicalTraceError
+    from inferref.frontend.mlx.convert import (
+        MLXConversionError,
+        materialize_array,
+        to_numpy,
+    )
+    from inferref.frontend.mlx.hierarchical import compile_mlx_step_trace
+    from inferref.frontend.mlx.mlx_lm import trace_mlx_lm_step
 
 __all__ = [
     "HierarchicalTraceError",
+    "MLXConversionError",
     "compile_mlx_step_trace",
     "materialize_array",
     "to_numpy",
@@ -35,17 +46,21 @@ def _require_mlx() -> Any:
 
 
 def __getattr__(name: str) -> Any:
-    if name in ("compile_mlx_step_trace", "HierarchicalTraceError"):
+    if name == "HierarchicalTraceError":
+        from inferref.frontend import HierarchicalTraceError
+
+        return HierarchicalTraceError
+    if name == "compile_mlx_step_trace":
         _require_mlx()
         from inferref.frontend.mlx import hierarchical
 
-        return getattr(hierarchical, name)
+        return hierarchical.compile_mlx_step_trace
     if name == "trace_mlx_lm_step":
         _require_mlx()
         from inferref.frontend.mlx import mlx_lm
 
         return mlx_lm.trace_mlx_lm_step
-    if name in ("to_numpy", "materialize_array"):
+    if name in ("MLXConversionError", "to_numpy", "materialize_array"):
         from inferref.frontend.mlx import convert
 
         return getattr(convert, name)

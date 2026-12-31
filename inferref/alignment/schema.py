@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from inferref.errors import InferRefError
+
 ALIGNMENT_FORMAT = "inferref-alignment"
 ALIGNMENT_FORMAT_VERSION = "0.1"
 ALIGNMENT_SESSION_VERSION_V0_2 = "0.2"
@@ -88,7 +90,7 @@ _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _UUID_ID = re.compile(r"^(?:al|ev)-[0-9a-fA-F]{8,}(?:-[0-9a-fA-F]{4,})*$")
 
 
-class AlignmentSchemaError(ValueError):
+class AlignmentSchemaError(InferRefError, ValueError):
     """Raised when a v0.1 alignment record is malformed."""
 
     def __init__(self, message: str, *, issues: list[dict[str, Any]] | None = None):

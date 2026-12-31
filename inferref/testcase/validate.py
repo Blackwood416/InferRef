@@ -11,6 +11,7 @@ from inferref.contracts import (
     contract_boundary_issues,
     get_contract,
 )
+from inferref.errors import InferRefError
 from inferref.ir.paths import (
     PathBoundaryError,
     is_safe_role_name,
@@ -76,7 +77,7 @@ class TestcaseValidationResult:
             raise TestcaseValidationError(self)
 
 
-class TestcaseValidationError(ValueError):
+class TestcaseValidationError(InferRefError, ValueError):
     def __init__(self, result: TestcaseValidationResult):
         self.result = result
         details = "; ".join(

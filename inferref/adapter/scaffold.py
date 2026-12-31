@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from inferref.agent.protocol import ADAPTER_FEATURES, AgentProtocolError, EngineAdapter
+from inferref.errors import InferRefError
 from inferref.testcase.requirements import derive_requirements, is_contract_id
 from inferref.testcase.validate import require_valid_testcase
 
@@ -27,7 +28,7 @@ SUPPORTED_LANGUAGES = ("cpp",)
 GENERATED_FILES = ("CMakeLists.txt", "adapter.json", "main.cpp", "README.md")
 
 
-class ScaffoldError(ValueError):
+class ScaffoldError(InferRefError, ValueError):
     """The adapter project cannot be generated from the given inputs."""
 
 

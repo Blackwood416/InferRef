@@ -10,6 +10,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import replace
+from typing import Any
 
 import numpy as np
 
@@ -510,14 +511,22 @@ def linear_scaled_fp8_reference(
         raise QuantizationError("scaled FP8 Linear output overflow in float16") from None
 
 
-def dequantize_lut(codes, spec, *, values):
+def dequantize_lut(
+    codes: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """Dispatch to the LUT-Q2/Q4 codebook dequantizer."""
     from inferref.quantization.lut import dequantize_lut as _dequantize_lut
 
     return _dequantize_lut(codes, spec, values=values)
 
 
-def validate_parameters(spec, values):
+def validate_parameters(
+    spec: QuantizationSpec,
+    values: Mapping[int, TensorView],
+) -> Any:
     if spec.scheme == "nf4/v1":
         from inferref.quantization.nf4 import nf4_parameters
 
@@ -535,7 +544,12 @@ def validate_parameters(spec, values):
     return _parameters(spec, values)
 
 
-def dequantize(codes, spec, *, values):
+def dequantize(
+    codes: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """Dispatch only explicit, validated quantization schemes."""
     if spec.scheme == "nf4/v1":
         from inferref.quantization.nf4 import dequantize_nf4
@@ -783,7 +797,13 @@ def linear_int4_reference(
     return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="float16")
 
 
-def linear_nf4_reference(inputs, weights, spec, *, values):
+def linear_nf4_reference(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """NF4 W4A16 with float32 dequantization/accumulation and float16 output."""
     if spec.scheme != "nf4/v1":
         raise QuantizationError("NF4 Linear requires nf4/v1")
@@ -806,21 +826,39 @@ def linear_int4_bf16_reference(
     return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="bfloat16")
 
 
-def linear_nf4_bf16_reference(inputs, weights, spec, *, values):
+def linear_nf4_bf16_reference(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """NF4 W4A16 bf16 I/O with float32 dequant/accum and one nearest-even bf16 output."""
     if spec.scheme != "nf4/v1":
         raise QuantizationError("NF4 Linear requires nf4/v1")
     return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="bfloat16")
 
 
-def linear_lut_q2_reference(inputs, weights, spec, *, values):
+def linear_lut_q2_reference(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """LUT-Q2 W2A16: float16 I/O, float32 dequant/matmul, single float16 cast."""
     if spec.scheme != "lut-q2/v1":
         raise QuantizationError("LUT-Q2 Linear requires lut-q2/v1")
     return _linear_reduced_precision(inputs, weights, spec, values=values, dtype="float16")
 
 
-def linear_lut_q2_bf16_reference(inputs, weights, spec, *, values):
+def linear_lut_q2_bf16_reference(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """LUT-Q2 W2A16 bf16 I/O: float32 dequant/accum, single nearest-even bf16 cast."""
     if spec.scheme != "lut-q2/v1":
         raise QuantizationError("LUT-Q2 Linear requires lut-q2/v1")
@@ -836,7 +874,13 @@ def _require_mlx_affine_scheme(spec, expected_scheme: str, label: str) -> None:
         )
 
 
-def mlx_affine_linear_w2a16(inputs, weights, spec, *, values):
+def mlx_affine_linear_w2a16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX affine uint2 W2A16: float16 I/O, float32 dequant/matmul, one cast."""
     _require_mlx_affine_scheme(spec, "mlx-affine-uint2/v1", "MLX affine W2A16")
     return _linear_reduced_precision(
@@ -844,7 +888,13 @@ def mlx_affine_linear_w2a16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_affine_linear_w2a16_bf16(inputs, weights, spec, *, values):
+def mlx_affine_linear_w2a16_bf16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX affine uint2 W2A16 bf16 I/O with one nearest-even output cast."""
     _require_mlx_affine_scheme(spec, "mlx-affine-uint2/v1", "MLX affine W2A16 bf16")
     return _linear_reduced_precision(
@@ -853,7 +903,13 @@ def mlx_affine_linear_w2a16_bf16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_affine_linear_w3a16(inputs, weights, spec, *, values):
+def mlx_affine_linear_w3a16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX affine uint3 W3A16: float16 I/O, float32 dequant/matmul, one cast."""
     _require_mlx_affine_scheme(spec, "mlx-affine-uint3/v1", "MLX affine W3A16")
     return _linear_reduced_precision(
@@ -861,7 +917,13 @@ def mlx_affine_linear_w3a16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_affine_linear_w3a16_bf16(inputs, weights, spec, *, values):
+def mlx_affine_linear_w3a16_bf16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX affine uint3 W3A16 bf16 I/O with one nearest-even output cast."""
     _require_mlx_affine_scheme(spec, "mlx-affine-uint3/v1", "MLX affine W3A16 bf16")
     return _linear_reduced_precision(
@@ -870,7 +932,13 @@ def mlx_affine_linear_w3a16_bf16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_affine_linear_w4a16(inputs, weights, spec, *, values):
+def mlx_affine_linear_w4a16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX affine uint4 W4A16: float16 I/O, float32 dequant/matmul, one cast."""
     _require_mlx_affine_scheme(spec, "mlx-affine-uint4/v1", "MLX affine W4A16")
     return _linear_reduced_precision(
@@ -878,7 +946,13 @@ def mlx_affine_linear_w4a16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_affine_linear_w4a16_bf16(inputs, weights, spec, *, values):
+def mlx_affine_linear_w4a16_bf16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX affine uint4 W4A16 bf16 I/O with one nearest-even output cast."""
     _require_mlx_affine_scheme(spec, "mlx-affine-uint4/v1", "MLX affine W4A16 bf16")
     return _linear_reduced_precision(
@@ -887,7 +961,13 @@ def mlx_affine_linear_w4a16_bf16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_affine_linear_w5a16(inputs, weights, spec, *, values):
+def mlx_affine_linear_w5a16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX affine uint5 W5A16: float16 I/O, float32 dequant/matmul, one cast."""
     _require_mlx_affine_scheme(spec, "mlx-affine-uint5/v1", "MLX affine W5A16")
     return _linear_reduced_precision(
@@ -895,7 +975,13 @@ def mlx_affine_linear_w5a16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_affine_linear_w5a16_bf16(inputs, weights, spec, *, values):
+def mlx_affine_linear_w5a16_bf16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX affine uint5 W5A16 bf16 I/O with one nearest-even output cast."""
     _require_mlx_affine_scheme(spec, "mlx-affine-uint5/v1", "MLX affine W5A16 bf16")
     return _linear_reduced_precision(
@@ -904,7 +990,13 @@ def mlx_affine_linear_w5a16_bf16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_affine_linear_w6a16(inputs, weights, spec, *, values):
+def mlx_affine_linear_w6a16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX affine uint6 W6A16: float16 I/O, float32 dequant/matmul, one cast."""
     _require_mlx_affine_scheme(spec, "mlx-affine-uint6/v1", "MLX affine W6A16")
     return _linear_reduced_precision(
@@ -912,7 +1004,13 @@ def mlx_affine_linear_w6a16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_affine_linear_w6a16_bf16(inputs, weights, spec, *, values):
+def mlx_affine_linear_w6a16_bf16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX affine uint6 W6A16 bf16 I/O with one nearest-even output cast."""
     _require_mlx_affine_scheme(spec, "mlx-affine-uint6/v1", "MLX affine W6A16 bf16")
     return _linear_reduced_precision(
@@ -921,7 +1019,13 @@ def mlx_affine_linear_w6a16_bf16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_affine_linear_w8a16(inputs, weights, spec, *, values):
+def mlx_affine_linear_w8a16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX affine uint8 W8A16: float16 I/O, float32 dequant/matmul, one cast."""
     _require_mlx_affine_scheme(spec, "mlx-affine-uint8/v1", "MLX affine W8A16")
     return _linear_reduced_precision(
@@ -929,7 +1033,13 @@ def mlx_affine_linear_w8a16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_affine_linear_w8a16_bf16(inputs, weights, spec, *, values):
+def mlx_affine_linear_w8a16_bf16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX affine uint8 W8A16 bf16 I/O with one nearest-even output cast."""
     _require_mlx_affine_scheme(spec, "mlx-affine-uint8/v1", "MLX affine W8A16 bf16")
     return _linear_reduced_precision(
@@ -947,7 +1057,13 @@ def _require_mlx_microscaling_scheme(spec, expected_scheme: str, label: str) -> 
         )
 
 
-def mlx_mxfp4_linear_w4a16(inputs, weights, spec, *, values):
+def mlx_mxfp4_linear_w4a16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX mxfp4 W4A16: float16 I/O, float32 dequant/matmul, one cast."""
     _require_mlx_microscaling_scheme(spec, "mlx-mxfp4/v1", "MLX mxfp4 W4A16")
     return _linear_reduced_precision(
@@ -956,7 +1072,13 @@ def mlx_mxfp4_linear_w4a16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_mxfp4_linear_w4a16_bf16(inputs, weights, spec, *, values):
+def mlx_mxfp4_linear_w4a16_bf16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX mxfp4 W4A16 bf16 I/O with one nearest-even output cast."""
     _require_mlx_microscaling_scheme(spec, "mlx-mxfp4/v1", "MLX mxfp4 W4A16 bf16")
     return _linear_reduced_precision(
@@ -965,7 +1087,13 @@ def mlx_mxfp4_linear_w4a16_bf16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_mxfp8_linear_w8a16(inputs, weights, spec, *, values):
+def mlx_mxfp8_linear_w8a16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX mxfp8 W8A16: float16 I/O, float32 dequant/matmul, one cast."""
     _require_mlx_microscaling_scheme(spec, "mlx-mxfp8/v1", "MLX mxfp8 W8A16")
     return _linear_reduced_precision(
@@ -974,7 +1102,13 @@ def mlx_mxfp8_linear_w8a16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_mxfp8_linear_w8a16_bf16(inputs, weights, spec, *, values):
+def mlx_mxfp8_linear_w8a16_bf16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX mxfp8 W8A16 bf16 I/O with one nearest-even output cast."""
     _require_mlx_microscaling_scheme(spec, "mlx-mxfp8/v1", "MLX mxfp8 W8A16 bf16")
     return _linear_reduced_precision(
@@ -983,7 +1117,13 @@ def mlx_mxfp8_linear_w8a16_bf16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_nvfp4_linear_w4a16(inputs, weights, spec, *, values):
+def mlx_nvfp4_linear_w4a16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX nvfp4 W4A16: float16 I/O, float32 dequant/matmul, one cast."""
     _require_mlx_microscaling_scheme(spec, "mlx-nvfp4/v1", "MLX nvfp4 W4A16")
     return _linear_reduced_precision(
@@ -992,7 +1132,13 @@ def mlx_nvfp4_linear_w4a16(inputs, weights, spec, *, values):
     )
 
 
-def mlx_nvfp4_linear_w4a16_bf16(inputs, weights, spec, *, values):
+def mlx_nvfp4_linear_w4a16_bf16(
+    inputs: np.ndarray,
+    weights: TensorView,
+    spec: QuantizationSpec,
+    *,
+    values: Mapping[int, TensorView],
+) -> np.ndarray:
     """MLX nvfp4 W4A16 bf16 I/O with one nearest-even output cast."""
     _require_mlx_microscaling_scheme(spec, "mlx-nvfp4/v1", "MLX nvfp4 W4A16 bf16")
     return _linear_reduced_precision(

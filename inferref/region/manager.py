@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
+from inferref.errors import InferRefError
 from inferref.ir.module import path_matches
 from inferref.ir.operator import Annotation
 from inferref.ir.package import TracePackage
@@ -11,7 +12,7 @@ from inferref.ir.region import CREATION_METHODS, RegionRecord
 from inferref.region.boundary import derive_boundary, nodes_between, nodes_for_module
 
 
-class RegionError(ValueError):
+class RegionError(InferRefError, ValueError):
     """Raised when a region cannot be created as requested."""
 
 

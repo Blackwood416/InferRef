@@ -31,6 +31,12 @@ from inferref.contracts.registry import (
     validate_contract_file,
     verify_contracts,
 )
+from inferref.contracts.relations import (
+    RelationError,
+    RelationEvaluationError,
+    RelationRoleError,
+    RelationSyntaxError,
+)
 from inferref.contracts.schema import (
     CONTRACT_FORMAT,
     CONTRACT_FORMAT_VERSION,
@@ -47,6 +53,10 @@ __all__ = [
     "ContractPluginStatus",
     "ContractSchemaError",
     "ExecutableContract",
+    "RelationError",
+    "RelationEvaluationError",
+    "RelationRoleError",
+    "RelationSyntaxError",
     "builtin_contracts",
     "contract_boundary_issues",
     "contract_input_issues",

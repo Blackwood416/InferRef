@@ -12,6 +12,7 @@ from inferref.testcase.extract import (
     extract_operator,
     extract_region,
 )
+from inferref.testcase.requirements import derive_requirements
 from inferref.testcase.validate import (
     TestcaseValidationError,
     TestcaseValidationIssue,
@@ -28,6 +29,7 @@ __all__ = [
     "TestcaseValidationIssue",
     "TestcaseValidationResult",
     "dedup_operators",
+    "derive_requirements",
     "extract_operator",
     "extract_region",
     "operator_signature",

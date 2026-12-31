@@ -39,6 +39,7 @@ from typing import Any
 
 import torch
 
+from inferref.frontend import HierarchicalTraceError
 from inferref.frontend.pytorch.session import TraceSession
 from inferref.ir.operator import Annotation
 from inferref.ir.package import TracePackage
@@ -80,10 +81,6 @@ MLP = "MLP"
 LINEAR = "Linear"
 
 _STEP_ID = re.compile(r"[A-Za-z0-9_.-]+")
-
-
-class HierarchicalTraceError(ValueError):
-    """Raised when a step trace cannot be compiled as requested."""
 
 
 @dataclass(frozen=True)

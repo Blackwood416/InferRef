@@ -1,5 +1,9 @@
 """Versioned scenario artifacts: ordered chains of testcases with state binding."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 from inferref.scenario.schema import (
     SCENARIO_FORMAT,
     SCENARIO_FORMAT_VERSION,
@@ -12,6 +16,14 @@ from inferref.scenario.schema import (
     load_scenario,
 )
 from inferref.scenario.validate import validate_scenario
+
+if TYPE_CHECKING:
+    from inferref.scenario.run import (
+        SCENARIO_RUN_FORMAT,
+        SCENARIO_RUN_FORMAT_VERSION,
+        STATE_MODES,
+        run_scenario,
+    )
 
 _RUN_EXPORTS = frozenset(
     {"SCENARIO_RUN_FORMAT", "SCENARIO_RUN_FORMAT_VERSION", "STATE_MODES", "run_scenario"}
@@ -35,7 +47,7 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> Any:
     """Lazily import the executor to avoid cycles with suite/agent packages."""
 
     if name in _RUN_EXPORTS:

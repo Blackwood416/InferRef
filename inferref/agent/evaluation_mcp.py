@@ -4,7 +4,32 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
+
+Field: Any
+try:
+    from pydantic import Field as _pydantic_field
+
+    Field = _pydantic_field
+except ImportError:  # pragma: no cover - optional agent extra
+    Field = None
+
+FixtureKind = Literal[
+    "synthetic",
+    "reference_derived",
+    "real_weight",
+    "end_to_end",
+    "other",
+]
+NoteCategory = Literal[
+    "missing-observation",
+    "custom-tool",
+    "external-blocker",
+    "milestone",
+    "classification-reject",
+    "classification-override",
+]
+MilestoneTag = Literal["first-correct-model"]
 
 from inferref.agent.evaluation import (
     DEFAULT_DIAGNOSTIC_MODE,
@@ -60,7 +85,12 @@ def create_evaluation_server(session: EvaluationSession) -> Any:
         return sanitize_evaluation_response(response, evaluation_session.diagnostic_mode).to_dict()
 
     @server.tool()
-    def inferref_context(path: str) -> dict[str, Any]:
+    def inferref_context(
+        path: Annotated[
+            str,
+            Field(description="Opaque evaluation URI (e.g. 'eval://visible') to inspect."),
+        ],
+    ) -> dict[str, Any]:
         """Inspect the visible testcase without exposing reference payloads."""
 
         response = evaluation_session.context(path)
@@ -69,14 +99,38 @@ def create_evaluation_server(session: EvaluationSession) -> Any:
 
     @server.tool()
     def inferref_run_engine(
-        testcase: str,
-        adapter: str,
-        runs_root: str,
-        atol: float | None = None,
-        rtol: float | None = None,
-        ignore_stride: bool = False,
-        strict_layout: bool = False,
-        first_failure: bool = True,
+        testcase: Annotated[
+            str,
+            Field(description="Opaque evaluation testcase URI returned by inferref_capabilities."),
+        ],
+        adapter: Annotated[
+            str,
+            Field(description="Opaque evaluation adapter URI returned by inferref_capabilities."),
+        ],
+        runs_root: Annotated[
+            str,
+            Field(description="Opaque evaluation runs-root URI returned by inferref_capabilities."),
+        ],
+        atol: Annotated[
+            float | None,
+            Field(description="Optional absolute tolerance override (host policy governs evaluation)."),
+        ] = None,
+        rtol: Annotated[
+            float | None,
+            Field(description="Optional relative tolerance override (host policy governs evaluation)."),
+        ] = None,
+        ignore_stride: Annotated[
+            bool,
+            Field(description="Optional stride-ignore flag (host policy governs evaluation)."),
+        ] = False,
+        strict_layout: Annotated[
+            bool,
+            Field(description="Optional strict-layout flag (host policy governs evaluation)."),
+        ] = False,
+        first_failure: Annotated[
+            bool,
+            Field(description="Optional first-failure flag (host policy governs evaluation)."),
+        ] = True,
     ) -> dict[str, Any]:
         """Run the candidate against the visible host-oracle testcase."""
 
@@ -87,12 +141,30 @@ def create_evaluation_server(session: EvaluationSession) -> Any:
 
     @server.tool()
     def inferref_alignment_init(
-        trace: str,
-        adapter: str,
-        session_dir: str | None = None,
-        name: str | None = None,
-        force: bool = False,
-        scenario: str | None = None,
+        trace: Annotated[
+            str,
+            Field(description="Opaque evaluation alignment trace URI (e.g. 'eval://alignment/trace')."),
+        ],
+        adapter: Annotated[
+            str,
+            Field(description="Opaque evaluation alignment adapter URI (e.g. 'eval://alignment/adapter')."),
+        ],
+        session_dir: Annotated[
+            str | None,
+            Field(description="Optional opaque evaluation alignment session URI."),
+        ] = None,
+        name: Annotated[
+            str | None,
+            Field(description="Optional human-readable name for the alignment session."),
+        ] = None,
+        force: Annotated[
+            bool,
+            Field(description="Overwrite an existing alignment session if present."),
+        ] = False,
+        scenario: Annotated[
+            str | None,
+            Field(description="Optional opaque evaluation scenario URI for 2D alignment."),
+        ] = None,
     ) -> dict[str, Any]:
         """Initialize an alignment session using opaque evaluation URIs."""
 
@@ -108,9 +180,18 @@ def create_evaluation_server(session: EvaluationSession) -> Any:
 
     @server.tool()
     def inferref_alignment_plan(
-        session: str | None = None,
-        trace: str | None = None,
-        adapter: str | None = None,
+        session: Annotated[
+            str | None,
+            Field(description="Opaque evaluation alignment session URI."),
+        ] = None,
+        trace: Annotated[
+            str | None,
+            Field(description="Optional opaque evaluation alignment trace URI."),
+        ] = None,
+        adapter: Annotated[
+            str | None,
+            Field(description="Optional opaque evaluation alignment adapter URI."),
+        ] = None,
     ) -> dict[str, Any]:
         """Inspect alignment candidates and the recommended next boundary."""
 
@@ -123,20 +204,66 @@ def create_evaluation_server(session: EvaluationSession) -> Any:
 
     @server.tool()
     def inferref_alignment_run(
-        session: str,
-        adapter: str,
-        limit: int = 1,
-        boundaries: list[str] | None = None,
-        continue_on_fail: bool = False,
-        engine_revision: str | None = None,
-        external_testcase: str | None = None,
-        fixture_kind: str | None = None,
-        fixture_tags: list[str] | None = None,
-        comparator: str | None = None,
-        atol: float | None = None,
-        rtol: float | None = None,
-        ignore_stride: bool = False,
-        strict_layout: bool = False,
+        session: Annotated[
+            str,
+            Field(description="Opaque evaluation alignment session URI."),
+        ],
+        adapter: Annotated[
+            str,
+            Field(description="Opaque evaluation alignment adapter URI."),
+        ],
+        limit: Annotated[
+            int,
+            Field(description="Maximum boundaries to run (must be 1 in blind evaluation)."),
+        ] = 1,
+        boundaries: Annotated[
+            list[str] | None,
+            Field(description="Optional explicit boundary ID list to execute."),
+        ] = None,
+        continue_on_fail: Annotated[
+            bool,
+            Field(description="Continue running remaining boundaries after a failure."),
+        ] = False,
+        engine_revision: Annotated[
+            str | None,
+            Field(description="Optional engine revision label recorded on evidence."),
+        ] = None,
+        external_testcase: Annotated[
+            str | None,
+            Field(description="External testcase path (disallowed in blind evaluation)."),
+        ] = None,
+        fixture_kind: Annotated[
+            FixtureKind | None,
+            Field(description="Provenance classification of the testcase fixture."),
+        ] = None,
+        fixture_tags: Annotated[
+            list[str] | None,
+            Field(description="Optional list of free-form tags attached to fixture evidence."),
+        ] = None,
+        comparator: Annotated[
+            str | None,
+            Field(description="Optional comparator plugin ID override (e.g. 'numeric/v1')."),
+        ] = None,
+        comparison_config: Annotated[
+            dict[str, Any] | None,
+            Field(description="Optional comparator-specific JSON configuration dictionary."),
+        ] = None,
+        atol: Annotated[
+            float | None,
+            Field(description="Optional absolute tolerance override for numeric comparison."),
+        ] = None,
+        rtol: Annotated[
+            float | None,
+            Field(description="Optional relative tolerance override for numeric comparison."),
+        ] = None,
+        ignore_stride: Annotated[
+            bool,
+            Field(description="Ignore tensor stride mismatches when checking layout compatibility."),
+        ] = False,
+        strict_layout: Annotated[
+            bool,
+            Field(description="Fail comparison on any tensor stride or storage-offset mismatch."),
+        ] = False,
     ) -> dict[str, Any]:
         """Execute at most one alignment boundary against the candidate engine."""
 
@@ -151,6 +278,7 @@ def create_evaluation_server(session: EvaluationSession) -> Any:
             fixture_kind=fixture_kind,
             fixture_tags=fixture_tags,
             comparator=comparator,
+            comparison_config=comparison_config,
             atol=atol,
             rtol=rtol,
             ignore_stride=ignore_stride,
@@ -159,14 +287,24 @@ def create_evaluation_server(session: EvaluationSession) -> Any:
         return _finish("inferref_alignment_run", response)
 
     @server.tool()
-    def inferref_alignment_status(session: str) -> dict[str, Any]:
+    def inferref_alignment_status(
+        session: Annotated[
+            str,
+            Field(description="Opaque evaluation alignment session URI."),
+        ],
+    ) -> dict[str, Any]:
         """Inspect alignment progress, boundary counts, and active failure."""
 
         response = evaluation_session.alignment_status(session)
         return _finish("inferref_alignment_status", response)
 
     @server.tool()
-    def inferref_alignment_summary(session: str) -> dict[str, Any]:
+    def inferref_alignment_summary(
+        session: Annotated[
+            str,
+            Field(description="Opaque evaluation alignment session URI."),
+        ],
+    ) -> dict[str, Any]:
         """Summarize alignment metrics, TFCM, and adoption ratio."""
 
         response = evaluation_session.alignment_summary(session)
@@ -174,8 +312,14 @@ def create_evaluation_server(session: EvaluationSession) -> Any:
 
     @server.tool()
     def inferref_alignment_narrow(
-        session: str,
-        boundary: str | None = None,
+        session: Annotated[
+            str,
+            Field(description="Opaque evaluation alignment session URI."),
+        ],
+        boundary: Annotated[
+            str | None,
+            Field(description="Optional boundary ID to narrow from instead of the active failing boundary."),
+        ] = None,
     ) -> dict[str, Any]:
         """Compute the smallest confirmed failing boundary and classification."""
 
@@ -184,14 +328,38 @@ def create_evaluation_server(session: EvaluationSession) -> Any:
 
     @server.tool()
     def inferref_alignment_note(
-        session: str,
-        boundary: str,
-        category: str,
-        text: str,
-        duration_minutes: float | None = None,
-        milestone: str | None = None,
-        target: str | None = None,
-        author: str = "agent",
+        session: Annotated[
+            str,
+            Field(description="Opaque evaluation alignment session URI."),
+        ],
+        boundary: Annotated[
+            str,
+            Field(description="Boundary ID that this manual note applies to."),
+        ],
+        category: Annotated[
+            NoteCategory,
+            Field(description="Structured category for the manual note evidence."),
+        ],
+        text: Annotated[
+            str,
+            Field(description="Human- or agent-authored explanation recorded in the note."),
+        ],
+        duration_minutes: Annotated[
+            float | None,
+            Field(description="Optional investigation time spent in minutes."),
+        ] = None,
+        milestone: Annotated[
+            MilestoneTag | None,
+            Field(description="Optional milestone tag (e.g. 'first-correct-model' to close TFCM timing)."),
+        ] = None,
+        target: Annotated[
+            str | None,
+            Field(description="Optional failure-domain target when overriding or rejecting a classification."),
+        ] = None,
+        author: Annotated[
+            str,
+            Field(description="Author identifier recorded on the note evidence."),
+        ] = "agent",
     ) -> dict[str, Any]:
         """Record manual note evidence for an alignment boundary."""
 
@@ -209,9 +377,18 @@ def create_evaluation_server(session: EvaluationSession) -> Any:
 
     @server.tool()
     def inferref_alignment_report(
-        session: str,
-        output: str | None = None,
-        json_sidecar: str | None = None,
+        session: Annotated[
+            str,
+            Field(description="Opaque evaluation alignment session URI."),
+        ],
+        output: Annotated[
+            str | None,
+            Field(description="Optional opaque evaluation output URI for the Markdown report."),
+        ] = None,
+        json_sidecar: Annotated[
+            str | None,
+            Field(description="Optional opaque evaluation output URI for the JSON sidecar."),
+        ] = None,
     ) -> dict[str, Any]:
         """Generate the host-owned alignment report and JSON sidecar."""
 
@@ -222,9 +399,18 @@ def create_evaluation_server(session: EvaluationSession) -> Any:
 
     @server.tool()
     def inferref_verify_patch(
-        session: str,
-        rebuild: bool = False,
-        include_neighbors: bool = True,
+        session: Annotated[
+            str,
+            Field(description="Opaque evaluation alignment session URI."),
+        ],
+        rebuild: Annotated[
+            bool,
+            Field(description="Run the adapter's configured build command before verifying the patch."),
+        ] = False,
+        include_neighbors: Annotated[
+            bool,
+            Field(description="Also re-run immediate upstream and downstream neighbor boundaries for regressions."),
+        ] = True,
     ) -> dict[str, Any]:
         """Verify the candidate engine patch against the alignment session."""
 

@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib import import_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -23,6 +23,25 @@ from inferref.quantization.spec import (
     QuantizationError,
     QuantizationSpec,
 )
+
+if TYPE_CHECKING:
+    from inferref.quantization.importers.awq import import_awq
+    from inferref.quantization.importers.gguf import (
+        GGUFModel,
+        GGUFTensorInfo,
+        import_gguf,
+        parse_gguf,
+    )
+    from inferref.quantization.importers.gptq import import_gptq
+    from inferref.quantization.importers.mlx import (
+        import_mlx_affine_linear_testcase,
+        import_mlx_affine_weight,
+        import_mlx_microscaling_linear_testcase,
+        import_mlx_microscaling_weight,
+        read_safetensors,
+        unpack_mlx_uint32_weight,
+    )
+    from inferref.quantization.importers.torchao import import_torchao
 
 _PACKED_STATE_KEYS = frozenset(
     {"qweight", "qzeros", "scales", "bits", "group_size", "desc_act"}
@@ -243,11 +262,12 @@ _EXPORTS = {
     "import_mlx_microscaling_weight": "mlx",
     "import_torchao": "torchao",
     "parse_gguf": "gguf",
+    "read_safetensors": "mlx",
     "unpack_mlx_uint32_weight": "mlx",
 }
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> Any:
     module_name = _EXPORTS.get(name)
     if module_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -269,5 +289,6 @@ __all__ = [
     "import_mlx_microscaling_weight",
     "import_torchao",
     "parse_gguf",
+    "read_safetensors",
     "unpack_mlx_uint32_weight",
 ]

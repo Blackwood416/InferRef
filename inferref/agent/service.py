@@ -784,6 +784,7 @@ def alignment_run(
     fixture_tags: Sequence[str] = (),
     external_testcase: str | Path | None = None,
     comparator: str | None = None,
+    comparison_config: Mapping[str, Any] | None = None,
     atol: float | None = None,
     rtol: float | None = None,
     ignore_stride: bool = False,
@@ -852,6 +853,8 @@ def alignment_run(
         merged_comparator_overrides = dict(comparator_overrides or {})
         if comparator:
             merged_comparator_overrides["comparator"] = comparator
+        if comparison_config is not None:
+            merged_comparator_overrides["comparison_config"] = dict(comparison_config)
         if atol is not None:
             merged_comparator_overrides["atol"] = atol
         if rtol is not None:

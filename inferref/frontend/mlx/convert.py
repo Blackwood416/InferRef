@@ -16,6 +16,8 @@ from typing import Any
 
 import numpy as np
 
+from inferref.errors import InferRefError
+
 #: InferRef dtype names this frontend can materialize from an MLX array.
 SUPPORTED_DTYPES = (
     "float32",
@@ -40,7 +42,7 @@ _NUMPY_DTYPES: dict[str, np.dtype] = {
 }
 
 
-class MLXConversionError(ValueError):
+class MLXConversionError(InferRefError, ValueError):
     """Raised when an MLX array cannot be represented faithfully in InferRef."""
 
 

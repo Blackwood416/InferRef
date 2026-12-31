@@ -13,13 +13,14 @@ from typing import Any
 from inferref.comparators.numeric import NUMERIC_COMPARATOR_ID
 from inferref.comparators.registry import get_comparator
 from inferref.comparison.keys import clean_custom_config
+from inferref.errors import InferRefError
 
 COMPARISON_SPEC_FORMAT = "inferref-comparison"
 COMPARISON_SPEC_VERSION = "0.1"
 COMPARISON_SPEC_READ_VERSIONS = ("0.1",)
 
 
-class ComparisonSpecValidationError(ValueError):
+class ComparisonSpecValidationError(InferRefError, ValueError):
     """Raised when a Comparison Spec violates its wire contract or schema."""
 
 

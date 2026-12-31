@@ -30,6 +30,7 @@ from inferref.contracts import (
     contract_boundary_issues,
     get_contract,
 )
+from inferref.errors import InferRefError
 from inferref.ir.operator import OperatorRecord
 from inferref.ir.package import TracePackage
 from inferref.ir.paths import is_safe_role_name
@@ -50,7 +51,7 @@ from inferref.testcase.requirements import derive_requirements, is_contract_id
 from inferref.testcase.validate import validate_testcase
 
 
-class ExtractionError(RuntimeError):
+class ExtractionError(InferRefError, RuntimeError):
     """Raised when a testcase cannot be produced from the trace."""
 
 

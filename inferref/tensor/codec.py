@@ -42,6 +42,8 @@ from typing import Any, BinaryIO
 
 import numpy as np
 
+from inferref.errors import InferRefError
+
 from inferref.ir.dtypes import (
     FLOAT8_DTYPES,
     PACKED_DTYPE_BITS,
@@ -81,7 +83,7 @@ def header_size_for_rank(rank: int) -> int:
     return (fixed + 7) // 8 * 8
 
 
-class IRTensorError(ValueError):
+class IRTensorError(InferRefError, ValueError):
     """Raised when an ``.irtensor`` file is malformed or unsupported."""
 
 

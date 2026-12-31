@@ -26,6 +26,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
+from inferref.errors import InferRefError
 from inferref.ir.paths import PathBoundaryError, resolve_contained_path
 
 if TYPE_CHECKING:
@@ -38,7 +39,7 @@ _BINARY_HASH_CACHE: OrderedDict[tuple[str, int, int, int, str], str] = OrderedDi
 _BINARY_HASH_CACHE_LOCK = threading.Lock()
 
 
-class HashingError(ValueError):
+class HashingError(InferRefError, ValueError):
     """Raised when a path cannot be hashed safely."""
 
 

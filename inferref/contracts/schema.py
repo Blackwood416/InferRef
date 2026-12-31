@@ -20,6 +20,7 @@ from inferref.contracts.relations import (
     parse,
     relation_roles,
 )
+from inferref.errors import InferRefError
 from inferref.quantization.artifacts import QUANTIZATION_FEATURES
 
 CONTRACT_FORMAT = "inferref-contract"
@@ -53,7 +54,7 @@ BoundaryValidator = Callable[
 ]
 
 
-class ContractSchemaError(ValueError):
+class ContractSchemaError(InferRefError, ValueError):
     """A contract descriptor or file is invalid.
 
     ``code`` is one of the stable error codes from section 14

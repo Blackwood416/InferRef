@@ -6,7 +6,33 @@ import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
+
+Field: Any
+try:
+    from pydantic import Field as _pydantic_field
+
+    Field = _pydantic_field
+except ImportError:  # pragma: no cover - optional agent extra
+    Field = None
+
+StateMode = Literal["reference", "engine"]
+FixtureKind = Literal[
+    "synthetic",
+    "reference_derived",
+    "real_weight",
+    "end_to_end",
+    "other",
+]
+NoteCategory = Literal[
+    "missing-observation",
+    "custom-tool",
+    "external-blocker",
+    "milestone",
+    "classification-reject",
+    "classification-override",
+]
+MilestoneTag = Literal["first-correct-model"]
 
 from inferref.agent.path_policy import MCPPathPolicy
 from inferref.agent.protocol import AgentResponse
@@ -49,8 +75,9 @@ def create_server(
         "inferref",
         title="InferRef",
         description=(
-            "Trace inspection, testcase extraction, engine comparison, and "
-            "stateful scenario execution"
+            "Trace inspection, testcase extraction, engine comparison, "
+            "stateful scenario execution, alignment orchestration, and "
+            "patch verification"
         ),
         instructions=(
             "Call inferref_capabilities first. Inspect an artifact with "
@@ -69,7 +96,12 @@ def create_server(
         return payload
 
     @server.tool()
-    def inferref_context(path: str) -> dict[str, Any]:
+    def inferref_context(
+        path: Annotated[
+            str,
+            Field(description="Path to an InferRef trace package or standalone testcase directory."),
+        ],
+    ) -> dict[str, Any]:
         """Summarise and validate an InferRef trace or standalone testcase."""
 
         try:
@@ -82,14 +114,38 @@ def create_server(
 
     @server.tool()
     def inferref_extract_testcase(
-        trace: str,
-        output: str,
-        region: str | None = None,
-        op_id: int | None = None,
-        name: str | None = None,
-        input_names: list[str] | None = None,
-        output_names: list[str] | None = None,
-        contracts: list[str] | None = None,
+        trace: Annotated[
+            str,
+            Field(description="Path to the source InferRef trace package directory."),
+        ],
+        output: Annotated[
+            str,
+            Field(description="Destination directory where the extracted testcase will be written."),
+        ],
+        region: Annotated[
+            str | None,
+            Field(description="Region name or ID to extract (mutually exclusive with op_id)."),
+        ] = None,
+        op_id: Annotated[
+            int | None,
+            Field(description="Operator ID to extract as a single-op testcase (mutually exclusive with region)."),
+        ] = None,
+        name: Annotated[
+            str | None,
+            Field(description="Optional display name override for the extracted testcase."),
+        ] = None,
+        input_names: Annotated[
+            list[str] | None,
+            Field(description="Optional ordered list of logical names to assign to testcase inputs."),
+        ] = None,
+        output_names: Annotated[
+            list[str] | None,
+            Field(description="Optional ordered list of logical names to assign to testcase outputs."),
+        ] = None,
+        contracts: Annotated[
+            list[str] | None,
+            Field(description="Optional list of executable contract IDs to attach to the testcase."),
+        ] = None,
     ) -> dict[str, Any]:
         """Extract one operator or region as a portable engine testcase."""
 
@@ -113,15 +169,42 @@ def create_server(
 
     @server.tool()
     def inferref_compare_outputs(
-        testcase: str,
-        engine_output: str,
-        comparator: str | None = None,
-        comparison_config: dict[str, Any] | None = None,
-        atol: float | None = None,
-        rtol: float | None = None,
-        ignore_stride: bool = False,
-        strict_layout: bool = False,
-        first_failure: bool = True,
+        testcase: Annotated[
+            str,
+            Field(description="Path to the standalone testcase directory containing reference outputs."),
+        ],
+        engine_output: Annotated[
+            str,
+            Field(description="Path to the directory containing engine output tensors to compare."),
+        ],
+        comparator: Annotated[
+            str | None,
+            Field(description="Optional comparator plugin ID override (e.g. 'numeric/v1')."),
+        ] = None,
+        comparison_config: Annotated[
+            dict[str, Any] | None,
+            Field(description="Optional comparator-specific JSON configuration dictionary."),
+        ] = None,
+        atol: Annotated[
+            float | None,
+            Field(description="Optional absolute tolerance override for numeric comparison."),
+        ] = None,
+        rtol: Annotated[
+            float | None,
+            Field(description="Optional relative tolerance override for numeric comparison."),
+        ] = None,
+        ignore_stride: Annotated[
+            bool,
+            Field(description="Ignore tensor stride mismatches when checking layout compatibility."),
+        ] = False,
+        strict_layout: Annotated[
+            bool,
+            Field(description="Fail comparison on any tensor stride or storage-offset mismatch."),
+        ] = False,
+        first_failure: Annotated[
+            bool,
+            Field(description="Localise and report the first diverging output element."),
+        ] = True,
     ) -> dict[str, Any]:
         """Compare engine tensors with a testcase and localise the first divergence."""
 
@@ -148,16 +231,46 @@ def create_server(
 
     @server.tool()
     def inferref_run_engine(
-        testcase: str,
-        adapter: str,
-        runs_root: str,
-        comparator: str | None = None,
-        comparison_config: dict[str, Any] | None = None,
-        atol: float | None = None,
-        rtol: float | None = None,
-        ignore_stride: bool = False,
-        strict_layout: bool = False,
-        first_failure: bool = True,
+        testcase: Annotated[
+            str,
+            Field(description="Path to the standalone testcase directory to execute."),
+        ],
+        adapter: Annotated[
+            str,
+            Field(description="Path to the trusted engine adapter JSON configuration file."),
+        ],
+        runs_root: Annotated[
+            str,
+            Field(description="Writable root directory where isolated engine run outputs are stored."),
+        ],
+        comparator: Annotated[
+            str | None,
+            Field(description="Optional comparator plugin ID override (e.g. 'numeric/v1')."),
+        ] = None,
+        comparison_config: Annotated[
+            dict[str, Any] | None,
+            Field(description="Optional comparator-specific JSON configuration dictionary."),
+        ] = None,
+        atol: Annotated[
+            float | None,
+            Field(description="Optional absolute tolerance override for numeric comparison."),
+        ] = None,
+        rtol: Annotated[
+            float | None,
+            Field(description="Optional relative tolerance override for numeric comparison."),
+        ] = None,
+        ignore_stride: Annotated[
+            bool,
+            Field(description="Ignore tensor stride mismatches when checking layout compatibility."),
+        ] = False,
+        strict_layout: Annotated[
+            bool,
+            Field(description="Fail comparison on any tensor stride or storage-offset mismatch."),
+        ] = False,
+        first_failure: Annotated[
+            bool,
+            Field(description="Localise and report the first diverging output element."),
+        ] = True,
     ) -> dict[str, Any]:
         """Run a trusted adapter in a fresh directory and compare its output."""
 
@@ -184,18 +297,54 @@ def create_server(
 
     @server.tool()
     def inferref_run_scenario(
-        scenario: str,
-        adapter: str,
-        runs_root: str,
-        state_mode: str = "reference",
-        compare_state: bool = False,
-        comparator: str | None = None,
-        comparison_config: dict[str, Any] | None = None,
-        atol: float | None = None,
-        rtol: float | None = None,
-        ignore_stride: bool = False,
-        strict_layout: bool = False,
-        first_failure: bool = True,
+        scenario: Annotated[
+            str,
+            Field(description="Path to the scenario directory or scenario.json manifest."),
+        ],
+        adapter: Annotated[
+            str,
+            Field(description="Path to the trusted engine adapter JSON configuration file."),
+        ],
+        runs_root: Annotated[
+            str,
+            Field(description="Writable root directory where scenario step outputs are stored."),
+        ],
+        state_mode: Annotated[
+            StateMode,
+            Field(description="State threading mode across steps: 'reference' or 'engine'."),
+        ] = "reference",
+        compare_state: Annotated[
+            bool,
+            Field(description="Also compare intermediate state tensors after each scenario step."),
+        ] = False,
+        comparator: Annotated[
+            str | None,
+            Field(description="Optional comparator plugin ID override (e.g. 'numeric/v1')."),
+        ] = None,
+        comparison_config: Annotated[
+            dict[str, Any] | None,
+            Field(description="Optional comparator-specific JSON configuration dictionary."),
+        ] = None,
+        atol: Annotated[
+            float | None,
+            Field(description="Optional absolute tolerance override for numeric comparison."),
+        ] = None,
+        rtol: Annotated[
+            float | None,
+            Field(description="Optional relative tolerance override for numeric comparison."),
+        ] = None,
+        ignore_stride: Annotated[
+            bool,
+            Field(description="Ignore tensor stride mismatches when checking layout compatibility."),
+        ] = False,
+        strict_layout: Annotated[
+            bool,
+            Field(description="Fail comparison on any tensor stride or storage-offset mismatch."),
+        ] = False,
+        first_failure: Annotated[
+            bool,
+            Field(description="Localise and report the first diverging output element."),
+        ] = True,
     ) -> dict[str, Any]:
         """Run a stateful scenario chain through a trusted engine adapter."""
 
@@ -224,12 +373,30 @@ def create_server(
 
     @server.tool()
     def inferref_alignment_init(
-        trace: str,
-        adapter: str,
-        session_dir: str | None = None,
-        name: str | None = None,
-        force: bool = False,
-        scenario: str | None = None,
+        trace: Annotated[
+            str,
+            Field(description="Path to the reference InferRef trace package directory."),
+        ],
+        adapter: Annotated[
+            str,
+            Field(description="Path to the trusted engine adapter JSON configuration file."),
+        ],
+        session_dir: Annotated[
+            str | None,
+            Field(description="Writable directory for the alignment session (defaults to ./alignment)."),
+        ] = None,
+        name: Annotated[
+            str | None,
+            Field(description="Optional human-readable name for the alignment session."),
+        ] = None,
+        force: Annotated[
+            bool,
+            Field(description="Overwrite an existing alignment session directory if present."),
+        ] = False,
+        scenario: Annotated[
+            str | None,
+            Field(description="Optional path to a multi-step scenario for 2D temporal/spatial alignment."),
+        ] = None,
     ) -> dict[str, Any]:
         """Initialize an InferRef alignment session."""
         try:
@@ -255,9 +422,18 @@ def create_server(
 
     @server.tool()
     def inferref_alignment_plan(
-        session: str | None = None,
-        trace: str | None = None,
-        adapter: str | None = None,
+        session: Annotated[
+            str | None,
+            Field(description="Path to an existing alignment session directory."),
+        ] = None,
+        trace: Annotated[
+            str | None,
+            Field(description="Path to a trace package when planning without an existing session."),
+        ] = None,
+        adapter: Annotated[
+            str | None,
+            Field(description="Path to an engine adapter when planning without an existing session."),
+        ] = None,
     ) -> dict[str, Any]:
         """Inspect alignment candidates and recommended next boundary."""
         try:
@@ -276,20 +452,66 @@ def create_server(
 
     @server.tool()
     def inferref_alignment_run(
-        session: str,
-        adapter: str,
-        limit: int = 1,
-        boundaries: list[str] | None = None,
-        continue_on_fail: bool = False,
-        engine_revision: str | None = None,
-        external_testcase: str | None = None,
-        fixture_kind: str | None = None,
-        fixture_tags: list[str] | None = None,
-        comparator: str | None = None,
-        atol: float | None = None,
-        rtol: float | None = None,
-        ignore_stride: bool = False,
-        strict_layout: bool = False,
+        session: Annotated[
+            str,
+            Field(description="Path to the alignment session directory."),
+        ],
+        adapter: Annotated[
+            str,
+            Field(description="Path to the trusted engine adapter JSON configuration file."),
+        ],
+        limit: Annotated[
+            int,
+            Field(description="Maximum number of boundaries to execute in this call."),
+        ] = 1,
+        boundaries: Annotated[
+            list[str] | None,
+            Field(description="Optional explicit list of boundary IDs to run instead of the planner recommendation."),
+        ] = None,
+        continue_on_fail: Annotated[
+            bool,
+            Field(description="Continue running remaining boundaries even after a boundary fails."),
+        ] = False,
+        engine_revision: Annotated[
+            str | None,
+            Field(description="Optional engine revision label (e.g. git SHA) recorded on evidence."),
+        ] = None,
+        external_testcase: Annotated[
+            str | None,
+            Field(description="Optional path to an external standalone testcase for a single boundary."),
+        ] = None,
+        fixture_kind: Annotated[
+            FixtureKind | None,
+            Field(description="Provenance classification of the testcase fixture (required with external_testcase)."),
+        ] = None,
+        fixture_tags: Annotated[
+            list[str] | None,
+            Field(description="Optional list of free-form tags attached to fixture evidence."),
+        ] = None,
+        comparator: Annotated[
+            str | None,
+            Field(description="Optional comparator plugin ID override (e.g. 'numeric/v1')."),
+        ] = None,
+        comparison_config: Annotated[
+            dict[str, Any] | None,
+            Field(description="Optional comparator-specific JSON configuration dictionary."),
+        ] = None,
+        atol: Annotated[
+            float | None,
+            Field(description="Optional absolute tolerance override for numeric comparison."),
+        ] = None,
+        rtol: Annotated[
+            float | None,
+            Field(description="Optional relative tolerance override for numeric comparison."),
+        ] = None,
+        ignore_stride: Annotated[
+            bool,
+            Field(description="Ignore tensor stride mismatches when checking layout compatibility."),
+        ] = False,
+        strict_layout: Annotated[
+            bool,
+            Field(description="Fail comparison on any tensor stride or storage-offset mismatch."),
+        ] = False,
     ) -> dict[str, Any]:
         """Execute boundary alignment runs against an explicit engine adapter."""
         try:
@@ -310,6 +532,7 @@ def create_server(
             fixture_kind=fixture_kind,
             fixture_tags=fixture_tags or (),
             comparator=comparator,
+            comparison_config=comparison_config,
             atol=atol,
             rtol=rtol,
             ignore_stride=ignore_stride,
@@ -318,7 +541,12 @@ def create_server(
         ).to_dict()
 
     @server.tool()
-    def inferref_alignment_status(session: str) -> dict[str, Any]:
+    def inferref_alignment_status(
+        session: Annotated[
+            str,
+            Field(description="Path to the alignment session directory."),
+        ],
+    ) -> dict[str, Any]:
         """Inspect alignment session progress, boundary counts, and active failure."""
         try:
             allowed_session = policy.read(session, kind="alignment session")
@@ -328,7 +556,12 @@ def create_server(
         return alignment_status(allowed_session, access_policy=policy.read).to_dict()
 
     @server.tool()
-    def inferref_alignment_summary(session: str) -> dict[str, Any]:
+    def inferref_alignment_summary(
+        session: Annotated[
+            str,
+            Field(description="Path to the alignment session directory."),
+        ],
+    ) -> dict[str, Any]:
         """Summarize alignment metrics, TFCM, and adoption ratio (compact Spec §11.3)."""
         try:
             allowed_session = policy.read(session, kind="alignment session")
@@ -339,8 +572,14 @@ def create_server(
 
     @server.tool()
     def inferref_alignment_narrow(
-        session: str,
-        boundary: str | None = None,
+        session: Annotated[
+            str,
+            Field(description="Path to the alignment session directory."),
+        ],
+        boundary: Annotated[
+            str | None,
+            Field(description="Optional boundary ID to narrow from instead of the active failing boundary."),
+        ] = None,
     ) -> dict[str, Any]:
         """Compute smallest confirmed failing boundary and failure domain classification."""
         try:
@@ -352,14 +591,38 @@ def create_server(
 
     @server.tool()
     def inferref_alignment_note(
-        session: str,
-        boundary: str,
-        category: str,
-        text: str,
-        duration_minutes: float | None = None,
-        milestone: str | None = None,
-        target: str | None = None,
-        author: str = "agent",
+        session: Annotated[
+            str,
+            Field(description="Path to the alignment session directory."),
+        ],
+        boundary: Annotated[
+            str,
+            Field(description="Boundary ID that this manual note applies to."),
+        ],
+        category: Annotated[
+            NoteCategory,
+            Field(description="Structured category for the manual note evidence."),
+        ],
+        text: Annotated[
+            str,
+            Field(description="Human- or agent-authored explanation recorded in the note."),
+        ],
+        duration_minutes: Annotated[
+            float | None,
+            Field(description="Optional investigation time spent in minutes."),
+        ] = None,
+        milestone: Annotated[
+            MilestoneTag | None,
+            Field(description="Optional milestone tag (e.g. 'first-correct-model' to close TFCM timing)."),
+        ] = None,
+        target: Annotated[
+            str | None,
+            Field(description="Optional failure-domain target when overriding or rejecting a classification."),
+        ] = None,
+        author: Annotated[
+            str,
+            Field(description="Author identifier recorded on the note evidence."),
+        ] = "agent",
     ) -> dict[str, Any]:
         """Record human/agent manual note evidence."""
         try:
@@ -382,9 +645,18 @@ def create_server(
 
     @server.tool()
     def inferref_alignment_report(
-        session: str,
-        output: str | None = None,
-        json_sidecar: str | None = None,
+        session: Annotated[
+            str,
+            Field(description="Path to the alignment session directory."),
+        ],
+        output: Annotated[
+            str | None,
+            Field(description="Optional output path for the generated Markdown alignment report."),
+        ] = None,
+        json_sidecar: Annotated[
+            str | None,
+            Field(description="Optional output path for the structured JSON sidecar report."),
+        ] = None,
     ) -> dict[str, Any]:
         """Generate markdown and JSON sidecar alignment reports."""
         try:
@@ -403,9 +675,18 @@ def create_server(
 
     @server.tool()
     def inferref_verify_patch(
-        session: str,
-        rebuild: bool = False,
-        include_neighbors: bool = True,
+        session: Annotated[
+            str,
+            Field(description="Path to the alignment session directory."),
+        ],
+        rebuild: Annotated[
+            bool,
+            Field(description="Run the adapter's configured build command before verifying the patch."),
+        ] = False,
+        include_neighbors: Annotated[
+            bool,
+            Field(description="Also re-run immediate upstream and downstream neighbor boundaries for regressions."),
+        ] = True,
     ) -> dict[str, Any]:
         """Verify an engine patch against an alignment session."""
         try:

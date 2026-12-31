@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from inferref.errors import InferRefError
 from inferref.ir.paths import PathBoundaryError, resolve_contained_path
 from inferref.testcase.validate import validate_testcase
 
@@ -25,7 +26,7 @@ SCENARIO_MANIFEST = "scenario.json"
 _VALUE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
-class ScenarioError(ValueError):
+class ScenarioError(InferRefError, ValueError):
     """Raised when a scenario manifest is structurally invalid."""
 
     def __init__(self, issues: list[dict[str, Any]]):
