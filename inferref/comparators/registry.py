@@ -125,11 +125,18 @@ def _plugin_entry_points() -> list[Any]:
 def _load_plugin(entry: Any) -> ComparatorPlugin:
     """Load and validate one comparator plugin entry point."""
     target = entry.load()
-    if callable(target) and not isinstance(target, ComparatorPlugin):
+    if isinstance(target, type):
+        plugin = target()
+    elif callable(target) and not isinstance(target, ComparatorPlugin):
         plugin = target()
     else:
         plugin = target
 
+    if isinstance(plugin, type):
+        raise ValueError(
+            f"comparator entry point {entry.name!r} returned an uninstantiated class "
+            f"{plugin.__name__!r}; expected a ComparatorPlugin instance"
+        )
     if not hasattr(plugin, "id") or not hasattr(plugin, "validate_config") or not hasattr(plugin, "compare"):
         raise ValueError(
             f"comparator entry point {entry.name!r} returned an object not conforming to ComparatorPlugin protocol"

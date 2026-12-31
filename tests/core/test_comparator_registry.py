@@ -53,8 +53,6 @@ class MockEntry:
         self.dist = dist or MockDistribution()
 
     def load(self) -> object:
-        if callable(self._factory) and not isinstance(self._factory, ComparatorPlugin):
-            return self._factory()
         return self._factory
 
 
@@ -264,6 +262,294 @@ def test_entry_point_invalid_protocol_reported_as_error(monkeypatch: pytest.Monk
     assert len(verified) == 1
     assert verified[0].status == "error"
     assert "ComparatorPlugin" in (verified[0].error or "")
+
+
+def test_entry_point_class_instantiated_and_runnable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    validated_configs: list[dict[str, Any] | None] = []
+
+    class ClassPlugin:
+        id = "vision/class-plugin/v1"
+
+        def __init__(self) -> None:
+            self.tag = "instantiated"
+
+        def validate_config(self, config: dict[str, Any] | None = None) -> None:
+            assert isinstance(self, ClassPlugin)
+            validated_configs.append(config)
+            if config and config.get("bad"):
+                raise ValueError("bad config")
+
+        def compare(
+            self,
+            ref: ArtifactSet,
+            act: ArtifactSet,
+            config: dict[str, Any] | None = None,
+        ) -> ComparatorResult:
+            return ComparatorResult(
+                status="pass",
+                comparator=self.id,
+                metrics={"tag": self.tag},
+            )
+
+    _install_entry_points(
+        monkeypatch,
+        [MockEntry("vision/class-plugin/v1", "pkg:ClassPlugin", ClassPlugin)],
+    )
+
+    verified = verify_comparators()
+    assert len(verified) == 1
+    assert verified[0].status == "loaded"
+    assert verified[0].comparator_id == "vision/class-plugin/v1"
+
+    comp = get_comparator("vision/class-plugin/v1")
+    assert comp is not None
+    assert not isinstance(comp, type)
+    assert isinstance(comp, ClassPlugin)
+    assert isinstance(comp, ComparatorPlugin)
+
+    ref_file = _write_irtensor(tmp_path / "ref" / "y.irtensor", np.array([1.0], dtype=np.float32))
+    act_file = _write_irtensor(tmp_path / "act" / "y.irtensor", np.array([1.0], dtype=np.float32))
+    ref_set: ArtifactSet = {"y": Artifact("y", ref_file)}
+    act_set: ArtifactSet = {"y": Artifact("y", act_file)}
+
+    result = run_comparator("vision/class-plugin/v1", ref_set, act_set, config={"ok": True})
+    assert result.status == "pass"
+    assert result.metrics == {"tag": "instantiated"}
+    assert validated_configs == [{"ok": True}]
+
+    bad_result = run_comparator("vision/class-plugin/v1", ref_set, act_set, config={"bad": True})
+    assert bad_result.status == "error"
+    assert "bad config" in (bad_result.first_failure or {}).get("message", "")
+
+
+def test_entry_point_factory_callable_returns_instance(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    class FactoryPlugin:
+        id = "vision/factory-plugin/v1"
+
+        def validate_config(self, config: dict[str, Any] | None = None) -> None:
+            pass
+
+        def compare(
+            self,
+            ref: ArtifactSet,
+            act: ArtifactSet,
+            config: dict[str, Any] | None = None,
+        ) -> ComparatorResult:
+            return ComparatorResult(status="pass", comparator=self.id)
+
+    def make_plugin() -> FactoryPlugin:
+        nonlocal calls
+        calls += 1
+        return FactoryPlugin()
+
+    _install_entry_points(
+        monkeypatch,
+        [MockEntry("vision/factory-plugin/v1", "pkg:make_plugin", make_plugin)],
+    )
+
+    comp = get_comparator("vision/factory-plugin/v1")
+    assert comp is not None
+    assert not isinstance(comp, type)
+    assert isinstance(comp, FactoryPlugin)
+    assert calls == 1
+
+
+def test_entry_point_preinstantiated_object_returned_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class PreInstantiatedPlugin:
+        id = "vision/preinstantiated/v1"
+
+        def validate_config(self, config: dict[str, Any] | None = None) -> None:
+            pass
+
+        def compare(
+            self,
+            ref: ArtifactSet,
+            act: ArtifactSet,
+            config: dict[str, Any] | None = None,
+        ) -> ComparatorResult:
+            return ComparatorResult(status="pass", comparator=self.id)
+
+    instance = PreInstantiatedPlugin()
+    _install_entry_points(
+        monkeypatch,
+        [MockEntry("vision/preinstantiated/v1", "pkg:INSTANCE", instance)],
+    )
+
+    comp = get_comparator("vision/preinstantiated/v1")
+    assert comp is instance
+
+
+def test_entry_point_callable_instance_not_invoked(monkeypatch: pytest.MonkeyPatch) -> None:
+    class CallableInstancePlugin:
+        id = "vision/callable-instance/v1"
+
+        def __init__(self) -> None:
+            self.call_count = 0
+
+        def __call__(self) -> object:
+            self.call_count += 1
+            raise AssertionError("pre-instantiated callable plugin must not be invoked")
+
+        def validate_config(self, config: dict[str, Any] | None = None) -> None:
+            pass
+
+        def compare(
+            self,
+            ref: ArtifactSet,
+            act: ArtifactSet,
+            config: dict[str, Any] | None = None,
+        ) -> ComparatorResult:
+            return ComparatorResult(status="pass", comparator=self.id)
+
+    instance = CallableInstancePlugin()
+    _install_entry_points(
+        monkeypatch,
+        [MockEntry("vision/callable-instance/v1", "pkg:CALLABLE_INSTANCE", instance)],
+    )
+
+    verified = verify_comparators()
+    assert len(verified) == 1
+    assert verified[0].status == "loaded"
+
+    comp = get_comparator("vision/callable-instance/v1")
+    assert comp is instance
+    assert instance.call_count == 0
+
+
+def test_entry_point_factory_returning_class_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    class UninstantiatedPlugin:
+        id = "vision/factory-class/v1"
+
+        def validate_config(self, config: dict[str, Any] | None = None) -> None:
+            pass
+
+        def compare(
+            self,
+            ref: ArtifactSet,
+            act: ArtifactSet,
+            config: dict[str, Any] | None = None,
+        ) -> ComparatorResult:
+            return ComparatorResult(status="pass", comparator=self.id)
+
+    def bad_factory() -> type[UninstantiatedPlugin]:
+        return UninstantiatedPlugin
+
+    _install_entry_points(
+        monkeypatch,
+        [MockEntry("vision/factory-class/v1", "pkg:bad_factory", bad_factory)],
+    )
+
+    with pytest.raises(ValueError, match="uninstantiated class"):
+        get_comparator("vision/factory-class/v1")
+
+    verified = verify_comparators()
+    assert len(verified) == 1
+    assert verified[0].status == "error"
+    assert "ValueError" in (verified[0].error or "")
+    assert "uninstantiated class" in (verified[0].error or "")
+
+    doctor_report = run_doctor(verify_plugins=True)
+    comp_entry = next(
+        c for c in doctor_report["comparators"] if c["entry_point"] == "vision/factory-class/v1"
+    )
+    assert comp_entry["status"] == "error"
+    assert "uninstantiated class" in comp_entry["error"]
+
+
+def test_entry_point_failing_constructor_reported_as_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from abc import ABC, abstractmethod
+
+    class NeedsArgsPlugin:
+        id = "vision/needs-args/v1"
+
+        def __init__(self, required_param: int) -> None:
+            self.required_param = required_param
+
+        def validate_config(self, config: dict[str, Any] | None = None) -> None:
+            pass
+
+        def compare(
+            self,
+            ref: ArtifactSet,
+            act: ArtifactSet,
+            config: dict[str, Any] | None = None,
+        ) -> ComparatorResult:
+            return ComparatorResult(status="pass", comparator=self.id)
+
+    class AbstractPlugin(ABC):
+        id = "vision/abstract/v1"
+
+        @abstractmethod
+        def validate_config(self, config: dict[str, Any] | None = None) -> None:
+            ...
+
+        def compare(
+            self,
+            ref: ArtifactSet,
+            act: ArtifactSet,
+            config: dict[str, Any] | None = None,
+        ) -> ComparatorResult:
+            return ComparatorResult(status="pass", comparator=self.id)
+
+    class ExplodingInitPlugin:
+        id = "vision/exploding-init/v1"
+
+        def __init__(self) -> None:
+            raise RuntimeError("constructor failed")
+
+        def validate_config(self, config: dict[str, Any] | None = None) -> None:
+            pass
+
+        def compare(
+            self,
+            ref: ArtifactSet,
+            act: ArtifactSet,
+            config: dict[str, Any] | None = None,
+        ) -> ComparatorResult:
+            return ComparatorResult(status="pass", comparator=self.id)
+
+    _install_entry_points(
+        monkeypatch,
+        [
+            MockEntry("vision/needs-args/v1", "pkg:NeedsArgsPlugin", NeedsArgsPlugin),
+            MockEntry("vision/abstract/v1", "pkg:AbstractPlugin", AbstractPlugin),
+            MockEntry("vision/exploding-init/v1", "pkg:ExplodingInitPlugin", ExplodingInitPlugin),
+        ],
+    )
+
+    verified = {s.entry_point: s for s in verify_comparators()}
+    assert verified["vision/needs-args/v1"].status == "error"
+    assert "TypeError" in (verified["vision/needs-args/v1"].error or "")
+    assert verified["vision/abstract/v1"].status == "error"
+    assert "TypeError" in (verified["vision/abstract/v1"].error or "")
+    assert verified["vision/exploding-init/v1"].status == "error"
+    assert "RuntimeError: constructor failed" in (verified["vision/exploding-init/v1"].error or "")
+
+    assert main(["comparator", "list", "--json"]) == EXIT_OK
+    list_payload = json.loads(capsys.readouterr().out)
+    error_eps = {err["entry_point"] for err in list_payload["errors"]}
+    assert error_eps == {
+        "vision/needs-args/v1",
+        "vision/abstract/v1",
+        "vision/exploding-init/v1",
+    }
+
+    doctor_report = run_doctor(verify_plugins=True)
+    doctor_by_ep = {c["entry_point"]: c for c in doctor_report["comparators"]}
+    for ep in ("vision/needs-args/v1", "vision/abstract/v1", "vision/exploding-init/v1"):
+        assert doctor_by_ep[ep]["status"] == "error"
+        check = next(c for c in doctor_report["checks"] if c["id"] == f"comparator.plugin.{ep}")
+        assert check["status"] == "warn"
+        assert check["remediation"]
 
 
 # -- 4. Built-in NumericComparator Tests -------------------------------------
@@ -566,7 +852,64 @@ def test_real_distribution_discovery_via_importlib_metadata(
     # Get comparator loads plugin and validates
     comp = get_comparator("vision/object-detection/v1")
     assert comp is not None
+    assert not isinstance(comp, type)
     assert comp.id == "vision/object-detection/v1"
+
+    broken = get_comparator("broken/comparator/v1")
+    assert broken is not None
+    assert not isinstance(broken, type)
+    assert broken.id == "broken/comparator/v1"
+
+    # Run comparator end-to-end on the loaded class-registered plugin
+    ref_boxes = _write_irtensor(
+        tmp_path / "ref" / "boxes.irtensor",
+        np.array([[0.0, 0.0, 10.0, 10.0]], dtype=np.float32),
+    )
+    ref_scores = _write_irtensor(
+        tmp_path / "ref" / "scores.irtensor",
+        np.array([0.95], dtype=np.float32),
+    )
+    ref_classes = _write_irtensor(
+        tmp_path / "ref" / "classes.irtensor",
+        np.array([1], dtype=np.int32),
+    )
+    act_boxes = _write_irtensor(
+        tmp_path / "act" / "boxes.irtensor",
+        np.array([[0.0, 0.0, 10.0, 10.0]], dtype=np.float32),
+    )
+    act_scores = _write_irtensor(
+        tmp_path / "act" / "scores.irtensor",
+        np.array([0.95], dtype=np.float32),
+    )
+    act_classes = _write_irtensor(
+        tmp_path / "act" / "classes.irtensor",
+        np.array([1], dtype=np.int32),
+    )
+    ref_set: ArtifactSet = {
+        "boxes": Artifact("boxes", ref_boxes),
+        "scores": Artifact("scores", ref_scores),
+        "classes": Artifact("classes", ref_classes),
+    }
+    act_set: ArtifactSet = {
+        "boxes": Artifact("boxes", act_boxes),
+        "scores": Artifact("scores", act_scores),
+        "classes": Artifact("classes", act_classes),
+    }
+
+    result = run_comparator("vision/object-detection/v1", ref_set, act_set)
+    assert result.status == "pass"
+    assert result.comparator == "vision/object-detection/v1"
+
+    invalid_cfg_result = run_comparator(
+        "vision/object-detection/v1",
+        ref_set,
+        act_set,
+        config={"unknown_key": 1},
+    )
+    assert invalid_cfg_result.status == "error"
+    assert "unknown object detection comparator config key" in (
+        invalid_cfg_result.first_failure or {}
+    ).get("message", "")
 
 
 def test_comparator_list_cli_with_real_distribution(
@@ -586,6 +929,7 @@ def test_comparator_list_cli_with_real_distribution(
     show_payload = json.loads(capsys.readouterr().out)
     assert show_payload["status"] == "ok"
     assert show_payload["comparator"]["id"] == "vision/object-detection/v1"
+    assert show_payload["comparator"]["type"] == "DetectionComparator"
 
 
 # -- 9. Built-in Top-K Index-Set Comparator (0.13 M4) -----------------------
