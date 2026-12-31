@@ -254,7 +254,7 @@ Start the server with `inferref-mcp --read-root <workspace> --write-root <runs>`
 - `inferref_run_scenario(scenario, adapter, runs_root, state_mode, compare_state, comparator, comparison_config, atol, rtol, ignore_stride, strict_layout, first_failure)`.
 - `inferref_alignment_init(trace, adapter, session_dir, name, force, scenario)`.
 - `inferref_alignment_plan(session, trace, adapter)`.
-- `inferref_alignment_run(session, adapter, limit, boundaries, continue_on_fail, engine_revision, external_testcase, fixture_kind, fixture_tags, comparator, atol, rtol, ignore_stride, strict_layout)`.
+- `inferref_alignment_run(session, adapter, limit, boundaries, continue_on_fail, engine_revision, external_testcase, fixture_kind, fixture_tags, comparator, comparison_config, atol, rtol, ignore_stride, strict_layout)`.
 - `inferref_alignment_status(session)`.
 - `inferref_alignment_summary(session)`.
 - `inferref_alignment_narrow(session, boundary)`.

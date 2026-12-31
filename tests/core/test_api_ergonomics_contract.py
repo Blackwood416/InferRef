@@ -14,7 +14,7 @@ import inferref
 from inferref import InferRefError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-INFERREF_ROOT = REPO_ROOT / "inferref"
+PACKAGE_ROOT = REPO_ROOT / "inferref"
 
 LAZY_SUBPACKAGES = (
     "inferref/__init__.py",
@@ -207,7 +207,7 @@ def test_newly_reexported_workflow_helpers_present() -> None:
 
 def test_all_custom_exceptions_inherit_from_inferref_error_and_are_exported() -> None:
     discovered: list[tuple[Path, str]] = []
-    for py_path in sorted(INFERREF_ROOT.rglob("*.py")):
+    for py_path in sorted(PACKAGE_ROOT.rglob("*.py")):
         tree = ast.parse(py_path.read_text(encoding="utf-8"))
         for node in tree.body:
             if isinstance(node, ast.ClassDef):
