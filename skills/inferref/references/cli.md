@@ -160,7 +160,9 @@ resulting trace or testcase into the normal CLI/alignment flow.
   `linear_mlx_*_reference` aliases. `switch_linear_mlx_reference` handles MoE
   3D weights for affine and microscaling schemes. C++ `quantization.hpp` and
   `testcase.hpp` mirror the microscaling ABI bit-for-bit (E8M0 decode, FP4
-  table, nvfp4 `global_scale` arithmetic, microscaling parameter validation).
+  table, nvfp4 `global_scale` arithmetic, microscaling parameter validation,
+  and `DequantizeExpertSliceToFloat32` for sparse MoE expert-slice
+  dequantization).
 
 ## Agent operations
 

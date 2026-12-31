@@ -171,7 +171,8 @@ inputs `("x", "indices", "weight")` and no bias input; `indices` may be
 out-of-range/negative indices fail closed. C++ `quantization.hpp` and
 `testcase.hpp` mirror the microscaling ABI bit-for-bit (including `DecodeE8M0`
 `e == 0` exact `2**-127`, the 16-entry FP4 table, nvfp4 `global_scale`
-arithmetic and parameter validation).
+arithmetic and parameter validation, and `DequantizeExpertSliceToFloat32` for
+sparse MoE expert-slice dequantization).
 
 Known MLX 0.33.0 limitations: `nn.QuantizedLinear.__call__` does not forward a
 module `global_scale` attribute to `quantized_matmul` (InferRef still captures

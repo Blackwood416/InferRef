@@ -945,6 +945,9 @@ python -m pytest tests/core -m cpp -q                   # C++ pytest integration
 python -m pytest tests/core tests/agent/test_cpp_lut_benchmark.py -m cpp -q  # full CI C++ selection
 ruff check inferref tests scripts .circleci examples corpus  # pinned in .[dev]
 mypy inferref scripts .circleci corpus                       # pinned in .[dev]
+mypy --explicit-package-bases --namespace-packages examples  # pinned in .[dev]
+mypy --platform win32 inferref scripts .circleci corpus      # pinned in .[dev]
+mypy --platform win32 --explicit-package-bases --namespace-packages examples  # pinned in .[dev]
 python .circleci/check_ci.py mypy-ratchet --max-suppressed 0
 cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release -DINFERREF_CPP_WERROR=ON
 cmake --build cpp/build --config Release

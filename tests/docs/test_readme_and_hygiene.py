@@ -370,7 +370,7 @@ def test_docs_match_circleci_lint_and_test_commands() -> None:
     ruff_match = re.search(
         r"^\s*(?:command:\s*)?(ruff check [^\n]+)$", circleci_text, re.MULTILINE
     )
-    mypy_match = re.search(
+    mypy_matches = re.findall(
         r"^\s*(?:command:\s*)?(mypy [^\n]+)$", circleci_text, re.MULTILINE
     )
     mypy_ratchet_match = re.search(
@@ -379,14 +379,14 @@ def test_docs_match_circleci_lint_and_test_commands() -> None:
         re.MULTILINE,
     )
     assert ruff_match is not None, ".circleci/config.yml is missing ruff check command"
-    assert mypy_match is not None, ".circleci/config.yml is missing mypy command"
+    assert mypy_matches, ".circleci/config.yml is missing mypy command"
     assert mypy_ratchet_match is not None, (
         ".circleci/config.yml is missing mypy-ratchet command"
     )
 
     required_commands = [
         ruff_match.group(1).strip(),
-        mypy_match.group(1).strip(),
+        *(cmd.strip() for cmd in mypy_matches),
         mypy_ratchet_match.group(1).strip(),
         "-DINFERREF_CPP_WERROR=ON",
         "pytest tests/docs",

@@ -7,7 +7,7 @@ description: "Validate and debug inference engines with InferRef 0.15.1: alignme
 
 ## Standard loop
 
-Alignment-first workflow (0.14):
+Alignment-first workflow:
 
 ```text
 capabilities -> align init [--scenario] -> align plan -> align run -> align narrow [2D] -> fix -> inferref_verify_patch(rebuild=True)

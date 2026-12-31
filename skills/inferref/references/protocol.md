@@ -161,7 +161,7 @@ delta, first-failure movement, and neighbor regressions.
 
 ### Evaluation proxy boundary
 
-`evaluation_mcp.py` is a separate blind evaluation proxy. In 0.14.x it exposes
+`evaluation_mcp.py` is a separate blind evaluation proxy. It exposes
 12 tools: the 3 core tools (`inferref_capabilities`, `inferref_context`,
 `inferref_run_engine`) plus the 9 alignment and verification tools
 (`inferref_alignment_init`, `inferref_alignment_plan`,
