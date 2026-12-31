@@ -620,83 +620,221 @@ def cmd_align_report(args: argparse.Namespace) -> int:
 # -- Subparser Registration ------------------------------------------------
 
 
-def register_align_subparsers(subparsers: argparse._SubParsersAction[Any], name: str = "align") -> None:
+def add_align_init_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    include_scenario: bool = True,
+    include_json: bool = True,
+) -> None:
+    parser.add_argument("trace", help="path to source trace package")
+    parser.add_argument("adapter", help="path to engine adapter definition")
+    parser.add_argument("--dir", help="session directory (default: ./alignment)")
+    parser.add_argument("--name", help="optional friendly session name")
+    if include_scenario:
+        parser.add_argument(
+            "--scenario",
+            help="optional scenario directory for 2D alignment session v0.2",
+        )
+    parser.add_argument("--force", action="store_true", help="overwrite existing session")
+    if include_json:
+        parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
+
+
+def add_align_plan_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    include_json: bool = True,
+) -> None:
+    parser.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
+    parser.add_argument("--trace", help="trace path override")
+    parser.add_argument("--adapter", help="adapter path override")
+    if include_json:
+        parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
+
+
+def add_align_run_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    require_adapter: bool = False,
+    include_subject: bool = True,
+    include_json: bool = True,
+) -> None:
+    parser.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
+    if require_adapter:
+        parser.add_argument(
+            "--adapter",
+            required=True,
+            help="path to trusted engine adapter definition",
+        )
+    parser.add_argument("--limit", type=int, default=1, help="maximum boundaries to run (default: 1)")
+    parser.add_argument("--boundary", action="append", help="specific boundary ID(s) to run")
+    if include_subject:
+        parser.add_argument("--subject", help="single subject boundary ID alias")
+    parser.add_argument("--testcase", help="explicit external testcase directory to run")
+    parser.add_argument("--fixture-kind", default=None, help="fixture kind (default: reference_derived)")
+    parser.add_argument("--fixture-tag", action="append", default=[], help="fixture tags (repeatable)")
+    parser.add_argument("--comparator", help="override comparator plugin")
+    parser.add_argument("--atol", type=float, help="override absolute tolerance")
+    parser.add_argument("--rtol", type=float, help="override relative tolerance")
+    layout_group = parser.add_mutually_exclusive_group()
+    layout_group.add_argument(
+        "--ignore-stride",
+        action="store_true",
+        help="ignore stride and storage-offset mismatches",
+    )
+    layout_group.add_argument(
+        "--strict-layout",
+        action="store_true",
+        help="enforce strict stride and storage-offset layout matching",
+    )
+    parser.add_argument(
+        "--continue-on-fail",
+        action="store_true",
+        help="continue running even if a boundary fails",
+    )
+    parser.add_argument("--engine-revision", help="explicit engine revision override")
+    if include_json:
+        parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
+
+
+def add_align_status_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    include_json: bool = True,
+) -> None:
+    parser.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
+    if include_json:
+        parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
+
+
+def add_align_summary_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    include_json: bool = True,
+) -> None:
+    parser.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
+    if include_json:
+        parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
+
+
+def add_align_narrow_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    include_json: bool = True,
+) -> None:
+    parser.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
+    parser.add_argument("--boundary", help="boundary ID to narrow from")
+    if include_json:
+        parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
+
+
+def add_align_note_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    default_author: str = "user",
+    include_json: bool = True,
+) -> None:
+    parser.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
+    parser.add_argument("boundary", help="boundary ID")
+    parser.add_argument(
+        "category",
+        help="note category (e.g. custom-tool, missing-observation, classification-override)",
+    )
+    parser.add_argument("text", help="note markdown content")
+    parser.add_argument("--duration-minutes", type=float, help="ad-hoc debugging minutes spent")
+    parser.add_argument("--milestone", help="milestone tag, e.g. first-correct-model")
+    parser.add_argument("--target", help="target candidate ID or override domain")
+    parser.add_argument("--override-domain", help="classification override domain")
+    parser.add_argument("--candidate-id", help="candidate hypothesis ID")
+    parser.add_argument(
+        "--author",
+        default=default_author,
+        help=f"author identifier (default: {default_author})",
+    )
+    if include_json:
+        parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
+
+
+def add_align_verify_patch_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    include_json: bool = True,
+) -> None:
+    parser.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
+    parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="run the adapter's opt-in build hook before verification",
+    )
+    parser.add_argument(
+        "--no-neighbors",
+        action="store_true",
+        help="verify only the active failing boundary without neighbors",
+    )
+    parser.add_argument("--adapter", help="optional adapter path override")
+    if include_json:
+        parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
+
+
+def add_align_report_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    include_json: bool = True,
+) -> None:
+    parser.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
+    parser.add_argument("--output", help="output markdown file path")
+    parser.add_argument("--json-sidecar", help="output json sidecar file path")
+    if include_json:
+        parser.add_argument("--json", action="store_true", help="emit json sidecar to stdout")
+
+
+def register_align_subparsers(
+    subparsers: argparse._SubParsersAction[Any],
+    name: str = "align",
+    *,
+    aliases: Sequence[str] = (),
+) -> argparse.ArgumentParser:
     p_align = subparsers.add_parser(
         name,
+        aliases=list(aliases),
         help="Alignment Orchestrator: evidence-driven engine alignment (0.10)",
     )
-    align_subs = p_align.add_subparsers(dest=f"{name}_command")
+    p_align.set_defaults(_group_parser=p_align)
+    align_subs = p_align.add_subparsers(dest=f"{name}_command", metavar="<subcommand>")
 
     # init
     p_init = align_subs.add_parser("init", help="initialize an alignment session")
-    p_init.add_argument("trace", help="path to source trace package")
-    p_init.add_argument("adapter", help="path to engine adapter definition")
-    p_init.add_argument("--dir", help="session directory (default: ./alignment)")
-    p_init.add_argument("--name", help="optional friendly session name")
-    p_init.add_argument("--scenario", help="optional scenario directory for 2D alignment session v0.2")
-    p_init.add_argument("--force", action="store_true", help="overwrite existing session")
-    p_init.add_argument("--json", action="store_true", help="emit json")
+    add_align_init_arguments(p_init)
     p_init.set_defaults(func=cmd_align_init)
 
     # plan
     p_plan = align_subs.add_parser("plan", help="show alignment candidates and recommendation")
-    p_plan.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
-    p_plan.add_argument("--trace", help="trace path override")
-    p_plan.add_argument("--adapter", help="adapter path override")
-    p_plan.add_argument("--json", action="store_true", help="emit json")
+    add_align_plan_arguments(p_plan)
     p_plan.set_defaults(func=cmd_align_plan)
 
     # run
     p_run = align_subs.add_parser("run", help="execute boundary alignment runs")
-    p_run.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
-    p_run.add_argument("--limit", type=int, default=1, help="maximum boundaries to run (default: 1)")
-    p_run.add_argument("--boundary", action="append", help="specific boundary ID(s) to run")
-    p_run.add_argument("--subject", help="single subject boundary ID alias")
-    p_run.add_argument("--testcase", help="explicit external testcase directory to run")
-    p_run.add_argument("--fixture-kind", default=None, help="fixture kind (default: reference_derived)")
-    p_run.add_argument("--fixture-tag", action="append", default=[], help="fixture tags (repeatable)")
-    p_run.add_argument("--comparator", help="override comparator plugin")
-    p_run.add_argument("--atol", type=float, help="override absolute tolerance")
-    p_run.add_argument("--rtol", type=float, help="override relative tolerance")
-    p_run.add_argument("--ignore-stride", action="store_true", help="ignore stride mismatches")
-    p_run.add_argument("--strict-layout", action="store_true", help="enforce strict layout matching")
-    p_run.add_argument("--continue-on-fail", action="store_true", help="continue running even if a boundary fails")
-    p_run.add_argument("--engine-revision", help="explicit engine revision override")
-    p_run.add_argument("--json", action="store_true", help="emit json")
+    add_align_run_arguments(p_run)
     p_run.set_defaults(func=cmd_align_run)
 
     # status
     p_status = align_subs.add_parser("status", help="show alignment session status")
-    p_status.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
-    p_status.add_argument("--json", action="store_true", help="emit json")
+    add_align_status_arguments(p_status)
     p_status.set_defaults(func=cmd_align_status)
 
     # summary
     p_summary = align_subs.add_parser("summary", help="show alignment metrics and savings")
-    p_summary.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
-    p_summary.add_argument("--json", action="store_true", help="emit json")
+    add_align_summary_arguments(p_summary)
     p_summary.set_defaults(func=cmd_align_summary)
 
     # narrow
     p_narrow = align_subs.add_parser("narrow", help="show smallest confirmed failure and diagnostics")
-    p_narrow.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
-    p_narrow.add_argument("--boundary", help="boundary ID to narrow from")
-    p_narrow.add_argument("--json", action="store_true", help="emit json")
+    add_align_narrow_arguments(p_narrow)
     p_narrow.set_defaults(func=cmd_align_narrow)
 
     # note
     p_note = align_subs.add_parser("note", help="add manual note evidence to a boundary")
-    p_note.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
-    p_note.add_argument("boundary", help="boundary ID")
-    p_note.add_argument("category", help="note category (e.g. custom-tool, missing-observation, classification-override)")
-    p_note.add_argument("text", help="note markdown content")
-    p_note.add_argument("--duration-minutes", type=float, help="ad-hoc debugging minutes spent")
-    p_note.add_argument("--milestone", help="milestone tag, e.g. first-correct-model")
-    p_note.add_argument("--target", help="target candidate ID or override domain")
-    p_note.add_argument("--override-domain", help="classification override domain")
-    p_note.add_argument("--candidate-id", help="candidate hypothesis ID")
-    p_note.add_argument("--author", default="user", help="author identifier")
-    p_note.add_argument("--json", action="store_true", help="emit json")
+    add_align_note_arguments(p_note)
     p_note.set_defaults(func=cmd_align_note)
 
     # verify-patch
@@ -704,25 +842,12 @@ def register_align_subparsers(subparsers: argparse._SubParsersAction[Any], name:
         "verify-patch",
         help="verify the active failing boundary and neighbors after an engine patch",
     )
-    p_verify.add_argument("session", help="alignment session directory")
-    p_verify.add_argument(
-        "--rebuild",
-        action="store_true",
-        help="run the adapter's opt-in build hook before verification",
-    )
-    p_verify.add_argument(
-        "--no-neighbors",
-        action="store_true",
-        help="verify only the active failing boundary without neighbors",
-    )
-    p_verify.add_argument("--adapter", help="optional adapter path override")
-    p_verify.add_argument("--json", action="store_true", help="emit json")
+    add_align_verify_patch_arguments(p_verify)
     p_verify.set_defaults(func=cmd_align_verify_patch)
 
     # report
     p_report = align_subs.add_parser("report", help="generate markdown report and json sidecar")
-    p_report.add_argument("session", nargs="?", help="session directory (default: ./alignment)")
-    p_report.add_argument("--output", help="output markdown file path")
-    p_report.add_argument("--json-sidecar", help="output json sidecar file path")
-    p_report.add_argument("--json", action="store_true", help="emit json sidecar to stdout")
+    add_align_report_arguments(p_report)
     p_report.set_defaults(func=cmd_align_report)
+
+    return p_align

@@ -429,7 +429,13 @@ def create_server(
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the local stdio server used by MCP hosts."""
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="inferref-mcp", description=__doc__)
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"inferref-mcp {INFERREF_VERSION}",
+        help="show program version and exit",
+    )
     parser.add_argument(
         "--read-root",
         action="append",
