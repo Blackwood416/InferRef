@@ -30,9 +30,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar, overload
 
 from inferref.cli._errors import EXIT_FAIL, EXIT_OK, EXIT_USAGE, emit_cli_error
 from inferref.ir.package import TracePackage
@@ -1398,14 +1398,38 @@ def _add_layout_options(
     )
 
 
+_NamespaceT = TypeVar("_NamespaceT")
+
+
 class _InferRefArgumentParser(argparse.ArgumentParser):
     """Argument parser that preserves trace script args after ``--`` on Python 3.10."""
 
+    @overload
     def parse_args(
         self,
-        args: Sequence[str] | None = None,
-        namespace: argparse.Namespace | None = None,
-    ) -> argparse.Namespace:
+        args: Iterable[str] | None = None,
+        namespace: None = None,
+    ) -> argparse.Namespace: ...
+
+    @overload
+    def parse_args(
+        self,
+        args: Iterable[str] | None,
+        namespace: _NamespaceT,
+    ) -> _NamespaceT: ...
+
+    @overload
+    def parse_args(
+        self,
+        *,
+        namespace: _NamespaceT,
+    ) -> _NamespaceT: ...
+
+    def parse_args(
+        self,
+        args: Iterable[str] | None = None,
+        namespace: Any = None,
+    ) -> Any:
         raw = list(sys.argv[1:] if args is None else args)
         trace_tail: list[str] | None = None
         if raw and raw[0] == "trace" and "--" in raw:
