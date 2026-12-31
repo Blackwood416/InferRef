@@ -551,6 +551,25 @@ def test_pyproject_classifiers_cover_supported_python_minors() -> None:
 
 def test_cpp_windows_job_runs_install_and_consumer_smoke_tests() -> None:
     config_text = CIRCLECI_CONFIG_PATH.read_text(encoding="utf-8")
+    linux_match = re.search(
+        r"^  cpp-linux:\s*$(.*?)(?=^  [A-Za-z0-9_-]+:|^\S|\Z)",
+        config_text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert linux_match is not None, ".circleci/config.yml is missing the cpp-linux job"
+    linux_text = linux_match.group(1)
+    linux_markers = [
+        "c++17 c++20",
+        "--install cpp/build --prefix",
+        "find_package(inferref_cpp CONFIG REQUIRED)",
+        'add_subdirectory("${INFERREF_CPP_SOURCE_DIR}" inferref_cpp)',
+        "target_link_libraries(consumer PRIVATE inferref::headers)",
+    ]
+    for marker in linux_markers:
+        assert marker in linux_text, (
+            f"cpp-linux job is missing C++ parity marker: {marker}"
+        )
+
     job_match = re.search(
         r"^  cpp-windows:\s*$(.*?)(?=^\S|\Z)",
         config_text,
@@ -559,6 +578,10 @@ def test_cpp_windows_job_runs_install_and_consumer_smoke_tests() -> None:
     assert job_match is not None, ".circleci/config.yml is missing the cpp-windows job"
     job_text = job_match.group(1)
     required_markers = [
+        "/std:c++17",
+        "/std:c++20",
+        "/W4 /WX",
+        "-ne 14",
         "--install cpp/build --prefix",
         "find_package(inferref_cpp CONFIG REQUIRED)",
         'add_subdirectory("${INFERREF_CPP_SOURCE_DIR}" inferref_cpp)',
@@ -566,7 +589,7 @@ def test_cpp_windows_job_runs_install_and_consumer_smoke_tests() -> None:
     ]
     for marker in required_markers:
         assert marker in job_text, (
-            f"cpp-windows job is missing CMake consumer smoke marker: {marker}"
+            f"cpp-windows job is missing C++ parity marker: {marker}"
         )
 
 

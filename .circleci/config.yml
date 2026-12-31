@@ -368,7 +368,7 @@ jobs:
             set -euo pipefail
             python scripts/check_agent_workflow_skill.py
             python -m pytest tests/docs -q --junitxml=test-results/docs/results.xml
-            python .circleci/check_ci.py junit-results test-results/docs/results.xml --min-tests 11 --max-skips 0 --label docs
+            python .circleci/check_ci.py junit-results test-results/docs/results.xml --min-tests 40 --max-skips 0 --label docs
       - run:
           name: Run core suite
           command: |
@@ -412,7 +412,7 @@ jobs:
             set -euo pipefail
             ./.venv/Scripts/python.exe scripts/check_agent_workflow_skill.py
             ./.venv/Scripts/python.exe -m pytest tests/docs -q --junitxml=test-results/docs/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/docs/results.xml --min-tests 11 --max-skips 0 --label docs-windows
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/docs/results.xml --min-tests 40 --max-skips 0 --label docs-windows
       - run:
           name: Run core suite
           shell: bash.exe
@@ -659,7 +659,7 @@ jobs:
               exit 1
             fi
       - run:
-          name: Install and find_package smoke test
+          name: Install and CMake consumer smoke tests
           command: |
             set -euo pipefail
             EXPECTED_VERSION="$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
@@ -695,6 +695,20 @@ jobs:
               -DCMAKE_PREFIX_PATH="${TMPDIR}/install"
             cmake --build "${TMPDIR}/consumer-build"
             "${TMPDIR}/consumer-build/consumer"
+
+            mkdir -p "${TMPDIR}/subdir-consumer"
+            printf '%s\n' \
+              'cmake_minimum_required(VERSION 3.16)' \
+              'project(inferref_add_subdirectory_consumer LANGUAGES CXX)' \
+              'add_subdirectory("${INFERREF_CPP_SOURCE_DIR}" inferref_cpp)' \
+              'add_executable(consumer main.cpp)' \
+              'target_link_libraries(consumer PRIVATE inferref::headers)' \
+              > "${TMPDIR}/subdir-consumer/CMakeLists.txt"
+            cp "${TMPDIR}/consumer/main.cpp" "${TMPDIR}/subdir-consumer/main.cpp"
+            cmake -S "${TMPDIR}/subdir-consumer" -B "${TMPDIR}/subdir-consumer-build" \
+              -DINFERREF_CPP_SOURCE_DIR="$(pwd)/cpp"
+            cmake --build "${TMPDIR}/subdir-consumer-build"
+            "${TMPDIR}/subdir-consumer-build/consumer"
       - run:
           name: Cross-language agreement
           command: |
@@ -778,6 +792,54 @@ jobs:
             if ($LASTEXITCODE -ne 0) {
                 throw "C++ configure/build/self-test failed"
             }
+      - run:
+          name: Standalone header self-containment (C++17 and C++20)
+          shell: powershell.exe
+          command: |
+            $ErrorActionPreference = "Stop"
+            $Vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+            if (-not (Test-Path -LiteralPath $Vswhere)) {
+                $Vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+            }
+            $VsPath = & $Vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if (-not $VsPath) {
+                throw "Visual Studio C++ tools were not found by vswhere"
+            }
+            $VsDevCmd = Join-Path $VsPath "Common7\Tools\VsDevCmd.bat"
+            $Root = (Get-Location).Path
+            $CppInclude = Join-Path $Root "cpp\include"
+            $Temp = Join-Path $Root ".scratch\cpp-headers"
+            if (Test-Path -LiteralPath $Temp) {
+                Remove-Item -LiteralPath $Temp -Recurse -Force
+            }
+            New-Item -ItemType Directory -Force -Path $Temp | Out-Null
+
+            $Headers = Get-ChildItem -LiteralPath (Join-Path $CppInclude "inferref") -Filter "*.hpp" | Sort-Object Name
+            $BatchLines = New-Object System.Collections.Generic.List[string]
+            $BatchLines.Add("@echo off")
+            $Count = 0
+            foreach ($StdFlag in @("/std:c++17", "/std:c++20")) {
+                $StdTag = ($StdFlag -replace "[^A-Za-z0-9]", "_")
+                foreach ($Header in $Headers) {
+                    $StubBase = Join-Path $Temp ("check_" + $StdTag + "_" + $Header.BaseName)
+                    $StubCpp = "$StubBase.cpp"
+                    $StubObj = "$StubBase.obj"
+                    Set-Content -LiteralPath $StubCpp -Value "#include `"inferref/$($Header.Name)`"" -Encoding Ascii
+                    $BatchLines.Add("echo Checking cpp/include/inferref/$($Header.Name) ($StdFlag)")
+                    $BatchLines.Add("cl /nologo /c $StdFlag /EHsc /W4 /WX /utf-8 /I`"$CppInclude`" `"$StubCpp`" /Fo`"$StubObj`" || exit /b 1")
+                    $Count++
+                }
+            }
+            if ($Count -ne 14) {
+                throw "Expected 14 standalone header checks (7 headers x 2 standards), prepared $Count"
+            }
+            $BatchFile = Join-Path $Temp "check_headers.cmd"
+            Set-Content -LiteralPath $BatchFile -Value $BatchLines -Encoding Ascii
+            cmd /c "call `"$VsDevCmd`" -arch=x64 -host_arch=x64 >nul && call `"$BatchFile`""
+            if ($LASTEXITCODE -ne 0) {
+                throw "Standalone header self-containment check failed"
+            }
+            Remove-Item -LiteralPath $Temp -Recurse -Force
       - run:
           name: Install and CMake consumer smoke tests
           shell: powershell.exe
@@ -944,7 +1006,7 @@ workflows:
               ignore: /.*/
           matrix:
             parameters:
-              python: ["3.10", "3.12", "3.13"]
+              python: ["3.10", "3.11", "3.12", "3.13"]
       - agent-linux:
           filters:
             branches:
@@ -1076,6 +1138,14 @@ workflows:
             tags:
               only: /^v.*/
           python: "3.10"
+      - core-windows:
+          name: core-windows-py3.11-tag
+          filters:
+            branches:
+              ignore: /.*/
+            tags:
+              only: /^v.*/
+          python: "3.11"
       - core-windows:
           name: core-windows-py3.12-tag
           filters:

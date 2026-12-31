@@ -358,7 +358,7 @@ code = (
     "pathlib.Path(sys.argv[2]).write_text('alive', encoding='utf-8')"
 )
 subprocess.Popen(
-    [sys.executable, "-c", code, str(pid_file), marker],
+    [sys.executable, "-S", "-c", code, str(pid_file), marker],
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
 )
@@ -373,13 +373,14 @@ time.sleep(60)
         script,
         command=[
             "{python}",
+            "-S",
             str(script),
             "{testcase}",
             "{output}",
             str(pid_file),
             str(marker),
         ],
-        timeout_seconds=0.5,
+        timeout_seconds=2.0,
     )
 
     response = run_engine(testcase, adapter, tmp_path / "runs")
