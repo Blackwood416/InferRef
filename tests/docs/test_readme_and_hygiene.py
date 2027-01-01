@@ -19,6 +19,9 @@ PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 CIRCLECI_CONFIG_PATH = REPO_ROOT / ".circleci" / "config.yml"
 PACKAGE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "package.yml"
 XPU_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "xpu.yml"
+XPU_POWERSHELL_HELPER_PATH = REPO_ROOT / "scripts" / "xpu_powershell_helpers.ps1"
+XPU_SYCL_GATE_SCRIPT_PATH = REPO_ROOT / "scripts" / "run_xpu_sycl_gate.ps1"
+PROVISION_XPU_RUNNER_SCRIPT_PATH = REPO_ROOT / "scripts" / "provision-xpu-runner.ps1"
 GITIGNORE_PATH = REPO_ROOT / ".gitignore"
 DISTRIBUTION_DOC_PATH = REPO_ROOT / "docs" / "DISTRIBUTION.md"
 EXTENDING_DOC_PATH = REPO_ROOT / "docs" / "EXTENDING.md"
@@ -658,3 +661,374 @@ def test_author_path_hygiene_flags_scripts_and_active_docs(tmp_path: Path) -> No
         "docs/guide.md",
         "docs/spec/sample.md",
     }
+
+
+_PS_JSON_STREAM_MERGE_RE = re.compile(
+    r"(?:\*>\s*[^\r\n]*\.json\b|-CombinedOutputPath\s+[^\r\n]*\.json\b)",
+    re.IGNORECASE,
+)
+_PS_LOOSE_NEGATIVE_EXIT_RE = re.compile(
+    r"\$LASTEXITCODE\s*-eq\s*0\b",
+    re.IGNORECASE,
+)
+_PS_DIRECT_NATIVE_CALL_RE = re.compile(
+    r"(?:^&\s+|\(&\s+|^(?:uv|cmd\.exe|dumpbin|vswhere(?:\.exe)?|python(?:\.exe)?)\s+)",
+    re.IGNORECASE,
+)
+_PS_EXIT_CODE_GUARD_RE = re.compile(
+    r"(?:\$LASTEXITCODE\b|\bAssert-NativeExitCode\b|\bInvoke-NativeCommand\b)",
+    re.IGNORECASE,
+)
+
+
+def _strip_powershell_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    idx = 0
+    while idx < len(line):
+        ch = line[idx]
+        if ch == "`" and in_double and idx + 1 < len(line):
+            idx += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            return line[:idx]
+        idx += 1
+    return line
+
+
+def _strip_powershell_herestrings_and_comments(text: str) -> list[tuple[int, str]]:
+    cleaned: list[tuple[int, str]] = []
+    herestring_end: str | None = None
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        if herestring_end is not None:
+            if raw_line.strip() == herestring_end:
+                herestring_end = None
+            continue
+        stripped = _strip_powershell_comment(raw_line).strip()
+        if stripped.endswith("@'"):
+            herestring_end = "'@"
+            stripped = stripped[:-2].strip()
+        elif stripped.endswith('@"'):
+            herestring_end = '"@'
+            stripped = stripped[:-2].strip()
+        if stripped:
+            cleaned.append((lineno, stripped))
+    return cleaned
+
+
+def _join_powershell_statements(
+    lines: list[tuple[int, str]],
+) -> list[tuple[int, str]]:
+    statements: list[tuple[int, str]] = []
+    idx = 0
+    while idx < len(lines):
+        start_lineno, part = lines[idx]
+        parts = [part]
+        while idx + 1 < len(lines) and (
+            parts[-1].endswith("`") or parts[-1].endswith("|")
+        ):
+            if parts[-1].endswith("`"):
+                parts[-1] = parts[-1][:-1].rstrip()
+            idx += 1
+            parts.append(lines[idx][1])
+        statements.append((start_lineno, " ".join(parts)))
+        idx += 1
+    return statements
+
+
+def _find_powershell_json_stream_merge_offenders(
+    repo_root: Path, files: Iterable[Path]
+) -> list[str]:
+    offenders: list[str] = []
+    for path in files:
+        rel = path.relative_to(repo_root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for lineno, line in _strip_powershell_herestrings_and_comments(text):
+            if _PS_JSON_STREAM_MERGE_RE.search(line):
+                offenders.append(f"{rel}:{lineno}: {line}")
+    return offenders
+
+
+def _find_loose_negative_exit_code_checks(
+    repo_root: Path, files: Iterable[Path]
+) -> list[str]:
+    offenders: list[str] = []
+    for path in files:
+        rel = path.relative_to(repo_root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for lineno, line in _strip_powershell_herestrings_and_comments(text):
+            if _PS_LOOSE_NEGATIVE_EXIT_RE.search(line):
+                offenders.append(f"{rel}:{lineno}: {line}")
+    return offenders
+
+
+def _find_powershell_unchecked_native_commands(
+    script_rel: str, script_text: str
+) -> list[str]:
+    statements = _join_powershell_statements(
+        _strip_powershell_herestrings_and_comments(script_text)
+    )
+    offenders: list[str] = []
+    for idx, (lineno, stmt) in enumerate(statements):
+        if not _PS_DIRECT_NATIVE_CALL_RE.search(stmt):
+            continue
+        if _PS_EXIT_CODE_GUARD_RE.search(stmt):
+            continue
+        # Look ahead until the next native command (or up to 2 statements) for a
+        # $LASTEXITCODE or Assert-NativeExitCode check.
+        guarded = False
+        for lookahead in range(idx + 1, min(len(statements), idx + 3)):
+            _, next_stmt = statements[lookahead]
+            if _PS_EXIT_CODE_GUARD_RE.search(next_stmt):
+                guarded = True
+                break
+            if _PS_DIRECT_NATIVE_CALL_RE.search(next_stmt):
+                break
+        if not guarded:
+            offenders.append(f"{script_rel}:{lineno}: {stmt}")
+    return offenders
+
+
+def _extract_pwsh_workflow_run_blocks(
+    workflow_text: str,
+) -> list[tuple[str, int, str]]:
+    """Extract (step_name, start_lineno, run_script) for pwsh steps without PyYAML."""
+    blocks: list[tuple[str, int, str]] = []
+    lines = workflow_text.splitlines()
+    step_name = "<unnamed>"
+    step_shell = ""
+    idx = 0
+    while idx < len(lines):
+        raw = lines[idx]
+        stripped = raw.strip()
+        indent = len(raw) - len(raw.lstrip(" "))
+        if stripped.startswith("- name:"):
+            step_name = stripped.split(":", 1)[1].strip().strip("\"'")
+            step_shell = ""
+        elif stripped.startswith("- uses:"):
+            step_name = stripped.split(":", 1)[1].strip()
+            step_shell = ""
+        elif stripped.startswith("shell:"):
+            step_shell = stripped.split(":", 1)[1].strip().strip("\"'").lower()
+        elif stripped == "run: |" and step_shell in {"pwsh", "powershell"}:
+            run_indent = indent
+            start_lineno = idx + 2
+            body_lines: list[str] = []
+            idx += 1
+            while idx < len(lines):
+                candidate = lines[idx]
+                if candidate.strip() == "":
+                    body_lines.append("")
+                    idx += 1
+                    continue
+                cand_indent = len(candidate) - len(candidate.lstrip(" "))
+                if cand_indent <= run_indent:
+                    break
+                body_lines.append(candidate)
+                idx += 1
+            blocks.append((step_name, start_lineno, "\n".join(body_lines)))
+            continue
+        idx += 1
+    return blocks
+
+
+def _find_xpu_workflow_unchecked_native_steps(workflow_text: str) -> list[str]:
+    offenders: list[str] = []
+    for step_name, start_lineno, body in _extract_pwsh_workflow_run_blocks(workflow_text):
+        statements = _join_powershell_statements(
+            _strip_powershell_herestrings_and_comments(body)
+        )
+        for idx, (rel_lineno, stmt) in enumerate(statements):
+            lineno = start_lineno + rel_lineno - 1
+            if _PS_JSON_STREAM_MERGE_RE.search(stmt):
+                offenders.append(
+                    f".github/workflows/xpu.yml:{lineno} ({step_name}): merges stderr into JSON: {stmt}"
+                )
+            if not _PS_DIRECT_NATIVE_CALL_RE.search(stmt):
+                continue
+            guarded = False
+            for lookahead in range(idx + 1, min(len(statements), idx + 3)):
+                _, next_stmt = statements[lookahead]
+                if _PS_EXIT_CODE_GUARD_RE.search(next_stmt):
+                    guarded = True
+                    break
+                if _PS_DIRECT_NATIVE_CALL_RE.search(next_stmt):
+                    break
+            if not guarded:
+                offenders.append(
+                    f".github/workflows/xpu.yml:{lineno} ({step_name}): missing $LASTEXITCODE check after: {stmt}"
+                )
+    return offenders
+
+
+def test_xpu_workflow_checks_lastexitcode_on_all_native_steps() -> None:
+    workflow_text = XPU_WORKFLOW_PATH.read_text(encoding="utf-8")
+    unchecked = _find_xpu_workflow_unchecked_native_steps(workflow_text)
+    assert not unchecked, (
+        "Unchecked native PowerShell command(s) in .github/workflows/xpu.yml:\n"
+        + "\n".join(unchecked)
+    )
+    json_merges = _find_powershell_json_stream_merge_offenders(
+        REPO_ROOT, [XPU_WORKFLOW_PATH]
+    )
+    assert not json_merges, (
+        "PowerShell '*>' redirection into JSON found in .github/workflows/xpu.yml:\n"
+        + "\n".join(json_merges)
+    )
+
+
+def test_powershell_scripts_enforce_native_exit_codes_and_json_stream_hygiene() -> None:
+    ps1_files = sorted((REPO_ROOT / "scripts").glob("*.ps1"))
+    assert ps1_files, "Expected PowerShell scripts under scripts/"
+
+    json_merges = _find_powershell_json_stream_merge_offenders(REPO_ROOT, ps1_files)
+    assert not json_merges, (
+        "PowerShell script merges stderr into a .json file:\n" + "\n".join(json_merges)
+    )
+
+    loose_checks = _find_loose_negative_exit_code_checks(REPO_ROOT, ps1_files)
+    assert not loose_checks, (
+        "Loose '$LASTEXITCODE -eq 0' check found in PowerShell script(s):\n"
+        + "\n".join(loose_checks)
+    )
+
+    helper_text = XPU_POWERSHELL_HELPER_PATH.read_text(encoding="utf-8")
+    assert "function Assert-NativeExitCode" in helper_text
+    assert "function Invoke-NativeCommand" in helper_text
+    assert "$LASTEXITCODE" in helper_text
+    assert "$PSNativeCommandUseErrorActionPreference = $true" not in helper_text
+
+    provision_text = PROVISION_XPU_RUNNER_SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "xpu_powershell_helpers.ps1" in provision_text
+    provision_unchecked = _find_powershell_unchecked_native_commands(
+        "scripts/provision-xpu-runner.ps1", provision_text
+    )
+    assert not provision_unchecked, (
+        "Unchecked native command(s) in scripts/provision-xpu-runner.ps1:\n"
+        + "\n".join(provision_unchecked)
+    )
+    assert provision_text.count("Invoke-NativeCommand") >= 5, (
+        "scripts/provision-xpu-runner.ps1 must route all five native commands through Invoke-NativeCommand"
+    )
+
+    gate_text = XPU_SYCL_GATE_SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "xpu_powershell_helpers.ps1" in gate_text
+    gate_unchecked = _find_powershell_unchecked_native_commands(
+        "scripts/run_xpu_sycl_gate.ps1", gate_text
+    )
+    assert not gate_unchecked, (
+        "Unchecked native command(s) in scripts/run_xpu_sycl_gate.ps1:\n"
+        + "\n".join(gate_unchecked)
+    )
+    assert gate_text.count("-ExpectedExitCode 1") >= 2, (
+        "scripts/run_xpu_sycl_gate.ps1 must require exact exit code 1 for both C++ and Python negative comparator checks"
+    )
+    assert "-StdoutPath $PythonCompareJson" in gate_text
+    assert "-StderrPath $PythonCompareStderr" in gate_text
+    assert "ConvertFrom-Json" in gate_text and '.status -ne "fail"' in gate_text
+    assert "dumpbin /dependents returned empty dependency output" in gate_text
+
+
+def test_powershell_hygiene_guards_catch_synthetic_regressions(tmp_path: Path) -> None:
+    bad_gate = tmp_path / "scripts" / "bad_gate.ps1"
+    bad_gate.parent.mkdir(parents=True, exist_ok=True)
+    bad_gate.write_text(
+        "\n".join(
+            [
+                "$ErrorActionPreference = 'Stop'",
+                "foreach ($Line in (& cmd.exe /d /s /c $EnvCmd)) { }",
+                "& $Comparator $Ref $Out *> (Join-Path $Dir 'cpp-compare.txt')",
+                "if ($LASTEXITCODE -eq 0) { throw 'not rejected' }",
+                "& $Python -m inferref.cli.main compare $Case $Out --json *> (Join-Path $Dir 'python-compare.json')",
+                "if ($LASTEXITCODE -eq 0) { throw 'not rejected' }",
+                "$Deps = (& dumpbin /dependents $Engine) -join \"`n\"",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    bad_provision = tmp_path / "scripts" / "bad_provision.ps1"
+    bad_provision.write_text(
+        "\n".join(
+            [
+                "$ErrorActionPreference = 'Stop'",
+                "uv python install 3.13.11",
+                "uv pip install --python $python 'numpy==2.5.1'",
+                "& $python -c 'import torch'",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    clean_script = tmp_path / "scripts" / "clean.ps1"
+    clean_script.write_text(
+        "\n".join(
+            [
+                "$ErrorActionPreference = 'Stop'",
+                ". (Join-Path $PSScriptRoot 'xpu_powershell_helpers.ps1')",
+                "Invoke-NativeCommand -FilePath 'uv' -ArgumentList @('python', 'install', '3.13.11') -Description 'uv'",
+                "Invoke-NativeCommand -FilePath $Python -ArgumentList @('-m', 'inferref.cli.main', 'compare') -ExpectedExitCode 1 -StdoutPath $Json -StderrPath $Err",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    json_merges = _find_powershell_json_stream_merge_offenders(
+        tmp_path, [bad_gate, bad_provision, clean_script]
+    )
+    assert len(json_merges) == 1
+    assert "scripts/bad_gate.ps1:5:" in json_merges[0]
+
+    loose_checks = _find_loose_negative_exit_code_checks(
+        tmp_path, [bad_gate, bad_provision, clean_script]
+    )
+    assert len(loose_checks) == 2
+    assert all(entry.startswith("scripts/bad_gate.ps1:") for entry in loose_checks)
+
+    unchecked_gate = _find_powershell_unchecked_native_commands(
+        "scripts/bad_gate.ps1", bad_gate.read_text(encoding="utf-8")
+    )
+    assert len(unchecked_gate) == 2
+    assert any("cmd.exe" in entry for entry in unchecked_gate)
+    assert any("dumpbin" in entry for entry in unchecked_gate)
+
+    unchecked_provision = _find_powershell_unchecked_native_commands(
+        "scripts/bad_provision.ps1", bad_provision.read_text(encoding="utf-8")
+    )
+    assert len(unchecked_provision) == 3
+
+    assert (
+        _find_powershell_unchecked_native_commands(
+            "scripts/clean.ps1", clean_script.read_text(encoding="utf-8")
+        )
+        == []
+    )
+
+    bad_workflow = "\n".join(
+        [
+            "jobs:",
+            "  xpu:",
+            "    steps:",
+            "      - name: Diagnose XPU runtime",
+            "        shell: pwsh",
+            "        run: |",
+            "          & $env:INFERREF_XPU_PYTHON -m inferref.cli.main doctor --device xpu --json |",
+            "            Tee-Object -FilePath inferref-doctor-xpu.json",
+            "      - name: Good step",
+            "        shell: pwsh",
+            "        run: |",
+            "          & $env:INFERREF_XPU_PYTHON -m pytest -q",
+            "          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+        ]
+    )
+    workflow_offenders = _find_xpu_workflow_unchecked_native_steps(bad_workflow)
+    assert len(workflow_offenders) == 1
+    assert "Diagnose XPU runtime" in workflow_offenders[0]
+
