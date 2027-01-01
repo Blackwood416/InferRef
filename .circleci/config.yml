@@ -179,9 +179,9 @@ commands:
           command: |
             set -euo pipefail
             python -m pytest tests/core -q --junitxml=test-results/core/results.xml
-            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 1 --label frontend-linux-core
+            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2780 --max-skips 1 --label frontend-linux-core
             python -m pytest tests/frontend -q --junitxml=test-results/frontend/results.xml
-            python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips << parameters.frontend-max-skips >> --label frontend-linux-frontend
+            python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 190 --max-skips << parameters.frontend-max-skips >> --label frontend-linux-frontend
       - run:
           name: Run documented end-to-end loop
           command: |
@@ -266,9 +266,9 @@ commands:
           command: |
             set -euo pipefail
             ./.venv/Scripts/python.exe -m pytest tests/core -q --junitxml=test-results/core/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2550 --max-skips 0 --label frontend-windows-core
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2780 --max-skips 0 --label frontend-windows-core
             ./.venv/Scripts/python.exe -m pytest tests/frontend -q --junitxml=test-results/frontend/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips << parameters.frontend-max-skips >> --label frontend-windows-frontend
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 190 --max-skips << parameters.frontend-max-skips >> --label frontend-windows-frontend
       - run:
           name: Run documented end-to-end loop
           shell: bash.exe
@@ -368,13 +368,13 @@ jobs:
             set -euo pipefail
             python scripts/check_agent_workflow_skill.py
             python -m pytest tests/docs -q --junitxml=test-results/docs/results.xml
-            python .circleci/check_ci.py junit-results test-results/docs/results.xml --min-tests 40 --max-skips 0 --label docs
+            python .circleci/check_ci.py junit-results test-results/docs/results.xml --min-tests 50 --max-skips 0 --label docs
       - run:
           name: Run core suite
           command: |
             set -euo pipefail
             python -m pytest tests/core -q --junitxml=test-results/core/results.xml
-            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 1 --label core-linux
+            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2780 --max-skips 1 --label core-linux
       - run:
           name: Run slow contract acceptance gate
           command: |
@@ -412,14 +412,14 @@ jobs:
             set -euo pipefail
             ./.venv/Scripts/python.exe scripts/check_agent_workflow_skill.py
             ./.venv/Scripts/python.exe -m pytest tests/docs -q --junitxml=test-results/docs/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/docs/results.xml --min-tests 40 --max-skips 0 --label docs-windows
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/docs/results.xml --min-tests 50 --max-skips 0 --label docs-windows
       - run:
           name: Run core suite
           shell: bash.exe
           command: |
             set -euo pipefail
             ./.venv/Scripts/python.exe -m pytest tests/core -q --junitxml=test-results/core/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2550 --max-skips 0 --label core-windows
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2780 --max-skips 0 --label core-windows
       - run:
           name: Run slow contract acceptance gate
           shell: bash.exe
@@ -448,7 +448,7 @@ jobs:
           command: |
             set -euo pipefail
             python -m pytest -m mlx tests/mlx -q --junitxml=test-results/mlx/results.xml
-            python .circleci/check_ci.py junit-results test-results/mlx/results.xml --min-tests 40 --max-skips 1 --label mlx-linux
+            python .circleci/check_ci.py junit-results test-results/mlx/results.xml --min-tests 54 --max-skips 1 --label mlx-linux
       - store_test_results:
           path: test-results
 
@@ -479,7 +479,7 @@ jobs:
           command: |
             set -euo pipefail
             ./.venv/Scripts/python.exe -m pytest -m mlx tests/mlx -q --junitxml=test-results/mlx/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/mlx/results.xml --min-tests 40 --max-skips 1 --label mlx-windows
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/mlx/results.xml --min-tests 54 --max-skips 1 --label mlx-windows
       - store_test_results:
           path: test-results
 
@@ -501,9 +501,9 @@ jobs:
           command: |
             set -euo pipefail
             python -m pytest tests/core -q --junitxml=test-results/core/results.xml
-            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 1 --label agent-linux-core
+            python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2780 --max-skips 1 --label agent-linux-core
             python -m pytest tests/agent -q --junitxml=test-results/agent/results.xml
-            python .circleci/check_ci.py junit-results test-results/agent/results.xml --min-tests 150 --max-skips 1 --label agent-linux-agent
+            python .circleci/check_ci.py junit-results test-results/agent/results.xml --min-tests 160 --max-skips 1 --label agent-linux-agent
       - store_test_results:
           path: test-results
 
@@ -531,9 +531,9 @@ jobs:
           command: |
             set -euo pipefail
             ./.venv/Scripts/python.exe -m pytest tests/core -q --junitxml=test-results/core/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2550 --max-skips 0 --label agent-windows-core
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2780 --max-skips 0 --label agent-windows-core
             ./.venv/Scripts/python.exe -m pytest tests/agent -q --junitxml=test-results/agent/results.xml
-            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/agent/results.xml --min-tests 150 --max-skips 1 --label agent-windows-agent
+            ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/agent/results.xml --min-tests 160 --max-skips 1 --label agent-windows-agent
       - store_test_results:
           path: test-results
 
