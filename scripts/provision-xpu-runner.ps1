@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'xpu_powershell_helpers.ps1')
 
 if ([string]::IsNullOrWhiteSpace($Root)) {
     if (-not [string]::IsNullOrWhiteSpace($env:INFERREF_RUNNER_ROOT)) {
@@ -26,18 +27,34 @@ $Root = $Root.Trim()
 $environment = Join-Path $Root 'xpu-env'
 New-Item -ItemType Directory -Force -Path $Root | Out-Null
 
-uv python install $PythonVersion
-uv venv --python $PythonVersion $environment
+Invoke-NativeCommand `
+    -FilePath 'uv' `
+    -ArgumentList @('python', 'install', $PythonVersion) `
+    -Description "uv python install $PythonVersion"
+Invoke-NativeCommand `
+    -FilePath 'uv' `
+    -ArgumentList @('venv', '--python', $PythonVersion, $environment) `
+    -Description "uv venv creation at '$environment'"
 $python = Join-Path $environment 'Scripts\python.exe'
-uv pip install --python $python `
-    --index-url https://download.pytorch.org/whl/xpu `
-    'torch==2.13.0+xpu'
-uv pip install --python $python `
-    'numpy==2.5.1' `
-    'pytest>=7,<10' `
-    'transformers==5.14.1'
+Invoke-NativeCommand `
+    -FilePath 'uv' `
+    -ArgumentList @(
+        'pip', 'install', '--python', $python,
+        '--index-url', 'https://download.pytorch.org/whl/xpu',
+        'torch==2.13.0+xpu'
+    ) `
+    -Description 'uv pip install torch XPU'
+Invoke-NativeCommand `
+    -FilePath 'uv' `
+    -ArgumentList @(
+        'pip', 'install', '--python', $python,
+        'numpy==2.5.1',
+        'pytest>=7,<10',
+        'transformers==5.14.1'
+    ) `
+    -Description 'uv pip install runner dependencies'
 
-& $python -c @'
+$xpuProbe = @'
 import torch
 print(f"torch={torch.__version__}")
 print(f"xpu_available={torch.xpu.is_available()}")
@@ -48,6 +65,10 @@ x = torch.arange(8, device="xpu")
 torch.xpu.synchronize()
 print(x.cpu())
 '@
+Invoke-NativeCommand `
+    -FilePath $python `
+    -ArgumentList @('-c', $xpuProbe) `
+    -Description 'Python XPU verification probe'
 
 Write-Host "XPU Python: $python"
 Write-Host 'Set repository variable INFERREF_XPU_PYTHON to this path.'

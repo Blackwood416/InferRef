@@ -28,6 +28,7 @@ jobs:
         run: |
           & $env:INFERREF_XPU_PYTHON -m inferref.cli.main doctor --device xpu --json |
             Tee-Object -FilePath inferref-doctor-xpu.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run accelerator contract
         shell: pwsh

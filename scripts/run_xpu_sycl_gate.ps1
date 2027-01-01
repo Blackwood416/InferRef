@@ -7,6 +7,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "xpu_powershell_helpers.ps1")
 $Repository = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if (-not $Python) {
     $Python = Join-Path $Repository ".venv/Scripts/python.exe"
@@ -49,7 +50,15 @@ $VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer
 if (-not (Test-Path -LiteralPath $VsWhere -PathType Leaf)) {
     throw "vswhere.exe was not found"
 }
-$VsRoot = (& $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+$VsRootOutput = Invoke-NativeCommand `
+    -FilePath $VsWhere `
+    -ArgumentList @("-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath") `
+    -Description "vswhere.exe Visual Studio lookup" `
+    -CaptureOutput
+$VsRoot = (($VsRootOutput | ForEach-Object { "$_" }) -join "`n").Trim()
+if ([string]::IsNullOrWhiteSpace($VsRoot)) {
+    throw "vswhere.exe did not return a Visual Studio installation path"
+}
 $VsDevCmd = Join-Path $VsRoot "Common7/Tools/VsDevCmd.bat"
 $OneApiSetVars = Join-Path ${env:ProgramFiles(x86)} "Intel/oneAPI/setvars.bat"
 if (-not (Test-Path -LiteralPath $VsDevCmd -PathType Leaf) -or -not (Test-Path -LiteralPath $OneApiSetVars -PathType Leaf)) {
@@ -59,7 +68,12 @@ if (-not (Test-Path -LiteralPath $VsDevCmd -PathType Leaf) -or -not (Test-Path -
 # Import the toolchain environment into this PowerShell process as well as the
 # build subprocess, so the native engine can resolve the SYCL runtime DLLs.
 $EnvironmentCommand = "call `"$VsDevCmd`" -arch=amd64 >nul && call `"$OneApiSetVars`" intel64 --force >nul && set"
-foreach ($Line in (& cmd.exe /d /s /c $EnvironmentCommand)) {
+$EnvironmentLines = Invoke-NativeCommand `
+    -FilePath "cmd.exe" `
+    -ArgumentList @("/d", "/s", "/c", $EnvironmentCommand) `
+    -Description "SYCL toolchain environment import" `
+    -CaptureOutput
+foreach ($Line in $EnvironmentLines) {
     if ($Line -match '^([^=]+)=(.*)$') {
         Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2]
     }
@@ -81,8 +95,10 @@ $BuildCommand = @(
     "`"$Python`" -m inferref.cli.main suite run `"$Suite`" --adapter `"$Adapter`" --runs-dir `"$SuiteRuns`" --json > `"$EvidenceDirectory/suite-run.json`"",
     "`"$Python`" -m inferref.cli.main suite report `"$EvidenceDirectory/suite-run.json`" --output `"$EvidenceDirectory/report.html`""
 ) -join " && "
-& cmd.exe /d /s /c $BuildCommand
-if ($LASTEXITCODE -ne 0) { throw "SYCL build or positive suite gate failed ($LASTEXITCODE)" }
+Invoke-NativeCommand `
+    -FilePath "cmd.exe" `
+    -ArgumentList @("/d", "/s", "/c", $BuildCommand) `
+    -Description "SYCL build or positive suite gate"
 
 $Comparator = Join-Path $BuildDirectory "inferref_compare.exe"
 $SuiteReport = Get-Content -LiteralPath (Join-Path $EvidenceDirectory "suite-run.json") -Raw | ConvertFrom-Json
@@ -99,10 +115,14 @@ foreach ($CaseResult in $SuiteReport.cases) {
     $DeviceEvidence += [PSCustomObject]@{ case = $CaseResult.id; device = $Device }
     $Manifest = Get-Content -LiteralPath (Join-Path $Run.testcase "testcase.json") -Raw | ConvertFrom-Json
     foreach ($Output in $Manifest.outputs) {
-        & $Comparator (Join-Path $Run.testcase $Output.payload) (Join-Path $Run.output "$($Output.name).irtensor") | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "C++ comparator disagreed with Python PASS for $($CaseResult.id)/$($Output.name)"
-        }
+        Invoke-NativeCommand `
+            -FilePath $Comparator `
+            -ArgumentList @(
+                (Join-Path $Run.testcase $Output.payload),
+                (Join-Path $Run.output "$($Output.name).irtensor")
+            ) `
+            -Description "C++ comparator positive check for $($CaseResult.id)/$($Output.name)" `
+            -CaptureOutput | Out-Null
     }
 }
 $DeviceEvidence | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $EvidenceDirectory "device-evidence.json") -Encoding utf8
@@ -115,16 +135,46 @@ foreach ($Item in $NegativeCases) {
     $CaseDirectory = Join-Path $Repository "corpus/xpu-v0.1/cases/$($Item.Case)"
     $NegativeOutput = Join-Path $EvidenceDirectory "negative-$($Item.Name)"
     New-Item -ItemType Directory -Force -Path $NegativeOutput | Out-Null
-    & $Engine --testcase $CaseDirectory --output $NegativeOutput --inject-error *> (Join-Path $NegativeOutput "engine.log")
-    if ($LASTEXITCODE -ne 0) { throw "$($Item.Name) negative engine run failed to execute" }
-    & $Comparator (Join-Path $CaseDirectory "reference/$($Item.Output).irtensor") (Join-Path $NegativeOutput "$($Item.Output).irtensor") *> (Join-Path $NegativeOutput "cpp-compare.txt")
-    if ($LASTEXITCODE -eq 0) { throw "$($Item.Name) injected error was not rejected by the C++ comparator" }
-    & $Python -m inferref.cli.main compare $CaseDirectory $NegativeOutput --json *> (Join-Path $NegativeOutput "python-compare.json")
-    if ($LASTEXITCODE -eq 0) { throw "$($Item.Name) injected error was not rejected by the Python comparator" }
+    Invoke-NativeCommand `
+        -FilePath $Engine `
+        -ArgumentList @("--testcase", $CaseDirectory, "--output", $NegativeOutput, "--inject-error") `
+        -Description "$($Item.Name) negative engine run" `
+        -ExpectedExitCode 0 `
+        -CombinedOutputPath (Join-Path $NegativeOutput "engine.log")
+    Invoke-NativeCommand `
+        -FilePath $Comparator `
+        -ArgumentList @(
+            (Join-Path $CaseDirectory "reference/$($Item.Output).irtensor"),
+            (Join-Path $NegativeOutput "$($Item.Output).irtensor")
+        ) `
+        -Description "$($Item.Name) C++ negative comparison" `
+        -ExpectedExitCode 1 `
+        -CombinedOutputPath (Join-Path $NegativeOutput "cpp-compare.txt")
+    $PythonCompareJson = Join-Path $NegativeOutput "python-compare.json"
+    $PythonCompareStderr = Join-Path $NegativeOutput "python-compare.stderr.log"
+    Invoke-NativeCommand `
+        -FilePath $Python `
+        -ArgumentList @("-m", "inferref.cli.main", "compare", $CaseDirectory, $NegativeOutput, "--json") `
+        -Description "$($Item.Name) Python negative comparison" `
+        -ExpectedExitCode 1 `
+        -StdoutPath $PythonCompareJson `
+        -StderrPath $PythonCompareStderr
+    $PythonCompareResult = Get-Content -LiteralPath $PythonCompareJson -Raw | ConvertFrom-Json
+    if ($null -eq $PythonCompareResult -or $PythonCompareResult.status -ne "fail") {
+        throw "$($Item.Name) Python negative comparison JSON status was '$($PythonCompareResult.status)', expected 'fail'"
+    }
 }
 
 # The executable is native: its dependency table must not contain Python or PyTorch.
-$Dependencies = (& dumpbin /dependents $Engine) -join "`n"
+$DependencyLines = Invoke-NativeCommand `
+    -FilePath "dumpbin" `
+    -ArgumentList @("/dependents", $Engine) `
+    -Description "dumpbin /dependents check" `
+    -CaptureOutput
+$Dependencies = (($DependencyLines | ForEach-Object { "$_" }) -join "`n").Trim()
+if ([string]::IsNullOrWhiteSpace($Dependencies)) {
+    throw "dumpbin /dependents returned empty dependency output for '$Engine'"
+}
 if ($Dependencies -match "(?i)(python|torch)") { throw "native SYCL engine unexpectedly depends on Python/PyTorch" }
 $Dependencies | Set-Content -LiteralPath (Join-Path $EvidenceDirectory "native-dependencies.txt") -Encoding utf8
 Write-Host "SYCL gate PASS: $($SuiteReport.counts.pass) positive cells and 3 injected-error cases"
