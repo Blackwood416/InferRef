@@ -34,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pytest tests/core -q --junitxml=test-results/core/results.xml
-          python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 1 --label nightly-core
+          python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2780 --max-skips 1 --label nightly-core
 
       - name: Slow contract acceptance gate
         run: |
@@ -48,7 +48,7 @@ jobs:
           python -m pytest tests/frontend/test_float8_capture.py -q --junitxml=test-results/fp8/results.xml
           python .circleci/check_ci.py junit-results test-results/fp8/results.xml --min-tests 12 --max-skips 0 --label nightly-fp8
           python -m pytest tests/frontend -q --junitxml=test-results/frontend/results.xml
-          python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips 12 --label nightly-frontend
+          python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 190 --max-skips 12 --label nightly-frontend
 
       - name: Run documented end-to-end loop
         run: |

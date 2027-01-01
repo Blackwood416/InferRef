@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import ast
 import itertools
+import math
 import re
 import subprocess
+import sys
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
 from inferref.cli.main import build_parser
@@ -17,6 +20,7 @@ README_PATH = REPO_ROOT / "README.md"
 CONTRIBUTING_PATH = REPO_ROOT / "CONTRIBUTING.md"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 CIRCLECI_CONFIG_PATH = REPO_ROOT / ".circleci" / "config.yml"
+NIGHTLY_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "nightly.yml"
 PACKAGE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "package.yml"
 XPU_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "xpu.yml"
 GITIGNORE_PATH = REPO_ROOT / ".gitignore"
@@ -658,3 +662,379 @@ def test_author_path_hygiene_flags_scripts_and_active_docs(tmp_path: Path) -> No
         "docs/guide.md",
         "docs/spec/sample.md",
     }
+
+
+@dataclass(frozen=True)
+class _JunitGate:
+    source: str
+    line: int
+    report: str
+    min_tests: int
+    max_skips: int | None
+    max_skips_raw: str
+    label: str
+
+
+_JUNIT_INVOCATION_RE = re.compile(
+    r"\.circleci/check_ci\.py\s+junit-results\s+(?P<report>\S+)\s+(?P<rest>.+)$"
+)
+_MIN_TESTS_ARG_RE = re.compile(r"--min-tests\s+(?P<value>\d+)\b")
+_MAX_SKIPS_ARG_RE = re.compile(r"--max-skips\s+(?P<value><<[^>]+>>|\d+)")
+_LABEL_ARG_RE = re.compile(
+    r"""--label\s+(?:"(?P<dq>[^"]+)"|'(?P<sq>[^']+)'|(?P<bare>\S+))"""
+)
+_PYTEST_COLLECTED_RE = re.compile(
+    r"^\s*(?P<collected>\d+)(?:/\d+)?\s+(?:tests?\s+)?collected\b"
+)
+
+
+def _parse_junit_result_gates(config_text: str, *, source: str) -> list[_JunitGate]:
+    """Parse every ``.circleci/check_ci.py junit-results`` invocation from a CI file."""
+    gates: list[_JunitGate] = []
+    lines = config_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        if ".circleci/check_ci.py junit-results" in lines[idx]:
+            start_line = idx + 1
+            parts = [lines[idx].strip()]
+            while parts[-1].endswith(("\\", "`")) and idx + 1 < len(lines):
+                parts[-1] = parts[-1][:-1].rstrip()
+                idx += 1
+                parts.append(lines[idx].strip())
+            command = " ".join(parts)
+            inv_match = _JUNIT_INVOCATION_RE.search(command)
+            assert inv_match is not None, (
+                f"{source}:{start_line}: could not parse junit-results invocation: {command!r}"
+            )
+            report = inv_match.group("report").strip("\"'")
+            rest = inv_match.group("rest")
+
+            min_match = _MIN_TESTS_ARG_RE.search(rest)
+            max_match = _MAX_SKIPS_ARG_RE.search(rest)
+            label_match = _LABEL_ARG_RE.search(rest)
+            assert min_match is not None, (
+                f"{source}:{start_line}: missing --min-tests in junit-results invocation: {command!r}"
+            )
+            assert max_match is not None, (
+                f"{source}:{start_line}: missing --max-skips in junit-results invocation: {command!r}"
+            )
+            assert label_match is not None, (
+                f"{source}:{start_line}: missing --label in junit-results invocation: {command!r}"
+            )
+
+            max_skips_raw = max_match.group("value")
+            max_skips = int(max_skips_raw) if max_skips_raw.isdigit() else None
+            label = (
+                label_match.group("dq")
+                or label_match.group("sq")
+                or label_match.group("bare")
+                or ""
+            )
+            gates.append(
+                _JunitGate(
+                    source=source,
+                    line=start_line,
+                    report=report,
+                    min_tests=int(min_match.group("value")),
+                    max_skips=max_skips,
+                    max_skips_raw=max_skips_raw,
+                    label=label,
+                )
+            )
+        idx += 1
+    return gates
+
+
+def _collect_pytest_count(suite_path: str) -> int:
+    """Collect a framework-neutral pytest suite via ``--collect-only -q``."""
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", suite_path, "--collect-only", "-q"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"pytest --collect-only failed for {suite_path} (exit {result.returncode}):\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    for line in reversed(result.stdout.splitlines()):
+        match = _PYTEST_COLLECTED_RE.match(line)
+        if match is not None:
+            return int(match.group("collected"))
+    raise AssertionError(
+        f"Could not parse collected test count from pytest output for {suite_path}:\n"
+        f"{result.stdout}"
+    )
+
+
+def _format_gate_floors(gates: Iterable[_JunitGate]) -> str:
+    return ", ".join(f"{g.label}={g.min_tests}" for g in gates)
+
+
+def _validate_junit_floor_parity(
+    circleci_gates: list[_JunitGate],
+    nightly_gates: list[_JunitGate],
+) -> list[str]:
+    """Check Linux/Windows and CircleCI/nightly --min-tests floor parity."""
+    errors: list[str] = []
+
+    ci_core = [g for g in circleci_gates if g.report == "test-results/core/results.xml"]
+    linux_core = [g for g in ci_core if "linux" in g.label]
+    windows_core = [g for g in ci_core if "windows" in g.label]
+    unclassified_core = [g for g in ci_core if g not in linux_core and g not in windows_core]
+    if unclassified_core:
+        errors.append(
+            "Unclassified CircleCI tests/core gates (expected linux or windows in label): "
+            + _format_gate_floors(unclassified_core)
+        )
+
+    if not linux_core:
+        errors.append("No Linux tests/core junit-results gates found in CircleCI config")
+    elif len({g.min_tests for g in linux_core}) > 1:
+        errors.append(
+            "CircleCI Linux tests/core --min-tests floors disagree: "
+            + _format_gate_floors(linux_core)
+        )
+
+    if not windows_core:
+        errors.append("No Windows tests/core junit-results gates found in CircleCI config")
+    elif len({g.min_tests for g in windows_core}) > 1:
+        errors.append(
+            "CircleCI Windows tests/core --min-tests floors disagree: "
+            + _format_gate_floors(windows_core)
+        )
+
+    if linux_core and windows_core:
+        max_linux = max(g.min_tests for g in linux_core)
+        inverted = [g for g in windows_core if g.min_tests < max_linux]
+        if inverted:
+            errors.append(
+                "Windows tests/core --min-tests floor is lower than Linux "
+                "(Windows executes 1 more core test than Linux): "
+                f"windows=[{_format_gate_floors(windows_core)}] vs "
+                f"linux=[{_format_gate_floors(linux_core)}]"
+            )
+
+    nightly_core = [g for g in nightly_gates if g.report == "test-results/core/results.xml"]
+    if not nightly_core:
+        errors.append("No tests/core junit-results gate found in nightly.yml")
+    elif linux_core:
+        linux_floors = {g.min_tests for g in linux_core}
+        if len(linux_floors) == 1:
+            expected_core = next(iter(linux_floors))
+            mismatched_nightly_core = [
+                g for g in nightly_core if g.min_tests != expected_core
+            ]
+            if mismatched_nightly_core:
+                errors.append(
+                    "nightly.yml tests/core --min-tests disagrees with CircleCI Linux core: "
+                    f"nightly=[{_format_gate_floors(nightly_core)}] vs "
+                    f"circleci=[{_format_gate_floors(linux_core)}]"
+                )
+
+    ci_frontend = [
+        g for g in circleci_gates if g.report == "test-results/frontend/results.xml"
+    ]
+    nightly_frontend = [
+        g for g in nightly_gates if g.report == "test-results/frontend/results.xml"
+    ]
+    if not ci_frontend:
+        errors.append("No tests/frontend junit-results gates found in CircleCI config")
+    if not nightly_frontend:
+        errors.append("No tests/frontend junit-results gate found in nightly.yml")
+    all_frontend = [*ci_frontend, *nightly_frontend]
+    if all_frontend and len({g.min_tests for g in all_frontend}) > 1:
+        errors.append(
+            "tests/frontend --min-tests floors disagree across CircleCI and nightly.yml: "
+            + _format_gate_floors(all_frontend)
+        )
+
+    for report_path, suite_name in (
+        ("test-results/docs/results.xml", "tests/docs"),
+        ("test-results/mlx/results.xml", "tests/mlx"),
+        ("test-results/agent/results.xml", "tests/agent"),
+    ):
+        suite_gates = [g for g in circleci_gates if g.report == report_path]
+        if len(suite_gates) > 1 and len({g.min_tests for g in suite_gates}) > 1:
+            errors.append(
+                f"CircleCI {suite_name} --min-tests floors disagree: "
+                + _format_gate_floors(suite_gates)
+            )
+
+    return errors
+
+
+def _validate_junit_floor_bounds(
+    gates: list[_JunitGate],
+    *,
+    collected: int,
+    max_slack_ratio: float,
+) -> list[str]:
+    """Verify each gate floor is <= executable tests and within the allowed slack band."""
+    errors: list[str] = []
+    for gate in gates:
+        if gate.max_skips is None:
+            errors.append(
+                f"{gate.label} ({gate.source}:{gate.line}): non-integer --max-skips "
+                f"{gate.max_skips_raw!r} cannot be bounds-checked"
+            )
+            continue
+
+        executable = collected - gate.max_skips
+        if executable <= 0:
+            errors.append(
+                f"{gate.label} ({gate.source}:{gate.line}): executable test count "
+                f"{executable} (collected={collected}, max_skips={gate.max_skips}) must be positive"
+            )
+            continue
+
+        suggested = min(
+            executable,
+            max(1, math.ceil(executable * (1.0 - max_slack_ratio / 2.0))),
+        )
+        if gate.min_tests > executable:
+            errors.append(
+                f"{gate.label} ({gate.source}:{gate.line}): unsafe --min-tests {gate.min_tests} "
+                f"exceeds executable tests {executable} "
+                f"(collected={collected}, max_skips={gate.max_skips}; "
+                f"suggested new floor: {suggested})"
+            )
+            continue
+
+        slack_ratio = (executable - gate.min_tests) / executable
+        if slack_ratio > max_slack_ratio:
+            errors.append(
+                f"{gate.label} ({gate.source}:{gate.line}): --min-tests {gate.min_tests} "
+                f"drifted beyond {max_slack_ratio:.0%} max slack "
+                f"(collected={collected}, max_skips={gate.max_skips}, "
+                f"executable={executable}, slack={slack_ratio:.1%}; "
+                f"suggested new floor: {suggested})"
+            )
+
+    return errors
+
+
+def test_ci_junit_min_tests_floors_parity_and_drift() -> None:
+    circleci_gates = _parse_junit_result_gates(
+        CIRCLECI_CONFIG_PATH.read_text(encoding="utf-8"),
+        source=".circleci/config.yml",
+    )
+    nightly_gates = _parse_junit_result_gates(
+        NIGHTLY_WORKFLOW_PATH.read_text(encoding="utf-8"),
+        source=".github/workflows/nightly.yml",
+    )
+
+    ci_labels = {g.label for g in circleci_gates}
+    expected_ci_labels = {
+        "docs",
+        "docs-windows",
+        "core-linux",
+        "core-windows",
+        "frontend-linux-core",
+        "frontend-windows-core",
+        "agent-linux-core",
+        "agent-windows-core",
+        "frontend-linux-frontend",
+        "frontend-windows-frontend",
+        "mlx-linux",
+        "mlx-windows",
+        "agent-linux-agent",
+        "agent-windows-agent",
+    }
+    missing_ci_labels = sorted(expected_ci_labels - ci_labels)
+    assert not missing_ci_labels, (
+        f".circleci/config.yml is missing expected junit-results labels: {missing_ci_labels}"
+    )
+
+    nightly_labels = {g.label for g in nightly_gates}
+    expected_nightly_labels = {"nightly-core", "nightly-frontend"}
+    missing_nightly_labels = sorted(expected_nightly_labels - nightly_labels)
+    assert not missing_nightly_labels, (
+        f".github/workflows/nightly.yml is missing expected junit-results labels: "
+        f"{missing_nightly_labels}"
+    )
+
+    parity_errors = _validate_junit_floor_parity(circleci_gates, nightly_gates)
+    assert not parity_errors, (
+        "CI junit-results floor parity errors:\n- " + "\n- ".join(parity_errors)
+    )
+
+    docs_collected = _collect_pytest_count("tests/docs")
+    docs_gates = [
+        g for g in circleci_gates if g.report == "test-results/docs/results.xml"
+    ]
+    docs_errors = _validate_junit_floor_bounds(
+        docs_gates,
+        collected=docs_collected,
+        max_slack_ratio=0.10,
+    )
+
+    core_collected = _collect_pytest_count("tests/core")
+    core_gates = [
+        g
+        for g in (*circleci_gates, *nightly_gates)
+        if g.report == "test-results/core/results.xml"
+    ]
+    core_errors = _validate_junit_floor_bounds(
+        core_gates,
+        collected=core_collected,
+        max_slack_ratio=0.05,
+    )
+
+    bound_errors = [*docs_errors, *core_errors]
+    assert not bound_errors, (
+        "CI junit-results floor bound/drift errors:\n- " + "\n- ".join(bound_errors)
+    )
+
+
+def test_ci_junit_floor_checker_rejects_inverted_drifted_and_unsafe_floors() -> None:
+    inverted_ci = """
+        python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2780 --max-skips 1 --label core-linux
+        ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2750 --max-skips 0 --label core-windows
+        python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 190 --max-skips << parameters.frontend-max-skips >> --label frontend-linux-frontend
+        ./.venv/Scripts/python.exe .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 190 --max-skips << parameters.frontend-max-skips >> --label frontend-windows-frontend
+    """
+    mismatched_nightly = """
+        python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2580 --max-skips 1 --label nightly-core
+        python .circleci/check_ci.py junit-results test-results/frontend/results.xml --min-tests 120 --max-skips 12 --label nightly-frontend
+    """
+    ci_gates = _parse_junit_result_gates(inverted_ci, source="synthetic-ci.yml")
+    nightly_gates = _parse_junit_result_gates(
+        mismatched_nightly, source="synthetic-nightly.yml"
+    )
+
+    parity_errors = _validate_junit_floor_parity(ci_gates, nightly_gates)
+    joined_parity = "\n".join(parity_errors)
+    assert "Windows tests/core --min-tests floor is lower than Linux" in joined_parity
+    assert "core-windows=2750" in joined_parity
+    assert "core-linux=2780" in joined_parity
+    assert "nightly-core=2580" in joined_parity
+    assert "nightly-frontend=120" in joined_parity
+    assert "frontend-linux-frontend=190" in joined_parity
+
+    drifted_ci = """
+        python .circleci/check_ci.py junit-results test-results/docs/results.xml --min-tests 40 --max-skips 0 --label docs
+    """
+    drifted_gates = _parse_junit_result_gates(drifted_ci, source="synthetic-ci.yml")
+    drift_errors = _validate_junit_floor_bounds(
+        drifted_gates, collected=54, max_slack_ratio=0.10
+    )
+    assert len(drift_errors) == 1
+    assert "docs" in drift_errors[0]
+    assert "collected=54" in drift_errors[0]
+    assert "--min-tests 40" in drift_errors[0]
+    assert "suggested new floor:" in drift_errors[0]
+
+    unsafe_ci = """
+        python .circleci/check_ci.py junit-results test-results/core/results.xml --min-tests 2845 --max-skips 1 --label core-linux
+    """
+    unsafe_gates = _parse_junit_result_gates(unsafe_ci, source="synthetic-ci.yml")
+    unsafe_errors = _validate_junit_floor_bounds(
+        unsafe_gates, collected=2845, max_slack_ratio=0.05
+    )
+    assert len(unsafe_errors) == 1
+    assert "core-linux" in unsafe_errors[0]
+    assert "unsafe --min-tests 2845" in unsafe_errors[0]
+    assert "exceeds executable tests 2844" in unsafe_errors[0]
+
